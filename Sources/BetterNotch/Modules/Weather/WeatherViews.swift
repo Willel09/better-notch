@@ -126,16 +126,16 @@ struct WeatherTabView: View {
     private func dailyStrip(_ s: WeatherSnapshot) -> some View {
         HStack(spacing: 0) {
             ForEach(Array(s.days.enumerated()), id: \.element.id) { i, d in
-                HStack(spacing: 5) {
-                    Text(i == 0 ? "Today" : d.weekday)
+                HStack(spacing: 3) {
+                    Text(i == 0 ? "Today" : d.weekday.capitalized.replacingOccurrences(of: ".", with: ""))
                         .font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary)
-                        .frame(width: 34, alignment: .leading)
+                        .lineLimit(1).fixedSize()
                     Image(systemName: WeatherCondition(code: d.code).symbol(isDay: true))
-                        .font(.system(size: 12)).symbolRenderingMode(.multicolor)
+                        .font(.system(size: 11)).symbolRenderingMode(.multicolor)
                     Text(WeatherFormat.temp(d.high, fahrenheit: fahrenheit))
-                        .font(.system(size: 10, weight: .semibold)).monospacedDigit()
+                        .font(.system(size: 10, weight: .semibold)).monospacedDigit().lineLimit(1).fixedSize()
                     Text(WeatherFormat.temp(d.low, fahrenheit: fahrenheit))
-                        .font(.system(size: 10)).foregroundStyle(Theme.tertiary).monospacedDigit()
+                        .font(.system(size: 10)).foregroundStyle(Theme.tertiary).monospacedDigit().lineLimit(1).fixedSize()
                 }
                 .frame(maxWidth: .infinity)
             }

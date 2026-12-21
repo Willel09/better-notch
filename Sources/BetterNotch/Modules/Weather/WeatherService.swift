@@ -1,6 +1,13 @@
 import Foundation
 import SwiftUI
 
+private struct WeatherCodingKey: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+    init(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
+}
+
 /// Open-Meteo forecast and geocoding. No API key, no account.
 enum WeatherAPI {
     private static let forecastBase = "https://api.open-meteo.com/v1/forecast"
@@ -73,7 +80,15 @@ enum WeatherAPI {
             let (data, response) = try await URLSession.shared.data(from: url)
             try WeatherAPI.checkStatus(response)
             let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            // Not .convertFromSnakeCase: it turns "temperature_2m" into "temperature2M".
+            decoder.keyDecodingStrategy = .custom { path in
+                let raw = path.last!.stringValue
+                let parts = raw.split(separator: "_")
+                let camel = parts.enumerated().map { i, p in
+                    i == 0 ? String(p) : p.prefix(1).uppercased() + p.dropFirst()
+                }.joined()
+                return WeatherCodingKey(stringValue: camel)
+            }
             let forecast = try decoder.decode(ForecastResponse.self, from: data)
             return WeatherSnapshot(forecast: forecast, placeName: placeName)
         }.value

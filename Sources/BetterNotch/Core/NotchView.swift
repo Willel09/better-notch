@@ -97,18 +97,34 @@ struct ExpandedView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 4) {
-            // tabs live left of the camera housing
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 2) {
-                    ForEach(vm.tabs, id: \.id) { m in TabButton(module: m, selected: vm.currentModule?.id == m.id) { vm.select(m.id) } }
-                }
+        // Tabs fill the space left of the camera housing first, then continue right of it.
+        let side = (vm.expandedSize.width - vm.notchSize.width - 8) / 2 - 12
+        let perSide = max(1, Int(side / 28))
+        let tabs = vm.tabs
+        let left = Array(tabs.prefix(perSide))
+        let right = Array(tabs.dropFirst(perSide).prefix(max(0, perSide - 2)))
+        let overflow = Array(tabs.dropFirst(perSide + right.count))
+        return HStack(spacing: 4) {
+            HStack(spacing: 2) {
+                ForEach(left, id: \.id) { m in TabButton(module: m, selected: vm.currentModule?.id == m.id) { vm.select(m.id) } }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Color.clear.frame(width: vm.notchSize.width + 8)
-            HStack(spacing: 6) {
+            HStack(spacing: 2) {
+                ForEach(right, id: \.id) { m in TabButton(module: m, selected: vm.currentModule?.id == m.id) { vm.select(m.id) } }
+                if !overflow.isEmpty {
+                    Menu {
+                        ForEach(overflow, id: \.id) { m in Button { vm.select(m.id) } label: { Label(m.title, systemImage: m.symbol) } }
+                    } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).frame(width: 26, height: 22)
+                            .background(Capsule().fill(overflow.contains { $0.id == vm.currentModule?.id } ? Theme.accent.opacity(0.35) : .clear))
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                }
                 Spacer(minLength: 0)
-                Text(vm.currentModule?.title ?? "").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary).lineLimit(1)
+                if right.isEmpty {
+                    Text(vm.currentModule?.title ?? "").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary).lineLimit(1)
+                }
                 NotchIconButton(symbol: vm.pinned ? "pin.fill" : "pin", size: 22, help: "Keep open", tint: vm.pinned ? Theme.accent : .white) { vm.pinned.toggle() }
                 NotchIconButton(symbol: "gearshape.fill", size: 22, help: "Settings") { SettingsWindow.show(module: vm.currentModule?.id) }
             }
