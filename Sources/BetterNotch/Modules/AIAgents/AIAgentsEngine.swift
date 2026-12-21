@@ -115,9 +115,13 @@ final class AIAgentsEngine: @unchecked Sendable {
 
     func refresh(_ done: @escaping @Sendable (AISnapshot) -> Void) {
         queue.async {
-            self.scanClaude()
-            self.scanCodex()
-            self.scanOpenCode()
+            autoreleasepool {
+                self.scanClaude()
+                self.scanCodex()
+                self.scanOpenCode()
+            }
+            // Big first scans leave freed pages in the malloc zone; hand them back to the OS.
+            malloc_zone_pressure_relief(nil, 0)
             var snap = AISnapshot()
             snap.days = self.agg
             for (day, models) in self.openCodeDays { snap.days[day, default: [:]][.opencode] = models }
@@ -162,7 +166,14 @@ final class AIAgentsEngine: @unchecked Sendable {
         if size < st.offset { st = FileState(); st.mtime = mtime }
         if size == st.offset { return [] }
         try? h.seek(toOffset: st.offset)
-        guard let data = try? h.readToEnd(), !data.isEmpty else { return [] }
+        // Read at most 8 MB per pass so first scans of huge logs don't balloon memory; the rest comes next tick.
+        let chunkSize = 8 << 20
+        guard let data = try? h.read(upToCount: chunkSize), !data.isEmpty else { return [] }
+        if data.count == chunkSize, data.lastIndex(of: 0x0A) == nil {
+            // a single line longer than the chunk (e.g. inline image): skip past it
+            st.offset += UInt64(data.count)
+            return []
+        }
         // only consume through the last newline
         guard let lastNL = data.lastIndex(of: 0x0A) else { return [] }
         let chunk = data[data.startIndex...lastNL]
@@ -191,24 +202,24 @@ final class AIAgentsEngine: @unchecked Sendable {
     private func scanClaude() {
         let root = home + "/.claude/projects"
         for (path, m) in recentFiles(under: root, maxDepth: 2, match: { $0.hasSuffix(".jsonl") }) {
-            for line in newLines(path: path, mtime: m) {
+            for line in newLines(path: path, mtime: m) { autoreleasepool {
                 // Fast path: only assistant lines carry usage. Skip huge user/tool lines (images, tool output)
                 // without JSON-parsing them; read cwd once per file.
                 let needCwd = files[path]?.cwd.isEmpty ?? true
                 let isAssistant = line.count < 400_000 && line.range(of: Self.assistantMarker) != nil
-                guard isAssistant || needCwd, line.count < 400_000 else { continue }
-                guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
+                guard isAssistant || needCwd, line.count < 400_000 else { return }
+                guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
                 if needCwd, let cwd = o["cwd"] as? String { files[path]?.cwd = cwd }
-                guard o["type"] as? String == "assistant", let msg = o["message"] as? [String: Any] else { continue }
+                guard o["type"] as? String == "assistant", let msg = o["message"] as? [String: Any] else { return }
                 let model = msg["model"] as? String ?? ""
-                if model.hasPrefix("<") { continue }
+                if model.hasPrefix("<") { return }
                 if let content = msg["content"] as? [[String: Any]] {
                     for c in content where c["type"] as? String == "text" {
                         if let t = c["text"] as? String, !t.isEmpty { files[path]?.snippet = snippet(t) }
                     }
                 }
                 files[path]?.model = model
-                guard let u = msg["usage"] as? [String: Any] else { continue }
+                guard let u = msg["usage"] as? [String: Any] else { return }
                 let usage = AIUsage(input: u["input_tokens"] as? Int ?? 0, output: u["output_tokens"] as? Int ?? 0,
                                     cacheRead: u["cache_read_input_tokens"] as? Int ?? 0, cacheWrite: u["cache_creation_input_tokens"] as? Int ?? 0)
                 let day = AIFormat.dayKey(parseDate(o["timestamp"] as? String) ?? Date())
@@ -218,7 +229,7 @@ final class AIAgentsEngine: @unchecked Sendable {
                     add(.claude, day: old.day, model: old.model, AIUsage() - old.usage)
                 }
                 add(.claude, day: day, model: model, usage)
-                if let mid { seenClaude[mid] = (day, model, usage) }
+                if let mid { seenClaude[mid] = (day, model, usage) } }
             }
         }
     }
