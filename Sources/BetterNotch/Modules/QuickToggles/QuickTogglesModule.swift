@@ -90,7 +90,7 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     let category = ModuleCategory.utilities
     let summary = "Dark mode, hide desktop icons, keep awake, lock screen, empty Trash and more."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 150
+    let preferredHeight: CGFloat = 185
     let permissions: [PermissionKind] = [.automation, .accessibility]
 
     /// Full tile order (every kind appears once).
@@ -480,29 +480,27 @@ private struct QuickTogglesNotchView: View {
     @ObservedObject var module: QuickTogglesModule
 
     var body: some View {
-        if module.shown.isEmpty {
-            VStack(spacing: 6) {
-                Image(systemName: "switch.2").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
-                Text("No tiles shown").font(.system(size: 12, weight: .semibold))
-                Text("Turn tiles on in Quick Toggles settings.").font(.system(size: 11)).foregroundStyle(Theme.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            VStack(alignment: .leading, spacing: 5) {
-                if !module.message.isEmpty {
-                    Text(module.message).font(.system(size: 11)).foregroundStyle(Theme.secondary)
-                        .lineLimit(1).help(module.message)
+        VStack(alignment: .leading, spacing: 8) {
+            NotchHeader("Quick Toggles", subtitle: module.message.isEmpty ? nil : module.message)
+            if module.shown.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "switch.2").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+                    Text("No tiles shown").font(.system(size: 12, weight: .semibold))
+                    Text("Turn tiles on in Quick Toggles settings.").font(.system(size: 11)).foregroundStyle(Theme.secondary)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
                 ScrollView(.vertical) {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8)], spacing: 8) {
-                    ForEach(module.shown) { k in
-                        QuickToggleTile(module: module, kind: k)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 10, alignment: .top)], spacing: 12) {
+                        ForEach(module.shown) { k in
+                            QuickToggleTile(module: module, kind: k)
+                        }
                     }
-                }
-                .padding(.vertical, 1)
+                    .padding(.vertical, 2)
                 }
             }
         }
+        .padding(.horizontal, 4)
     }
 }
 
@@ -532,72 +530,63 @@ private struct QuickToggleTile: View {
 
     var body: some View {
         let on = kind.isStateful && module.isOn(kind)
-        ZStack(alignment: .trailing) {
+        let size: CGFloat = compact ? 34 : 42
+        ZStack(alignment: .topTrailing) {
             Button { module.run(kind) } label: {
-                HStack(spacing: 8) {
+                VStack(spacing: 5) {
                     Image(systemName: kind.symbol)
-                        .font(.system(size: compact ? 11 : 12, weight: .semibold))
-                        .frame(width: compact ? 22 : 26, height: compact ? 22 : 26)
-                        .background(Circle().fill(on ? Color.black.opacity(0.16) : Color.white.opacity(hover ? 0.14 : 0.08)))
+                        .font(.system(size: compact ? 14 : 17, weight: .semibold))
+                        .foregroundStyle(on ? Color.black : Color.white)
+                        .frame(width: size, height: size)
+                        .background(Circle().fill(on ? Color.white : Color.white.opacity(hover ? 0.20 : 0.12)))
                     if !compact {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(kind.title)
-                                .font(.system(size: 11, weight: .semibold))
-                                .lineLimit(2)
-                                .minimumScaleFactor(0.85)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if let sub = subtitle {
-                                sub.font(.system(size: 10)).opacity(0.8).lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 0)
+                        Group { if showsCountdown { countdown } else { Text(label) } }
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(on ? Color.white : Theme.secondary)
+                            .lineLimit(1).minimumScaleFactor(0.8)
                     }
                 }
-                .padding(.leading, compact ? 0 : 9)
-                .padding(.trailing, compact ? 0 : hasDuration ? 34 : 9)
-                .padding(.vertical, compact ? 9 : 7)
-                .frame(maxWidth: .infinity, alignment: compact ? .center : .leading)
-                .help(kind.title)
-                .foregroundStyle(on ? Color.black : Color.white)
-                .background(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(on ? Theme.accent : (hover ? Theme.cardHover : Theme.card))
-                )
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .stroke(on ? Color.clear : Theme.stroke, lineWidth: 0.5))
-                .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: on)
             }
             .buttonStyle(.plain)
             .onHover { hover = $0 }
+            .help(kind.title)
             .accessibilityLabel(kind.title)
             .accessibilityValue(kind.isStateful ? (on ? "On" : "Off") : "")
             .disabled(module.commandRunning && kind != .keepAwake && kind != .sleepTimer)
 
             if !compact, kind == .keepAwake {
-                DurationMenu(options: QuickToggleDuration.awake) { minutes in
-                    module.startAwake(minutes: minutes, remember: true)
-                }
+                DurationMenu(options: QuickToggleDuration.awake) { module.startAwake(minutes: $0, remember: true) }
             }
             if !compact, kind == .sleepTimer {
-                DurationMenu(options: QuickToggleDuration.sleep) { minutes in
-                    module.startSleepTimer(minutes: minutes, remember: true)
-                }
+                DurationMenu(options: QuickToggleDuration.sleep) { module.startSleepTimer(minutes: $0, remember: true) }
             }
         }
     }
 
-    private var hasDuration: Bool { kind == .keepAwake || kind == .sleepTimer }
-
-    private var subtitle: AnyView? {
-        if kind == .keepAwake, module.awakeOn {
-            return AnyView(TileCountdown(ends: module.awakeEnds, fallback: "On · indefinitely"))
+    private var short: String {
+        switch kind {
+        case .darkMode: "Dark mode"
+        case .hideDesktopIcons: "Desktop icons"
+        case .keepAwake: "Awake"
+        case .sleepTimer: "Sleep timer"
+        case .lockScreen: "Lock"
+        case .screensaver: "Screensaver"
+        case .emptyTrash: "Empty Trash"
+        case .ejectAll: "Eject all"
+        case .showHiddenFiles: "Hidden files"
         }
-        if kind == .sleepTimer, module.sleepOn {
-            return AnyView(TileCountdown(ends: module.sleepEnds, fallback: "Scheduled"))
-        }
-        return nil
     }
+
+    @ViewBuilder private var countdown: some View {
+        if kind == .keepAwake, module.awakeOn { TileCountdown(ends: module.awakeEnds, fallback: "On") }
+        else if kind == .sleepTimer, module.sleepOn { TileCountdown(ends: module.sleepEnds, fallback: "Set") }
+    }
+
+    private var label: String { short }
+    private var showsCountdown: Bool { (kind == .keepAwake && module.awakeOn) || (kind == .sleepTimer && module.sleepOn) }
 }
 
 /// Small chevron in a tile corner that starts the tile with a chosen duration.
@@ -611,15 +600,15 @@ private struct DurationMenu: View {
                 Button(o.label) { onPick(o.minutes) }
             }
         } label: {
-            Image(systemName: "ellipsis.circle")
-                .font(.system(size: 11, weight: .semibold))
+            Image(systemName: "ellipsis")
+                .font(.system(size: 9, weight: .bold))
                 .foregroundStyle(Theme.secondary)
-                .frame(width: 20, height: 20)
+                .frame(width: 16, height: 16)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .padding(.trailing, 6)
+        .padding(.trailing, 4)
         .help("Choose duration")
         .accessibilityLabel("Choose duration")
     }

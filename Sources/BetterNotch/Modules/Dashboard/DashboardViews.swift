@@ -22,100 +22,129 @@ struct DashboardView: View {
     @ObservedObject var module: DashboardModule
     @ObservedObject private var registry = ModuleRegistry.shared
     @State private var showProfiles = false
+    @State private var editing = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private let spacing: CGFloat = 8
 
     var body: some View {
         VStack(spacing: 6) {
-            if module.showHeaderBar { DashHeaderBar(module: module, showProfiles: $showProfiles, reduceMotion: reduceMotion) }
-            GeometryReader { g in
-                let rows = module.resolvedRows()
-                let rowH = (g.size.height - spacing * CGFloat(max(0, rows.count - 1))) / CGFloat(max(1, rows.count))
-                let unit = (g.size.width - spacing * CGFloat(DashboardModule.slotCount - 1)) / CGFloat(DashboardModule.slotCount)
-                VStack(spacing: spacing) {
-                    ForEach(Array(rows.enumerated()), id: \.offset) { r, row in
-                        if r > 0 && module.flat { Rectangle().fill(Theme.stroke).frame(height: 0.5).padding(.vertical, -spacing / 2) }
-                        HStack(spacing: spacing) {
-                            ForEach(Array(row.enumerated()), id: \.element.id) { i, res in
-                                if i > 0 && module.flat { Rectangle().fill(Theme.stroke).frame(width: 0.5).padding(.horizontal, -spacing / 2) }
-                                DashSlotView(module: module, resolved: res, hideHeader: module.active.hideHeaders)
-                                    .frame(width: res.slot.wide ? unit * 2 + spacing : unit, height: rowH)
-                            }
-                        }
-                        .frame(width: g.size.width, height: rowH, alignment: .leading)
-                    }
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if showProfiles {
-                    DashProfileBar(module: module) { withAnimation(reduceMotion ? nil : .spring(duration: 0.25)) { showProfiles = false } }
-                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                        .padding(.bottom, 2)
-                }
+            DashHeaderBar(module: module, showProfiles: $showProfiles, editing: $editing, reduceMotion: reduceMotion)
+            DashGrid(module: module, editing: editing)
+                .blur(radius: showProfiles ? 6 : 0)
+                .opacity(showProfiles ? 0.35 : 1)
+                .allowsHitTesting(!showProfiles)
+        }
+        .overlay(alignment: .bottom) {
+            if showProfiles {
+                DashProfileBar(module: module) { withAnimation(reduceMotion ? nil : .spring(duration: 0.25)) { showProfiles = false } }
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    .padding(.bottom, 4)
             }
         }
         .notchStyle()
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: module.activeID)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: editing)
     }
 }
+
+/// One or two rows of slots. Flat style: hairlines between widgets; cards style: rounded cards.
+private struct DashGrid: View {
+    @ObservedObject var module: DashboardModule
+    let editing: Bool
+
+    var body: some View {
+        GeometryReader { g in
+            let rows = module.resolvedRows()
+            let flat = module.flat
+            let gapW: CGFloat = flat ? 13 : 8
+            let gapH: CGFloat = flat ? 9 : 8
+            let rowH = max(0, (g.size.height - gapH * CGFloat(max(0, rows.count - 1))) / CGFloat(max(1, rows.count)))
+            let unit = max(0, (g.size.width - gapW * CGFloat(DashboardModule.slotCount - 1)) / CGFloat(DashboardModule.slotCount))
+            VStack(spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { r, row in
+                    if r > 0 {
+                        ZStack {
+                            if flat { Rectangle().fill(Theme.divider).frame(height: 1).padding(.horizontal, 6) }
+                        }
+                        .frame(height: gapH)
+                    }
+                    HStack(spacing: 0) {
+                        ForEach(Array(row.enumerated()), id: \.element.id) { i, res in
+                            if i > 0 {
+                                ZStack { if flat { NotchVDivider() } }.frame(width: gapW)
+                            }
+                            DashSlotView(module: module, resolved: res, hideHeader: module.active.hideHeaders, editing: editing)
+                                .frame(width: res.slot.wide ? unit * 2 + gapW : unit, height: rowH)
+                        }
+                    }
+                    .frame(width: max(0, g.size.width), height: rowH, alignment: .leading)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Header
 
 private struct DashHeaderBar: View {
     @ObservedObject var module: DashboardModule
     @Binding var showProfiles: Bool
+    @Binding var editing: Bool
     var reduceMotion = false
     @ObservedObject private var registry = ModuleRegistry.shared
-    @State private var hoverProfile = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text("Dashboard").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.9)).lineLimit(1).fixedSize()
-            Button { withAnimation(reduceMotion ? nil : .spring(duration: 0.25)) { showProfiles.toggle() } } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: module.active.symbol).font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.accent)
-                    Text(module.active.name).font(.system(size: 10, weight: .semibold)).lineLimit(1).truncationMode(.tail)
-                        .frame(maxWidth: 110, alignment: .leading)
-                    Image(systemName: showProfiles ? "chevron.down" : "chevron.right").font(.system(size: 7, weight: .bold)).foregroundStyle(Theme.tertiary)
-                }
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Capsule().fill(hoverProfile || showProfiles ? Theme.cardHover : Theme.card))
-                .overlay(Capsule().stroke(Theme.stroke, lineWidth: 0.5))
+        NotchHeader("Dashboard") {
+            NotchChip(module.active.name, symbol: module.active.symbol, tint: module.active.tint, chevron: true) {
+                withAnimation(reduceMotion ? nil : .spring(duration: 0.25)) { showProfiles.toggle() }
             }
-            .buttonStyle(.plain)
-            .onHover { hoverProfile = $0 }
-            .accessibilityLabel("Profile \(module.active.name)")
             .help("\(module.activeReason). Click to switch profile.")
-
-            if !module.actionNames.isEmpty {
-                Menu {
-                    ForEach(module.actionNames, id: \.self) { n in Button(n) { MXShortcuts.shared.run(n) } }
-                } label: {
-                    Image(systemName: "bolt.fill").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary)
-                }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .accessibilityLabel("Run a shortcut")
-                .help("Run a shortcut")
-            }
-            if module.isManual {
-                Image(systemName: "pin.fill").font(.system(size: 8)).foregroundStyle(Theme.tertiary).help(module.activeReason)
-            }
-            Spacer(minLength: 4)
-            if registry.isEnabled("weather"), let w = registry.module("weather") as? WeatherModule {
+            .accessibilityLabel("Profile \(module.active.name), switch profile")
+            autoButton
+        } trailing: {
+            NotchIconButton(symbol: editing ? "checkmark" : "square.and.pencil", size: 22,
+                            help: editing ? "Done editing" : "Edit widgets", tint: editing ? Theme.blue : .white) { editing.toggle() }
+            NotchIconButton(symbol: "gearshape.fill", size: 22, help: "Dashboard settings") { SettingsWindow.show(module: "dashboard") }
+            if module.showHeaderBar, registry.isEnabled("weather"), let w = registry.module("weather") as? WeatherModule {
                 DashWeatherGlance(weather: w)
             }
-            TimelineView(.everyMinute) { ctx in
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        Text(ctx.date, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated))
-                            .foregroundStyle(Theme.secondary)
-                        Text(ctx.date, format: .dateTime.hour().minute()).monospacedDigit()
-                    }
-                    Text(ctx.date, format: .dateTime.hour().minute()).monospacedDigit()
-                }
-                .font(.system(size: 10, weight: .semibold))
-                .lineLimit(1)
-            }
+            NotchIconButton(symbol: "arrow.clockwise", size: 22, help: "Refresh widgets") { refresh() }
         }
-        .frame(height: 20)
+    }
+
+    /// Bolt: lit while profiles switch automatically (schedule / Focus); click to pin or resume.
+    private var autoButton: some View {
+        let auto = !module.isManual
+        return Button {
+            if auto { module.select(module.activeID, pin: true) } else { module.clearManual() }
+        } label: {
+            Image(systemName: auto ? "bolt.fill" : "bolt.slash.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(auto ? Theme.yellow : Theme.tertiary)
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(auto ? "Switching automatically (\(module.activeReason)). Click to keep \(module.active.name)."
+                   : "\(module.active.name) is held (\(module.activeReason)). Click to switch automatically again.")
+        .accessibilityLabel(auto ? "Automatic profile switching on" : "Automatic profile switching off")
+        .contextMenu {
+            if !module.actionNames.isEmpty {
+                Section("Run shortcut") {
+                    ForEach(module.actionNames, id: \.self) { n in Button(n) { MXShortcuts.shared.run(n) } }
+                }
+            }
+            Button("Resume automatic switching") { module.clearManual() }.disabled(auto)
+        }
+    }
+
+    private func refresh() {
+        MXAppCatalog.shared.rescan(force: true)
+        MXIconCache.invalidate()
+        if !module.actionNames.isEmpty { MXShortcuts.shared.reload() }
+        DashAgenda.shared.refresh(force: true)
+        if registry.isEnabled("weather"), let w = registry.module("weather") as? WeatherModule { w.refresh() }
+        module.evaluate()
+        module.objectWillChange.send()
     }
 }
 
@@ -126,11 +155,12 @@ private struct DashWeatherGlance: View {
         if let s = weather.snapshot {
             Button { Notch.open(tab: "weather") } label: {
                 HStack(spacing: 4) {
-                    Text(WeatherFormat.temp(s.now.temperature, fahrenheit: fahrenheit))
-                        .font(.system(size: 11, weight: .semibold, design: .rounded)).monospacedDigit()
+                    Text(WeatherFormat.tempUnit(s.now.temperature, fahrenheit: fahrenheit))
+                        .font(.system(size: 13, weight: .bold)).monospacedDigit()
                     Image(systemName: WeatherCondition(code: s.now.code).symbol(isDay: s.now.isDay))
-                        .font(.system(size: 11)).symbolRenderingMode(.multicolor)
+                        .font(.system(size: 12)).symbolRenderingMode(.multicolor)
                 }
+                .padding(.horizontal, 2)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Weather \(s.place), open forecast")
@@ -138,6 +168,8 @@ private struct DashWeatherGlance: View {
         }
     }
 }
+
+// MARK: - Profiles bar
 
 /// Bottom sheet listing profiles as chips, like a quick switcher.
 private struct DashProfileBar: View {
@@ -147,7 +179,7 @@ private struct DashProfileBar: View {
     var body: some View {
         HStack(spacing: 8) {
             Text("Profiles").font(.system(size: 11, weight: .bold)).lineLimit(1).fixedSize()
-            Rectangle().fill(Theme.stroke).frame(width: 0.5, height: 22)
+            Rectangle().fill(Theme.divider).frame(width: 1, height: 24)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(module.profiles) { p in chip(p) }
@@ -156,37 +188,34 @@ private struct DashProfileBar: View {
                         module.select(id)
                     }
                 }
+                .padding(.vertical, 1)
             }
-            Button { module.clearManual() } label: {
-                Image(systemName: "clock.arrow.2.circlepath").font(.system(size: 10, weight: .semibold)).foregroundStyle(module.isManual ? Theme.accent : Theme.tertiary)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Automatic profile switching")
-            .help(module.isManual ? "Go back to automatic switching" : "Switching automatically (\(module.activeReason))")
+            .fixedSize(horizontal: false, vertical: true)
             NotchIconButton(symbol: "xmark", size: 20, help: "Close") { close() }
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(white: 0.09)).shadow(color: .black.opacity(0.6), radius: 10, y: -2))
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(white: 0.11)).shadow(color: .black.opacity(0.6), radius: 12, y: -2))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Theme.stroke, lineWidth: 0.5))
+        .padding(.horizontal, 24)
     }
 
     private func chip(_ p: DashProfile) -> some View {
         DashProfileChip(profile: p, on: p.id == module.activeID) { module.select(p.id) }
-
-        .contextMenu {
-            Button("Use and pin") { module.select(p.id, pin: true) }
-            Button("Duplicate") { _ = module.addProfile(name: p.name + " copy", copying: p) }
-            Menu("Rows") {
-                Button("One row") { if let i = module.profiles.firstIndex(where: { $0.id == p.id }) { module.profiles[i].rows = 1 } }
-                Button("Two rows") { if let i = module.profiles.firstIndex(where: { $0.id == p.id }) { module.profiles[i].rows = 2 } }
-            }
-            Divider()
-            Button("Delete", role: .destructive) {
-                if DashConfirm.ask("Delete profile \u{201C}\(p.name)\u{201D}?", detail: "Its schedules and Focus rules are removed too.", button: "Delete") {
-                    module.deleteProfile(p.id)
+            .contextMenu {
+                Button("Use and pin") { module.select(p.id, pin: true) }
+                Button("Duplicate") { _ = module.addProfile(name: p.name + " copy", copying: p) }
+                Menu("Rows") {
+                    Button("One row") { if let i = module.profiles.firstIndex(where: { $0.id == p.id }) { module.profiles[i].rows = 1 } }
+                    Button("Two rows") { if let i = module.profiles.firstIndex(where: { $0.id == p.id }) { module.profiles[i].rows = 2 } }
                 }
-            }.disabled(module.profiles.count < 2)
-        }
+                Button("Edit in Settings…") { SettingsWindow.show(module: "dashboard") }
+                Divider()
+                Button("Delete", role: .destructive) {
+                    if DashConfirm.ask("Delete profile \u{201C}\(p.name)\u{201D}?", detail: "Its schedules and Focus rules are removed too.", button: "Delete") {
+                        module.deleteProfile(p.id)
+                    }
+                }.disabled(module.profiles.count < 2)
+            }
     }
 }
 
@@ -198,22 +227,23 @@ private struct DashProfileChip: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 7) {
-                Image(systemName: profile.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(on ? Theme.accent : Theme.secondary)
+            HStack(spacing: 8) {
+                Image(systemName: profile.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(profile.tint)
+                    .frame(width: 16)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(profile.name).font(.system(size: 11, weight: .semibold)).lineLimit(1).truncationMode(.tail)
-                        .frame(maxWidth: 104, alignment: .leading)
+                    Text(profile.name).font(.system(size: 11, weight: .bold)).lineLimit(1).truncationMode(.tail)
+                        .frame(maxWidth: 96, alignment: .leading)
                     Text(profile.widgetCount == 1 ? "1 widget" : "\(profile.widgetCount) widgets")
-                        .font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1)
+                        .font(.system(size: 9, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(1)
                 }
                 if on {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(.white)
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 14)).foregroundStyle(.white)
                 }
             }
-            .padding(.horizontal, 9).padding(.vertical, 4)
-            .background(Capsule().fill(on || hover ? Theme.cardHover : Theme.card))
-            .overlay(Capsule().stroke(on ? Theme.secondary.opacity(0.5) : Theme.stroke, lineWidth: on ? 1 : 0.5))
-            .contentShape(Capsule())
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(on ? Theme.cardHover : (hover ? Theme.rowHover : Theme.row)))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(on ? Color.white.opacity(0.28) : Theme.stroke, lineWidth: on ? 1 : 0.5))
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
@@ -233,13 +263,14 @@ private struct DashNewProfileButton: View {
                 Text("New").font(.system(size: 10, weight: .semibold))
             }
             .foregroundStyle(hover ? Color.white : Theme.secondary)
-            .padding(.horizontal, 10).padding(.vertical, 8)
+            .padding(.horizontal, 12).frame(height: 32)
             .overlay(Capsule().strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [3, 3])).foregroundStyle(hover ? Theme.secondary : Theme.tertiary))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .help("Add a profile")
+        .accessibilityLabel("New profile")
     }
 }
 
@@ -249,50 +280,67 @@ private struct DashSlotView: View {
     @ObservedObject var module: DashboardModule
     let resolved: DashboardModule.Resolved
     let hideHeader: Bool
+    let editing: Bool
     @State private var hover = false
 
     var body: some View {
         content
             .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
             .background(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
-                .fill(Color.white.opacity(hover && module.flat ? 0.04 : 0)))
+                .fill(Color.white.opacity(hover && module.flat && !editing ? 0.03 : 0)))
+            .overlay {
+                if editing && resolved.slot.kind != .empty {
+                    DashEditOverlay(module: module, index: resolved.index, slot: resolved.slot)
+                }
+            }
             .onHover { hover = $0 }
             .contextMenu { DashSlotMenu(module: module, index: resolved.index, slot: resolved.slot) }
     }
+
+    private var flat: Bool { module.flat }
 
     @ViewBuilder private var content: some View {
         switch resolved.slot.kind {
         case .module, .auto:
             if let m = resolved.module {
-                Group {
-                    if module.flat {
-                        m.widgetView().padding(.horizontal, 6).padding(.vertical, 4)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    } else {
-                        NotchCard(padding: 10) { m.widgetView() }
-                    }
+                DashFrame(title: m.title, symbol: m.symbol, hideHeader: hideHeader || !module.widgetTitles, flat: flat,
+                          titleAction: m.hasNotchTab ? { Notch.open(tab: m.id) } : nil) {
+                    m.widgetView()
+                        .environment(\.dashboardTitlesWidget, !(hideHeader || !module.widgetTitles))
+                        .font(.system(size: 11))
                 }
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { Notch.open(tab: m.id) }
-                    .help("Double-click to open \(m.title)")
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { if m.hasNotchTab { Notch.open(tab: m.id) } }
+                .help(m.hasNotchTab ? "Double-click to open \(m.title)" : m.title)
             } else {
                 DashEmptySlot(module: module, index: resolved.index)
             }
         case .launcher:
-            DashFrame(title: module.launcher(resolved.slot.ref)?.name ?? "Launcher", symbol: "square.grid.3x3.fill", hideHeader: hideHeader, flat: module.flat) {
+            DashFrame(title: "Launcher", symbol: "square.grid.2x2.fill", hideHeader: hideHeader, flat: flat,
+                      accessory: AnyView(DashLauncherPager(module: module, index: resolved.index, slot: resolved.slot))) {
                 DashLauncherContent(module: module, setID: resolved.slot.ref)
             }
         case .actions:
-            DashFrame(title: "Shortcuts", symbol: "bolt.fill", hideHeader: hideHeader, flat: module.flat) {
+            DashFrame(title: "Shortcuts", symbol: "bolt.circle.fill", hideHeader: hideHeader, flat: flat) {
                 DashActionsContent(module: module)
             }
         case .quote:
-            DashFrame(title: "Quote", symbol: "quote.opening", hideHeader: hideHeader, flat: module.flat) {
-                DashQuoteContent(module: module, wide: resolved.slot.wide)
-            }
+            // The quote is its own gradient card in both styles.
+            DashQuoteCard(module: module, wide: resolved.slot.wide)
+                .padding(.vertical, flat ? 2 : 0)
         case .clock:
-            DashFrame(title: "Today", symbol: "clock.fill", hideHeader: hideHeader, flat: module.flat) {
-                DashClockContent(wide: resolved.slot.wide)
+            DashFrame(title: "Today", symbol: "calendar", hideHeader: true, flat: flat) {
+                DashDateCard(wide: resolved.slot.wide)
+            }
+        case .progress:
+            DashFrame(title: "Day Progress", symbol: "sun.horizon.fill", tint: Theme.yellow, hideHeader: hideHeader, flat: flat,
+                      accessory: AnyView(Text(DashDayProgress.hoursLabel(module.workStart, module.workEnd))
+                        .font(.system(size: 9, weight: .medium)).foregroundStyle(Theme.secondary).monospacedDigit())) {
+                DashDayProgress(module: module)
+            }
+        case .calculator:
+            DashFrame(title: "Calculator", symbol: "plus.forwardslash.minus", hideHeader: hideHeader, flat: flat) {
+                DashCalculator()
             }
         case .empty:
             DashEmptySlot(module: module, index: resolved.index)
@@ -300,7 +348,38 @@ private struct DashSlotView: View {
     }
 }
 
-/// Picker for what a slot shows. Used by the context menu and the empty-slot button.
+/// Dashed outline and a picker button on every slot while editing.
+private struct DashEditOverlay: View {
+    @ObservedObject var module: DashboardModule
+    let index: Int
+    let slot: DashSlot
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
+            .strokeBorder(Theme.blue.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            .background(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).fill(Color.black.opacity(0.25)))
+            .overlay {
+                Menu {
+                    DashSlotMenu(module: module, index: index, slot: slot)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: slot.kind == .module ? "square.grid.2x2" : slot.kind.symbol).font(.system(size: 10, weight: .bold))
+                        Text("Change").font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 10).frame(height: 22)
+                    .background(Capsule().fill(Color.white))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("Change this widget")
+            }
+            .contentShape(Rectangle())
+    }
+}
+
+/// Picker for what a slot shows. Used by the context menu, edit mode and the empty-slot button.
 private struct DashSlotMenu: View {
     @ObservedObject var module: DashboardModule
     let index: Int
@@ -311,7 +390,7 @@ private struct DashSlotMenu: View {
             Button { module.setSlot(index, DashSlot(kind: .auto)) } label: { Label("Automatic", systemImage: "wand.and.stars") }
             Divider()
             ForEach(module.widgetCandidates, id: \.id) { m in
-                Button { module.setSlot(index, DashSlot(kind: .module, ref: m.id)) } label: { Label(m.title, systemImage: m.symbol) }
+                Button { module.setSlot(index, DashSlot(kind: .module, ref: m.id, wide: slot.wide)) } label: { Label(m.title, systemImage: m.symbol) }
             }
             Divider()
             ForEach(module.launchers) { l in
@@ -319,9 +398,9 @@ private struct DashSlotMenu: View {
                     Label("Launcher · \(l.name)", systemImage: "square.grid.3x3.fill")
                 }
             }
-            Button { module.setSlot(index, DashSlot(kind: .actions, wide: slot.wide)) } label: { Label("Shortcuts", systemImage: "bolt.fill") }
-            Button { module.setSlot(index, DashSlot(kind: .clock, wide: slot.wide)) } label: { Label("Clock & progress", systemImage: "clock.fill") }
-            Button { module.setSlot(index, DashSlot(kind: .quote, wide: slot.wide)) } label: { Label("Quote", systemImage: "quote.opening") }
+            ForEach([DashSlotKind.clock, .progress, .calculator, .quote, .actions]) { k in
+                Button { module.setSlot(index, DashSlot(kind: k, wide: slot.wide)) } label: { Label(k.title, systemImage: k.symbol) }
+            }
             Divider()
             Button { module.setSlot(index, DashSlot(kind: .empty)) } label: { Label("Empty", systemImage: "square.dashed") }
         }
@@ -348,49 +427,105 @@ private struct DashEmptySlot: View {
             }
             .foregroundStyle(hover ? Theme.secondary : Theme.tertiary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
-                    .fill(hover ? Theme.card : .clear)
-            )
+            .background(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).fill(hover ? Theme.row : .clear))
             .overlay(
                 RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
                     .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
-                    .foregroundStyle(Theme.stroke.opacity(hover ? 3 : 2))
+                    .foregroundStyle(Color.white.opacity(hover ? 0.3 : 0.18))
             )
             .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .onHover { hover = $0 }
+        .accessibilityLabel("Add widget")
     }
 }
 
-/// Card with an optional small header row.
+/// Widget with a small title row: icon + bold name, optional trailing accessory.
 private struct DashFrame<Content: View>: View {
     let title: String
     let symbol: String
+    var tint: Color = .white
     let hideHeader: Bool
     var flat = false
+    var accessory: AnyView? = nil
+    var titleAction: (() -> Void)? = nil
     @ViewBuilder var content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if !hideHeader {
                 HStack(spacing: 5) {
-                    Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary)
-                    Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary).lineLimit(1)
+                    titleLabel
+                    Spacer(minLength: 4)
+                    if let accessory { accessory }
                 }
+                .frame(height: 16)
             }
             content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .padding(.horizontal, flat ? 6 : 9).padding(.vertical, flat ? 4 : 8)
+        .padding(.horizontal, flat ? 6 : 10).padding(.vertical, flat ? 4 : 9)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).fill(flat ? Color.clear : Theme.card))
         .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).stroke(flat ? Color.clear : Theme.stroke, lineWidth: 0.5))
     }
+
+    @ViewBuilder private var titleLabel: some View {
+        let label = HStack(spacing: 5) {
+            Image(systemName: symbol).font(.system(size: 10, weight: .bold)).foregroundStyle(tint)
+            Text(title).font(.system(size: 11.5, weight: .bold)).foregroundStyle(.white).lineLimit(1)
+        }
+        .accessibilityAddTraits(.isHeader)
+        if let titleAction {
+            Button(action: titleAction) { label.contentShape(Rectangle()) }.buttonStyle(.plain).help("Open \(title)")
+        } else {
+            label
+        }
+    }
 }
 
 // MARK: - Launcher
+
+/// "‹ › Set 1 of 2": cycles this slot through the launcher sets.
+private struct DashLauncherPager: View {
+    @ObservedObject var module: DashboardModule
+    let index: Int
+    let slot: DashSlot
+
+    var body: some View {
+        let sets = module.launchers
+        if sets.count > 1 {
+            let cur = sets.firstIndex { $0.id == slot.ref } ?? 0
+            HStack(spacing: 3) {
+                pagerButton("chevron.left", "Previous set") { go(sets, cur - 1) }
+                pagerButton("chevron.right", "Next set") { go(sets, cur + 1) }
+                Text("Set \(cur + 1) of \(sets.count)").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.secondary)
+                    .monospacedDigit().lineLimit(1).fixedSize()
+                    .help(sets[cur].name)
+            }
+        } else if let s = sets.first {
+            Text(s.name).font(.system(size: 9, weight: .medium)).foregroundStyle(Theme.tertiary).lineLimit(1)
+        }
+    }
+
+    private func pagerButton(_ symbol: String, _ help: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.secondary)
+                .frame(width: 14, height: 14).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help(help).accessibilityLabel(help)
+    }
+
+    private func go(_ sets: [LauncherSet], _ i: Int) {
+        let n = sets.count
+        let next = sets[((i % n) + n) % n]
+        var s = slot
+        s.kind = .launcher
+        s.ref = next.id
+        module.setSlot(index, s)
+    }
+}
 
 private struct DashLauncherContent: View {
     @ObservedObject var module: DashboardModule
@@ -404,7 +539,7 @@ private struct DashLauncherContent: View {
             if let set = module.launcher(setID) {
                 if set.items.isEmpty {
                     VStack(spacing: 4) {
-                        Image(systemName: "tray.and.arrow.down").font(.system(size: 16)).foregroundStyle(Theme.accent)
+                        Image(systemName: "tray.and.arrow.down").font(.system(size: 16)).foregroundStyle(Theme.blue)
                         Text("Drop apps, folders or files").font(.system(size: 10)).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -418,7 +553,7 @@ private struct DashLauncherContent: View {
                     .font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(3)
             }
         }
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.accent, lineWidth: dropping ? 1.5 : 0))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.blue, lineWidth: dropping ? 1.5 : 0))
         .onDrop(of: [UTType.fileURL], isTargeted: $dropping) { providers in
             for p in providers {
                 _ = p.loadObject(ofClass: URL.self) { url, _ in
@@ -442,53 +577,50 @@ private struct DashLauncherContent: View {
 
     private func grid(_ set: LauncherSet) -> some View {
         GeometryReader { g in
-            let icon: CGFloat = 30
-            let perRow = max(1, min(set.perRow, Int((g.size.width + 6) / (icon + 8))))
-            let labelled = g.size.height >= 2 * 46 || (g.size.height >= 46 && g.size.height < 72)
-            let rowH: CGFloat = labelled ? 46 : 38
-            let paged = set.style == .pages
-            let usableH = g.size.height - (paged ? 10 : 0)
+            let icon: CGFloat = 32
+            let perRow = max(1, min(set.perRow, Int((g.size.width + 4) / (icon + 4))))
+            let labelled = g.size.height >= 2 * 50
+            let rowH: CGFloat = labelled ? 48 : 38
+            let usableH = g.size.height - 10
             let rows = max(1, Int((usableH + 2) / rowH))
             let capacity = perRow * rows
             let pages = max(1, Int(ceil(Double(set.items.count) / Double(capacity))))
             let current = min(page, pages - 1)
-            let overflow = !paged && set.items.count > capacity
-            let shown: [LauncherItem] = paged
-                ? Array(set.items.dropFirst(current * capacity).prefix(capacity))
-                : Array(set.items.prefix(overflow ? capacity - 1 : capacity))
+            // Icons and Pages both page through the set; the dots show where you are.
+            let shown = Array(set.items.dropFirst(current * capacity).prefix(capacity))
             VStack(spacing: 2) {
+                Spacer(minLength: 0)
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: perRow), spacing: 2) {
                     ForEach(shown) { item in
                         DashLaunchButton(module: module, setID: setID, item: item, size: icon, layout: labelled ? .labelled : .icon)
                             .frame(height: rowH)
                     }
-                    if overflow {
-                        Button { showAll = true } label: {
-                            Text("+\(set.items.count - capacity + 1)")
-                                .font(.system(size: 11, weight: .semibold))
-                                .frame(width: icon, height: icon)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(Theme.cardHover))
-                                .frame(height: rowH)
-                        }
-                        .buttonStyle(.plain)
-                        .popover(isPresented: $showAll) { DashLauncherPopover(module: module, setID: setID) }
-                    }
                 }
                 Spacer(minLength: 0)
-                if paged && pages > 1 {
-                    HStack(spacing: 5) {
+                HStack(spacing: 4) {
+                    if pages > 1 {
                         ForEach(0..<pages, id: \.self) { i in
-                            Circle().fill(i == current ? Theme.accent : Theme.tertiary).frame(width: 5, height: 5)
+                            Capsule().fill(i == current ? Color.white : Theme.tertiary)
+                                .frame(width: i == current ? 12 : 4, height: 4)
                                 .onTapGesture { page = i }
+                                .accessibilityLabel("Page \(i + 1) of \(pages)")
                         }
                     }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 8)
+                }
+                .frame(maxWidth: .infinity).frame(height: 8)
+                .overlay(alignment: .trailing) {
+                    if set.items.count > capacity {
+                        Button { showAll = true } label: {
+                            Image(systemName: "ellipsis").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.secondary)
+                                .frame(width: 18, height: 10).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help("Show all \(set.items.count)")
+                        .popover(isPresented: $showAll) { DashLauncherPopover(module: module, setID: setID) }
+                    }
                 }
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 20).onEnded { v in
-                guard paged else { return }
                 if v.translation.width < -20 { page = min(current + 1, pages - 1) }
                 if v.translation.width > 20 { page = max(current - 1, 0) }
             })
@@ -615,64 +747,76 @@ private struct DashActionsContent: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text("Pick shortcuts under Settings → Dashboard.").font(.system(size: 10)).foregroundStyle(Theme.secondary)
                 Button("Open Shortcuts") { NSWorkspace.shared.open(URL(string: "shortcuts://")!) }
-                    .buttonStyle(.plain).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.accent)
+                    .buttonStyle(.plain).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.blue)
+            }
+        } else if module.actionsStyle == .list {
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 3) { ForEach(module.actionNames, id: \.self) { DashShortcutRow(name: $0) } }
             }
         } else {
             GeometryReader { g in
-                let tile: CGFloat = 26
-                let perRow = max(1, min(10, Int((g.size.width + 4) / (tile + 12))))
-                let rowH: CGFloat = 42
-                let paged = module.actionsStyle == .pages
-                let rows = max(1, Int((g.size.height - (paged ? 10 : 0) + 2) / rowH))
+                let tile: CGFloat = 34
+                let perRow = max(1, min(10, Int((g.size.width + 6) / (tile + 10))))
+                let labelled = g.size.height >= 56
+                let rowH: CGFloat = labelled ? 50 : 40
+                let rows = max(1, Int((g.size.height - 8 + 2) / rowH))
                 let cap = perRow * rows
                 let pages = max(1, Int(ceil(Double(module.actionNames.count) / Double(cap))))
                 let cur = min(page, pages - 1)
-                let names = Array(module.actionNames.dropFirst(paged ? cur * cap : 0).prefix(cap))
+                let names = Array(module.actionNames.dropFirst(cur * cap).prefix(cap))
                 VStack(spacing: 2) {
-                    if module.actionsStyle == .list {
-                        ScrollView(showsIndicators: false) {
-                            VStack(spacing: 3) { ForEach(module.actionNames, id: \.self) { DashShortcutRow(name: $0) } }
-                        }
-                    } else {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: perRow), spacing: 2) {
-                            ForEach(names, id: \.self) { DashShortcutTile(name: $0, size: tile).frame(height: rowH) }
-                        }
-                        Spacer(minLength: 0)
-                        if paged && pages > 1 {
-                            HStack(spacing: 5) {
-                                ForEach(0..<pages, id: \.self) { i in
-                                    Circle().fill(i == cur ? Theme.accent : Theme.tertiary).frame(width: 5, height: 5).onTapGesture { page = i }
-                                }
+                    Spacer(minLength: 0)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: perRow), spacing: 2) {
+                        ForEach(names, id: \.self) { DashShortcutTile(name: $0, size: tile, labelled: labelled).frame(height: rowH) }
+                    }
+                    Spacer(minLength: 0)
+                    HStack(spacing: 4) {
+                        if pages > 1 {
+                            ForEach(0..<pages, id: \.self) { i in
+                                Capsule().fill(i == cur ? Color.white : Theme.tertiary).frame(width: i == cur ? 12 : 4, height: 4)
+                                    .onTapGesture { page = i }
                             }
-                            .frame(maxWidth: .infinity).frame(height: 8)
                         }
                     }
+                    .frame(maxWidth: .infinity).frame(height: 6)
                 }
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 20).onEnded { v in
+                    if v.translation.width < -20 { page = min(cur + 1, pages - 1) }
+                    if v.translation.width > 20 { page = max(cur - 1, 0) }
+                })
             }
         }
     }
 }
 
+/// Round dark button with a tinted bolt; a dot below while it runs.
 private struct DashShortcutTile: View {
     let name: String
     let size: CGFloat
+    var labelled = true
     @ObservedObject private var shortcuts = MXShortcuts.shared
     @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let running = shortcuts.running == name
         Button { shortcuts.run(name) } label: {
             VStack(spacing: 3) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(LinearGradient(colors: [MXShortcuts.tint(for: name), MXShortcuts.tint(for: name).opacity(0.65)], startPoint: .top, endPoint: .bottom))
-                    if shortcuts.running == name { ProgressView().controlSize(.mini) }
-                    else { Image(systemName: "bolt.fill").font(.system(size: size * 0.45, weight: .bold)).foregroundStyle(.white) }
+                    Circle().fill(hover ? Theme.cardHover : Theme.card)
+                    Circle().stroke(running ? MXShortcuts.tint(for: name) : Theme.stroke, lineWidth: running ? 1.5 : 0.5)
+                    if running { ProgressView().controlSize(.mini) }
+                    else { Image(systemName: "bolt.fill").font(.system(size: size * 0.4, weight: .bold)).foregroundStyle(MXShortcuts.tint(for: name)) }
                 }
                 .frame(width: size, height: size)
-                Text(name).font(.system(size: 9)).foregroundStyle(Theme.secondary).lineLimit(1)
+                if labelled {
+                    Text(name).font(.system(size: 8.5, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(1).truncationMode(.tail)
+                }
             }
             .frame(maxWidth: .infinity)
-            .scaleEffect(hover ? 1.06 : 1)
+            .scaleEffect(hover && !reduceMotion ? 1.06 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hover)
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
@@ -694,106 +838,15 @@ private struct DashShortcutRow: View {
             HStack(spacing: 6) {
                 Image(systemName: shortcuts.running == name ? "hourglass" : "bolt.fill")
                     .font(.system(size: 9, weight: .bold)).foregroundStyle(MXShortcuts.tint(for: name)).frame(width: 12)
-                Text(name).font(.system(size: 11)).lineLimit(1)
+                Text(name).font(.system(size: 11, weight: .medium)).lineLimit(1)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 5).padding(.vertical, 3)
-            .background(RoundedRectangle(cornerRadius: 6).fill(hover ? Theme.cardHover : .clear))
+            .padding(.horizontal, 6).padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 7).fill(hover ? Theme.rowHover : Theme.row))
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .help("Run \u{201C}\(name)\u{201D}")
         .accessibilityLabel("Run shortcut \(name)")
-    }
-}
-
-// MARK: - Quote & clock
-
-private struct DashQuoteContent: View {
-    @ObservedObject var module: DashboardModule
-    let wide: Bool
-    @State private var offset = 0
-
-    var body: some View {
-        let q = MXQuotes.quote(offset: offset, includeBuiltIn: module.quotesBuiltIn)
-        VStack(alignment: .leading, spacing: 4) {
-            Text("\u{201C}\(q.text)\u{201D}")
-                .font(.system(size: wide ? 13 : 11, weight: .medium, design: .serif))
-                .lineLimit(wide ? 3 : 4)
-                .minimumScaleFactor(0.8)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            HStack {
-                if !q.author.isEmpty { Text("— \(q.author)").font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1) }
-                Spacer(minLength: 0)
-                Button { withAnimation(.easeInOut(duration: 0.2)) { offset += 1 } } label: {
-                    Image(systemName: "arrow.forward.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Next quote")
-                .help("Next quote")
-            }
-        }
-        .contentShape(Rectangle())
-        .contextMenu {
-            Button("Copy quote") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(q.author.isEmpty ? q.text : "\(q.text) — \(q.author)", forType: .string)
-            }
-        }
-    }
-}
-
-private struct DashClockContent: View {
-    let wide: Bool
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { ctx in
-            let p = Self.progress(ctx.date)
-            if wide {
-                HStack(spacing: 14) {
-                    clock(ctx.date)
-                    VStack(spacing: 6) { bars(p) }
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    clock(ctx.date)
-                    Spacer(minLength: 0)
-                    bars(p)
-                }
-            }
-        }
-    }
-
-    private func clock(_ d: Date) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(d, format: .dateTime.hour().minute())
-                .font(.system(size: 24, weight: .semibold, design: .rounded)).monospacedDigit()
-            Text(d, format: .dateTime.weekday(.wide).day().month())
-                .font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
-        }
-    }
-
-    @ViewBuilder private func bars(_ p: (Double, Double, Double)) -> some View {
-        row("Day", p.0)
-        row("Week", p.1)
-        row("Year", p.2)
-    }
-
-    private func row(_ label: String, _ v: Double) -> some View {
-        HStack(spacing: 5) {
-            Text(label).font(.system(size: 8, weight: .semibold)).foregroundStyle(Theme.tertiary).frame(width: 26, alignment: .leading)
-            NotchBar(value: v, height: 3)
-            Text("\(Int(v * 100))%").font(.system(size: 8, weight: .medium)).monospacedDigit().foregroundStyle(Theme.secondary).frame(width: 24, alignment: .trailing)
-        }
-    }
-
-    static func progress(_ now: Date) -> (Double, Double, Double) {
-        let cal = Calendar.current
-        func frac(_ c: Calendar.Component) -> Double {
-            guard let iv = cal.dateInterval(of: c, for: now) else { return 0 }
-            return now.timeIntervalSince(iv.start) / iv.duration
-        }
-        return (frac(.day), frac(.weekOfYear), frac(.year))
     }
 }

@@ -249,9 +249,9 @@ struct RadialRingView: View {
             ForEach(Array(model.items.enumerated()), id: \.element.id) { i, item in
                 let hovered = model.hover == i
                 RadialWedge(index: i, count: n, inner: radialInner + 4, outer: radialOuter)
-                    .fill(hovered ? Theme.accent.opacity(0.85) : Color.black.opacity(0.78), style: FillStyle(eoFill: n == 1))
+                    .fill(hovered ? Theme.blue.opacity(0.9) : Color.black.opacity(0.82), style: FillStyle(eoFill: n == 1))
                     .overlay(RadialWedge(index: i, count: n, inner: radialInner + 4, outer: radialOuter)
-                        .stroke(Color.white.opacity(0.1), lineWidth: 1))
+                        .stroke(Color.white.opacity(0.14), lineWidth: 0.75))
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: hovered)
                 let mid = (-90 + Double(i) * 360.0 / Double(n)) * .pi / 180
                 let r = (radialInner + radialOuter) / 2 + 2

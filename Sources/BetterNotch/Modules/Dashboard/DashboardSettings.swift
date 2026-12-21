@@ -13,7 +13,8 @@ struct DashboardSettings: View {
     @AppStorage(MXQuotes.customKey) private var customQuotes = ""
 
     private static let symbols = ["house.fill", "briefcase.fill", "moon.fill", "sun.max.fill", "gamecontroller.fill", "book.fill",
-                                  "music.note", "hammer.fill", "graduationcap.fill", "airplane", "cup.and.saucer.fill", "figure.run"]
+                                  "music.note", "hammer.fill", "graduationcap.fill", "airplane", "cup.and.saucer.fill", "figure.run",
+                                  "person.fill", "leaf.fill", "chevron.left.forwardslash.chevron.right", "heart.fill"]
 
     var body: some View {
         Form {
@@ -43,10 +44,18 @@ struct DashboardSettings: View {
                 Text("Cards").tag("cards")
             }
             .pickerStyle(.segmented)
-            Toggle("Show header (profile, shortcuts, weather, clock)", isOn: $module.showHeaderBar)
+            Toggle("Show the temperature in the header", isOn: $module.showHeaderBar)
+            Toggle("Title row above feature widgets", isOn: $module.widgetTitles)
+            LabeledContent("Working hours (Day progress)") {
+                HStack(spacing: 4) {
+                    DatePicker("", selection: minuteBinding($module.workStart), displayedComponents: .hourAndMinute).labelsHidden()
+                    Text("–")
+                    DatePicker("", selection: minuteBinding($module.workEnd), displayedComponents: .hourAndMinute).labelsHidden()
+                }
+            }
             Toggle("Compact height", isOn: $module.compact)
             Toggle("Announce automatic profile switches in the collapsed notch", isOn: $module.announceSwitch)
-            Text("Right-click any card in the notch to change it, make it span two slots or hide headers. Double-click a feature widget to open its tab.")
+            Text("Click the pencil in the notch header (or right-click a widget) to change it, make it span two slots or hide headers. Click a widget title or double-click a feature widget to open its tab. The bolt shows whether profiles switch automatically.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -128,7 +137,9 @@ struct DashboardSettings: View {
                 Divider()
                 ForEach(module.launchers) { l in Text("Launcher · \(l.name)").tag("launcher:\(l.id)") }
                 Text("Shortcuts").tag("actions")
-                Text("Clock & progress").tag("clock")
+                Text("Date & clock").tag("clock")
+                Text("Day progress").tag("progress")
+                Text("Calculator").tag("calculator")
                 Text("Quote").tag("quote")
             }
             Toggle("Wide", isOn: Binding(get: { slot.wrappedValue.wide }, set: { var s = slot.wrappedValue; s.wide = $0; slot.wrappedValue = s }))
@@ -211,7 +222,7 @@ struct DashboardSettings: View {
     }
 
     private func minuteBinding(_ m: Binding<Int>) -> Binding<Date> {
-        Binding(get: { Calendar.current.startOfDay(for: Date()).addingTimeInterval(TimeInterval(m.wrappedValue * 60)) },
+        Binding(get: { DashDayProgress.clock(m.wrappedValue, on: Date()) },
                 set: { d in
                     let c = Calendar.current.dateComponents([.hour, .minute], from: d)
                     m.wrappedValue = (c.hour ?? 0) * 60 + (c.minute ?? 0)

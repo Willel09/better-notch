@@ -72,6 +72,7 @@ struct SettingsRoot: View {
                         Label("General", systemImage: "gearshape").tag("general")
                         Label("Features", systemImage: "square.grid.2x2").tag("features")
                         Label("Notch tabs", systemImage: "rectangle.3.group").tag("tabs")
+                        Label("Live Activities", systemImage: "bolt.fill").tag("activities")
                         Label("Permissions", systemImage: "lock.shield").tag("permissions")
                         Label("About", systemImage: "info.circle").tag("about")
                     }
@@ -111,6 +112,8 @@ struct SettingsRoot: View {
         case "general": GeneralSettings()
         case "features": FeaturesHub(nav: nav)
         case "tabs": TabsSettings()
+        case "activities":
+            if let m = registry.module("liveactivities") { ModuleSettingsPage(module: m) }
         case "permissions": PermissionsSettings()
         case "about": AboutView(nav: nav)
         case let s where s.hasPrefix("m:"):
@@ -286,7 +289,7 @@ struct GeneralSettings: View {
                     .disabled(s.openTrigger != .hover)
                     LabeledContent("Open width") {
                         HStack {
-                            Slider(value: $s.expandedWidth, in: 520...860, step: 10).frame(maxWidth: 220)
+                            Slider(value: $s.expandedWidth, in: 560...860, step: 10).frame(maxWidth: 220)
                             Text("\(Int(s.expandedWidth)) pt").monospacedDigit().frame(width: 52, alignment: .trailing)
                         }
                     }
@@ -299,7 +302,7 @@ struct GeneralSettings: View {
                         Text("Simulated notch width")
                         Text(hasPhysicalNotch ? "Used on displays without a notch." : "This Mac has no notch, so Better Notch draws one.")
                     }
-                    Toggle("Compact tabs (fit more tab icons)", isOn: $s.compactTabs)
+                    Toggle("Compact tab bar (fit more icons under the notch)", isOn: $s.compactTabs)
                     LabeledContent("Toggle the notch") {
                         ShortcutRecorder(key: AppDelegate.toggleShortcutKey) { _ in
                             NotificationCenter.default.post(name: .notchToggleShortcutChanged, object: nil)
@@ -315,7 +318,12 @@ struct GeneralSettings: View {
                             Button("Reset") { s.accentHex = AppSettings.defaultAccentHex }.controlSize(.small)
                         }
                     }
-                    Toggle("Live activities beside the notch", isOn: $s.showLiveActivities)
+                    LabeledContent("Live activities beside the notch") {
+                        HStack {
+                            Button("Manage…") { SettingsWindow.show(page: "activities") }.controlSize(.small)
+                            Toggle("", isOn: $s.showLiveActivities).labelsHidden().toggleStyle(.switch)
+                        }
+                    }
                     Toggle("Haptic feedback on open", isOn: $s.haptics)
                     Toggle("Hide when an app is fullscreen", isOn: $s.hideInFullscreen)
                 }
@@ -512,7 +520,7 @@ struct TabsSettings: View {
     var body: some View {
         let tabs = registry.tabs
         VStack(alignment: .leading, spacing: 16) {
-            SettingsHeader(title: "Notch tabs", subtitle: "Drag to reorder the tabs in the open notch. Tabs that don't fit go into the “…” menu.", symbol: "rectangle.3.group")
+            SettingsHeader(title: "Notch tabs", subtitle: "Drag to reorder the icons in the floating tab bar under the open notch (the side rail follows the same order). Icons that don't fit go into the “…” menu.", symbol: "rectangle.3.group")
             if tabs.isEmpty {
                 SettingsEmptyState(symbol: "rectangle.3.group", title: "No tabs yet", detail: "Install features with a notch tab in Features.")
             } else {

@@ -69,7 +69,7 @@ final class DisplaysModule: NotchModule, ObservableObject {
     let category = ModuleCategory.system
     let summary = "Brightness for every display, software dimming below the minimum, and a brightness HUD."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 216
+    let preferredHeight: CGFloat = 200
 
     @AppStorage(prefKey("displays", "showHUD")) fileprivate var showHUD = true {
         didSet {
@@ -319,7 +319,7 @@ final class DisplaysModule: NotchModule, ObservableObject {
             leading: AnyView(Image(systemName: symbol).foregroundStyle(Theme.accent).accessibilityLabel("Display brightness")),
             trailing: AnyView(HStack(spacing: 5) {
                 NotchBar(value: value).frame(width: 29).accessibilityHidden(true)
-                Text(value.formatted(.percent.precision(.fractionLength(0))))
+                Text(value.bnPercent)
                     .font(.system(size: 10, weight: .semibold)).monospacedDigit()
             })
         ), seconds: 1.5)
@@ -348,78 +348,113 @@ private struct DisplaysNotchView: View {
     @ObservedObject var module: DisplaysModule
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                if module.screens.isEmpty {
-                    Text("No displays detected").foregroundStyle(Theme.secondary)
+        VStack(spacing: 8) {
+            NotchHeader("Displays", subtitle: module.screens.isEmpty ? nil : "\(module.screens.count) connected") {
+                if module.showHUD {
+                    NotchChip("HUD on", symbol: "sun.max.fill", tint: Theme.yellow)
                 }
-                ForEach(module.screens) { screen in
-                    NotchCard {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Label(module.displayName(screen), systemImage: screen.builtIn ? "laptopcomputer" : "display")
-                                .fontWeight(.semibold)
-                                .lineLimit(1)
-                                .help(module.displayName(screen))
-                            if screen.builtIn {
-                                if let brightness = module.brightness {
-                                    control("Brightness", value: brightness, range: 0...1) {
-                                        module.setBrightness($0, for: screen)
-                                    }
-                                } else {
-                                    Text("Hardware brightness unavailable").foregroundStyle(Theme.secondary)
-                                }
-                                control("Extra dimming", value: module.dimLevel(for: screen.id), range: 0...module.dimLimit) {
-                                    module.dim(screen, to: $0)
-                                }
-                            } else {
-                                control("Software brightness", value: 1 - module.dimLevel(for: screen.id),
-                                        range: (1 - module.dimLimit)...1) {
-                                    module.dim(screen, to: 1 - $0)
-                                }
-                            }
-                        }
-                    }
+            } trailing: {
+                NotchIconButton(symbol: "sun.min", size: 24, help: "Reset display dimming") {
+                    for screen in module.screens { module.dim(screen, to: 0) }
                 }
             }
-            .font(.system(size: 12))
+            if module.screens.isEmpty {
+                Text("No displays detected").font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if module.screens.count <= 2 {
+                columns(fixedWidth: nil)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) { columns(fixedWidth: 260) }
+            }
         }
     }
 
-    private func control(_ label: String, value: Double, range: ClosedRange<Double>,
+    private func columns(fixedWidth: CGFloat?) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            ForEach(Array(module.screens.enumerated()), id: \.element.id) { index, screen in
+                if index > 0 { NotchVDivider() }
+                column(screen)
+                    .padding(.horizontal, 14)
+                    .frame(width: fixedWidth)
+                    .frame(maxWidth: fixedWidth == nil ? .infinity : nil, alignment: .topLeading)
+            }
+        }
+    }
+
+    private func column(_ screen: DisplaysScreen) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Image(systemName: screen.builtIn ? "laptopcomputer" : "display")
+                    .font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.yellow)
+                    .frame(width: 26, height: 26).background(Circle().fill(Theme.card))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(module.displayName(screen)).font(.system(size: 12, weight: .bold)).lineLimit(1)
+                        .help(module.displayName(screen))
+                    Text(screen.builtIn ? "Built-in" : "External · software dimming")
+                        .font(.system(size: 9)).foregroundStyle(Theme.secondary).lineLimit(1)
+                }
+            }
+            if screen.builtIn {
+                if let brightness = module.brightness {
+                    control("Brightness", symbol: "sun.max.fill", value: brightness, range: 0...1) {
+                        module.setBrightness($0, for: screen)
+                    }
+                } else {
+                    Text("Hardware brightness unavailable").font(.system(size: 10)).foregroundStyle(Theme.secondary)
+                }
+                control("Extra dimming", symbol: "moon.fill", value: module.dimLevel(for: screen.id), range: 0...module.dimLimit) {
+                    module.dim(screen, to: $0)
+                }
+            } else {
+                control("Brightness", symbol: "sun.max.fill", value: 1 - module.dimLevel(for: screen.id),
+                        range: (1 - module.dimLimit)...1) {
+                    module.dim(screen, to: 1 - $0)
+                }
+            }
+        }
+    }
+
+    private func control(_ label: String, symbol: String, value: Double, range: ClosedRange<Double>,
                          set: @escaping (Double) -> Void) -> some View {
         let fixed = range.lowerBound == range.upperBound
-        return HStack(spacing: 8) {
-            Text(label).foregroundStyle(Theme.secondary).lineLimit(1).frame(width: 118, alignment: .leading)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Label(label, systemImage: symbol).labelStyle(.titleAndIcon)
+                    .font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(1)
+                Spacer()
+                Text(value.bnPercent)
+                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                    .accessibilityHidden(true)
+            }
             Slider(value: Binding(get: { value }, set: set), in: fixed ? 0...1 : range) {
                 Text(label)
             }
             .labelsHidden()
+            .controlSize(.small)
             .disabled(fixed)
-            .tint(Theme.accent)
-            .accessibilityValue(value.formatted(.percent.precision(.fractionLength(0))))
-            Text(value.formatted(.percent.precision(.fractionLength(0))))
-                .monospacedDigit()
-                .frame(width: 33, alignment: .trailing)
-                .accessibilityHidden(true)
+            .tint(.white)
+            .accessibilityValue(value.bnPercent)
         }
     }
 }
 
 private struct DisplaysWidget: View {
     @ObservedObject var module: DisplaysModule
+    @Environment(\.dashboardTitlesWidget) private var titled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            NotchLabel(text: "Brightness")
+            if !titled { NotchLabel(text: "Brightness") }
             if let screen = module.builtIn, let value = module.brightness {
                 Text(module.displayName(screen)).lineLimit(1)
-                Label(value.formatted(.percent.precision(.fractionLength(0))), systemImage: "sun.max.fill")
+                Label(value.bnPercent, systemImage: "sun.max.fill")
                     .foregroundStyle(Theme.accent)
                 NotchBar(value: value)
             } else if module.builtIn == nil, let screen = module.screens.first {
                 Text(module.displayName(screen)).lineLimit(1).help(module.displayName(screen))
                 let level = 1 - module.dimLevel(for: screen.id)
-                Label(level.formatted(.percent.precision(.fractionLength(0))), systemImage: "sun.min.fill")
+                Label(level.bnPercent, systemImage: "sun.min.fill")
                     .foregroundStyle(Theme.accent)
                 NotchBar(value: level)
                 Text("Software dimming").font(.system(size: 9)).foregroundStyle(Theme.tertiary)
@@ -444,7 +479,7 @@ private struct DisplaysSettings: View {
                 LabeledContent("Shortcut step") {
                     Slider(value: $module.brightnessStep, in: 0.01...0.25, step: 0.01)
                         .accessibilityLabel("Brightness shortcut step")
-                    Text(module.brightnessStep.formatted(.percent.precision(.fractionLength(0)))).monospacedDigit()
+                    Text(module.brightnessStep.bnPercent).monospacedDigit()
                 }
                 LabeledContent("Brightness up") {
                     ShortcutRecorder(key: DisplaysModule.upKey) { module.registerShortcut(DisplaysModule.upKey, direction: 1, shortcut: .some($0)) }
@@ -463,7 +498,7 @@ private struct DisplaysSettings: View {
                 LabeledContent("Maximum software dimming") {
                     Slider(value: $module.maxDim, in: 0...0.85)
                         .accessibilityLabel("Maximum software dimming")
-                    Text(module.dimLimit.formatted(.percent.precision(.fractionLength(0))))
+                    Text(module.dimLimit.bnPercent)
                         .monospacedDigit()
                 }
             }

@@ -23,8 +23,8 @@ final class AppSettings: ObservableObject {
     @AppStorage("core.displayMode") var displayMode: NotchDisplayMode = .builtIn { willSet { objectWillChange.send() } didSet { layoutChanged() } }
     @AppStorage("core.openTrigger") var openTrigger: OpenTrigger = .hover { willSet { objectWillChange.send() } }
     @AppStorage("core.hoverDelay") var hoverDelay: Double = 0.15 { willSet { objectWillChange.send() } }
-    @AppStorage("core.expandedWidth") var expandedWidth: Double = 660 { willSet { objectWillChange.send() } }
-    @AppStorage("core.accentHex") var accentHex: String = "#5BE3B0" { willSet { objectWillChange.send() } }
+    @AppStorage("core.expandedWidth") var expandedWidth: Double = 680 { willSet { objectWillChange.send() } }
+    @AppStorage("core.accentHex") var accentHex: String = AppSettings.defaultAccentHex { willSet { objectWillChange.send() } }
     @AppStorage("core.haptics") var haptics: Bool = true { willSet { objectWillChange.send() } }
     @AppStorage("core.showLiveActivities") var showLiveActivities: Bool = true { willSet { objectWillChange.send() } }
     @AppStorage("core.hideInFullscreen") var hideInFullscreen: Bool = true { willSet { objectWillChange.send() } didSet { FullscreenWatcher.shared.refresh() } }
@@ -32,9 +32,19 @@ final class AppSettings: ObservableObject {
     @AppStorage("core.simulatedNotchWidth") var simulatedNotchWidth: Double = 190 { willSet { objectWillChange.send() } didSet { layoutChanged() } }
     @AppStorage("core.compactTabs") var compactTabs: Bool = false { willSet { objectWillChange.send() } }
 
-    static let defaultAccentHex = "#5BE3B0"
+    static let defaultAccentHex = "#0A84FF"
+    static let defaultExpandedWidth: Double = 680
 
-    var accentNSColor: NSColor { NSColor(hex: accentHex) ?? .systemTeal }
+    private init() {
+        // The old default accent (mint) was replaced by system blue; move users who never picked a color.
+        let d = UserDefaults.standard
+        if !d.bool(forKey: "core.accentMigrated.v2") {
+            if d.string(forKey: "core.accentHex")?.uppercased() == "#5BE3B0" { d.removeObject(forKey: "core.accentHex") }
+            d.set(true, forKey: "core.accentMigrated.v2")
+        }
+    }
+
+    var accentNSColor: NSColor { NSColor(hex: accentHex) ?? .systemBlue }
 
     // MARK: Launch at login
 
@@ -65,7 +75,7 @@ final class AppSettings: ObservableObject {
         displayMode = .builtIn
         openTrigger = .hover
         hoverDelay = 0.15
-        expandedWidth = 660
+        expandedWidth = Self.defaultExpandedWidth
         accentHex = Self.defaultAccentHex
         haptics = true
         showLiveActivities = true

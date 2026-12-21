@@ -13,6 +13,7 @@ enum ModuleList {
             SystemMonitorModule(),
             DeviceBatteryModule(),
             ShelfModule(),
+            LiveActivitiesModule(), // Core/LiveActivitiesTab.swift
             DropActionsModule(),
             ClipboardModule(),
             AIAgentsModule(),

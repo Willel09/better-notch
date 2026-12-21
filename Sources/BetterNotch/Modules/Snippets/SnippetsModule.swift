@@ -14,7 +14,7 @@ final class SnippetsModule: NotchModule, ObservableObject {
     let category = ModuleCategory.files
     let summary = "Type a short trigger, get the full text. Date, time and clipboard variables."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 230
+    let preferredHeight: CGFloat = 258
     let permissions: [PermissionKind] = [.accessibility]
 
     @Published private(set) var snippets: [SnippetItem] = []
@@ -205,14 +205,14 @@ private struct SnippetsTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            NotchHeader("Snippets", subtitle: module.isLoaded ? "\(module.snippets.count) snippets" : nil)
             if !trust.trusted {
                 HStack(spacing: 6) {
-                    Image(systemName: "lock.shield").foregroundStyle(Theme.accent)
+                    Image(systemName: "lock.shield").foregroundStyle(Theme.orange)
                     Text("Grant Accessibility so snippets expand as you type and paste on click.")
                         .lineLimit(2)
                     Spacer(minLength: 4)
-                    Button("Grant") { Permissions.request(.accessibility) }
-                        .controlSize(.small)
+                    NotchPillButton(title: "Grant") { Permissions.request(.accessibility) }
                 }
                 .font(.system(size: 10))
                 .foregroundStyle(Theme.secondary)
@@ -338,7 +338,7 @@ private struct SnippetListView: View {
                 .font(.system(size: 11))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.card))
+                .background(Capsule().fill(Theme.card))
 
                 NotchIconButton(symbol: "plus", size: 26, help: "New snippet") {
                     editing = SnippetItem(trigger: "", text: "")
@@ -411,7 +411,7 @@ private struct SnippetRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.trigger)
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(item.enabled ? Theme.accent : Theme.tertiary)
+                    .foregroundStyle(item.enabled ? Theme.blue : Theme.tertiary)
                     .lineLimit(1)
                 Text(item.text.replacingOccurrences(of: "\n", with: " "))
                     .font(.system(size: 10))
@@ -444,7 +444,7 @@ private struct SnippetRow: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(hover ? Theme.cardHover : Theme.card))
+        .background(RoundedRectangle(cornerRadius: Theme.rowRadius, style: .continuous).fill(hover ? Theme.rowHover : Theme.row))
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .onTapGesture {

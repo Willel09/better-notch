@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import NaturalLanguage
 import Security
 import SwiftUI
+import Vision
 
 private enum TranslateProvider: String, CaseIterable, Identifiable {
     case openAI = "OpenAI"
@@ -54,7 +55,7 @@ private enum TranslateFailure: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .tooLong: "Text is too long. Translate at most \(TranslateRequest.maxCharacters.formatted()) characters at a time."
+        case .tooLong: "Text is too long. Translate at most \(TranslateRequest.maxCharacters.formatted(.number.locale(BNFormat.locale))) characters at a time."
         case .provider(let status, let message): "HTTP \(status): \(message)"
         case .missingKey: "Save an OpenAI API key in Translate settings."
         case .keychain(let status): "Couldn’t access the API key in Keychain (\(status))."
@@ -223,7 +224,7 @@ final class TranslateModule: NotchModule, ObservableObject {
     let id = "translate", title = "Translate", symbol = "character.bubble.fill", category = ModuleCategory.dev
     let summary = "Translate text with OpenAI or a local Ollama model."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 210
+    let preferredHeight: CGFloat = 236
 
     @AppStorage(prefKey("translate", "provider")) fileprivate var provider = TranslateProvider.openAI {
         didSet { invalidate() }
@@ -337,6 +338,38 @@ final class TranslateModule: NotchModule, ObservableObject {
         }
     }
 
+    @Published fileprivate private(set) var recognizing = false
+
+    /// Reads text from an image on the clipboard (e.g. a screenshot) with on-device Vision OCR.
+    fileprivate func recognizeClipboardImage() {
+        guard !recognizing else { return }
+        guard let image = NSImage(pasteboard: NSPasteboard.general),
+              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            error = "There’s no image on the clipboard. Copy a screenshot first (⌃⇧⌘4)."
+            return
+        }
+        recognizing = true
+        error = nil
+        Task { [weak self] in
+            let text: String? = await Task.detached(priority: .userInitiated) {
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = .accurate
+                request.usesLanguageCorrection = true
+                let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+                guard (try? handler.perform([request])) != nil else { return nil }
+                return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+            }.value
+            guard let self else { return }
+            self.recognizing = false
+            guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                self.error = "No text found in the clipboard image."
+                return
+            }
+            self.source = text
+            self.translate()
+        }
+    }
+
     fileprivate func copy() {
         guard !result.isEmpty else { return }
         NSPasteboard.general.clearContents()
@@ -374,11 +407,12 @@ final class TranslateModule: NotchModule, ObservableObject {
 
 private struct TranslateWidget: View {
     @ObservedObject var module: TranslateModule
+    @Environment(\.dashboardTitlesWidget) private var titled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
-                NotchLabel(text: module.title)
+                if !titled { NotchLabel(text: module.title) }
                 Spacer(minLength: 0)
                 Text("→ \(module.target.rawValue)").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.tertiary)
                     .lineLimit(1)
@@ -412,63 +446,89 @@ private struct TranslateWidget: View {
     }
 }
 
+private struct TranslateLangChip: View {
+    let text: String
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(text).font(.system(size: 10, weight: .semibold)).textCase(.uppercase).lineLimit(1)
+            Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.secondary)
+        }
+        .foregroundStyle(.white).padding(.horizontal, 9).frame(height: 20)
+        .background(Capsule().fill(Theme.card))
+    }
+}
+
 private struct TranslatePane: View {
     @ObservedObject var module: TranslateModule
 
     var body: some View {
-        VStack(spacing: 7) {
-            HStack(spacing: 8) {
-                Picker("Source language", selection: Binding(get: { module.sourceLanguage }, set: { module.sourceLanguage = $0 })) {
-                    Text("Auto-detect").tag(nil as TranslateLanguage?)
-                    ForEach(TranslateLanguage.allCases) { Text($0.rawValue).tag($0 as TranslateLanguage?) }
-                }
-                .labelsHidden()
-                .frame(maxWidth: .infinity)
-                NotchIconButton(symbol: "arrow.left.arrow.right", help: "Swap languages") { module.swap() }
-                    .accessibilityLabel("Swap languages")
-                Picker("Target language", selection: $module.target) {
-                    ForEach(TranslateLanguage.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .labelsHidden()
-                .frame(maxWidth: .infinity)
+        VStack(spacing: 6) {
+            NotchHeader("Translate") {
+                EmptyView()
+            } trailing: {
+                if module.loading { ProgressView().controlSize(.mini).accessibilityLabel("Translating") }
+                NotchPillButton(title: "Translate", symbol: "return") { module.translate() }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!module.canTranslate)
+                    .opacity(module.canTranslate ? 1 : 0.45)
+                    .help("Translate (⌘↩)")
             }
-            HStack(spacing: 8) {
-                textArea("Source text", text: $module.source, editable: true)
-                textArea("Translation", text: .constant(module.result), editable: false)
+            HStack(alignment: .top, spacing: 0) {
+                pane(title: "Source text", placeholder: "Type or paste a screenshot…", text: $module.source, editable: true) {
+                    Menu {
+                        Button("Auto-detect") { module.sourceLanguage = nil }
+                        Divider()
+                        ForEach(TranslateLanguage.allCases) { l in Button(l.rawValue) { module.sourceLanguage = l } }
+                    } label: { TranslateLangChip(text: module.sourceLanguage?.rawValue ?? "Auto") }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                }
+                VStack {
+                    Spacer(minLength: 0)
+                    NotchIconButton(symbol: "arrow.left.arrow.right", size: 24, help: "Swap languages") { module.swap() }
+                    Spacer(minLength: 0)
+                }
+                .frame(width: 34)
+                pane(title: "Translation", placeholder: "Translation", text: .constant(module.result), editable: false) {
+                    Menu {
+                        ForEach(TranslateLanguage.allCases) { l in Button(l.rawValue) { module.target = l } }
+                    } label: { TranslateLangChip(text: module.target.rawValue) }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                }
             }
             HStack(spacing: 7) {
-                Button("Translate  ⌘↩") { module.translate() }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
-                    .disabled(!module.canTranslate)
-                if module.loading {
-                    ProgressView().controlSize(.small).accessibilityLabel("Translating")
+                NotchIconButton(symbol: "text.viewfinder", size: 24, help: "Read text from a screenshot on the clipboard") {
+                    module.recognizeClipboardImage()
                 }
+                .disabled(module.recognizing)
+                if module.recognizing { ProgressView().controlSize(.mini) }
                 if let error = module.error ?? module.migrationError {
-                    Text(error).foregroundStyle(.orange).lineLimit(2).font(.system(size: 11)).help(error)
+                    Text(error).foregroundStyle(Theme.orange).lineLimit(2).font(.system(size: 10)).help(error)
                 } else if module.source.count > TranslateRequest.maxCharacters {
-                    Text("\(module.source.count.formatted()) / \(TranslateRequest.maxCharacters.formatted()) characters")
-                        .foregroundStyle(.orange).font(.system(size: 11))
+                    Text("\(module.source.count.formatted(.number.locale(BNFormat.locale))) / \(TranslateRequest.maxCharacters.formatted(.number.locale(BNFormat.locale))) characters")
+                        .foregroundStyle(Theme.orange).font(.system(size: 10))
                 }
                 Spacer(minLength: 4)
-                Button("Copy") { module.copy() }.disabled(module.result.isEmpty)
-                    .help("Copy the translation")
+                NotchIconButton(symbol: "doc.on.doc", size: 24, help: "Copy the translation") { module.copy() }
+                    .disabled(module.result.isEmpty)
             }
         }
-        .controlSize(.small)
-        .font(.system(size: 12))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 2)
     }
 
-    private func textArea(_ title: String, text: Binding<String>, editable: Bool) -> some View {
-        NotchCard(padding: 6) {
-            VStack(alignment: .leading, spacing: 3) {
-                NotchLabel(text: title)
+    private func pane<Chip: View>(title: String, placeholder: String, text: Binding<String>, editable: Bool,
+                                  @ViewBuilder chip: () -> Chip) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            chip()
+            ZStack(alignment: .topLeading) {
                 TranslateTextArea(text: text, editable: editable, label: title, onTranslate: module.translate)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if text.wrappedValue.isEmpty {
+                    Text(placeholder).font(.system(size: 13)).foregroundStyle(Theme.tertiary)
+                        .padding(.top, 3).allowsHitTesting(false)
+                }
             }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.06)))
         }
     }
 }

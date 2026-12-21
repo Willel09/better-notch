@@ -18,7 +18,7 @@ final class MediaModule: NotchModule, ObservableObject {
     let category = ModuleCategory.media
     let summary = "Now playing from Spotify and Apple Music with artwork, controls, lyrics and a live visualizer."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 175
+    let preferredHeight: CGFloat = 228
 
     // MARK: Published state
     @Published var player: MediaPlayerKind?
@@ -32,6 +32,8 @@ final class MediaModule: NotchModule, ObservableObject {
     /// 0 off, 1 all, 2 one
     @Published var repeatMode = 0
     @Published var artwork: NSImage?
+    /// Vivid average color of the artwork (drives the ambient animation and glow).
+    @Published var tint: NSColor?
     @Published var lyrics: [MediaLyricLine] = []
     @Published var lyricsStatus = ""
     /// True when macOS refused Apple Events to a running player (Automation permission denied).
@@ -135,7 +137,7 @@ final class MediaModule: NotchModule, ObservableObject {
         lyricsTask?.cancel(); lyricsTask = nil
         artTask?.cancel(); artTask = nil
         player = nil; title_ = ""; artist = ""; album = ""; isPlaying = false
-        duration = 0; position = 0; trackKey = ""; lyricsKey = ""; artwork = nil; lyrics = []; lyricsStatus = ""
+        duration = 0; position = 0; trackKey = ""; lyricsKey = ""; artwork = nil; tint = nil; lyrics = []; lyricsStatus = ""
     }
 
     // MARK: Polling
@@ -301,7 +303,7 @@ final class MediaModule: NotchModule, ObservableObject {
         if repeatMode != i.repeatMode { repeatMode = i.repeatMode }
         if changed {
             trackKey = key
-            artwork = nil
+            artwork = nil; tint = nil
             lyrics = []; lyricsStatus = ""
             loadArtwork(i)
             loadLyrics(i)
@@ -328,6 +330,7 @@ final class MediaModule: NotchModule, ObservableObject {
             }
             guard !Task.isCancelled, let image, let self, self.trackKey == key else { return }
             self.artwork = image
+            self.tint = Self.averageColor(image)
             self.updateActivity()
         }
     }
@@ -355,6 +358,25 @@ final class MediaModule: NotchModule, ObservableObject {
         """
         guard AppleScript.run(script) == "ok" else { return nil }
         return thumbnail(CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil))
+    }
+
+    /// 1x1 downsample of the artwork, nudged toward a saturated, bright tone so it reads on black.
+    nonisolated private static func averageColor(_ image: NSImage) -> NSColor? {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        var px = [UInt8](repeating: 0, count: 4)
+        let drawn: Bool = px.withUnsafeMutableBytes { buf in
+            guard let ctx = CGContext(data: buf.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return true
+        }
+        guard drawn else { return nil }
+        let base = NSColor(srgbRed: CGFloat(px[0]) / 255, green: CGFloat(px[1]) / 255, blue: CGFloat(px[2]) / 255, alpha: 1)
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        base.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        return NSColor(hue: h, saturation: max(s, 0.45), brightness: max(b, 0.8), alpha: 1)
     }
 
     nonisolated private static func thumbnail(_ source: CGImageSource?) -> NSImage? {
@@ -408,6 +430,9 @@ final class MediaModule: NotchModule, ObservableObject {
             }
         }
     }
+
+    /// Re-polls the player right away (also loads lyrics after they were switched on).
+    func refresh() { schedulePoll(after: 0) }
 
     func togglePlay() { isPlaying.toggle(); position = currentPositionFrozen(); positionStamp = Date(); command("playpause") }
     func next() { command("next track") }
@@ -500,13 +525,15 @@ final class MediaModule: NotchModule, ObservableObject {
             activityArtwork = artwork
             center.set(LiveActivity(id: "media", priority: 10,
                                     leading: AnyView(MediaArtworkThumb(image: artwork)),
-                                    trailing: AnyView(MediaBars(playing: true, tint: Theme.accent))))
+                                    trailing: AnyView(MediaBars(playing: true, tint: Theme.orange)),
+                                    hoverTrailing: AnyView(MediaHoverControls(module: self)),
+                                    title: title_, subtitle: artist, symbol: "play.circle.fill"))
         }
         if announce {
             let line = artist.isEmpty ? title_ : "\(title_) – \(artist)"
             center.flash(LiveActivity(id: "media.track", priority: 110,
                                       leading: AnyView(MediaArtworkThumb(image: artwork)),
-                                      trailing: AnyView(MediaBars(playing: true, tint: Theme.accent)),
+                                      trailing: AnyView(MediaBars(playing: true, tint: Theme.orange)),
                                       below: AnyView(Text(line).font(.system(size: 11, weight: .medium)).lineLimit(1)
                                         .foregroundStyle(.white).padding(.horizontal, 10))),
                          seconds: 3)

@@ -349,7 +349,7 @@ final class MediaVideoModel: ObservableObject {
         let out = try moveWithoutOverwriting(temp, to: desired)
         let before = try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize
         let after = try? out.resourceValues(forKeys: [.fileSizeKey]).fileSize
-        func formatted(_ size: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file) }
+        func formatted(_ size: Int) -> String { BNFormat.bytes(Int64(size)) }
         let sizes = before.flatMap { before in after.map { " (\(formatted(before)) → \(formatted($0)))" } } ?? ""
         return (out, sizes)
     }

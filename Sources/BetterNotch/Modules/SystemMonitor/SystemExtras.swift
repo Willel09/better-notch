@@ -459,7 +459,7 @@ final class SystemExtras: ObservableObject {
     }
 
     nonisolated static func size(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .binary)
+        BNFormat.bytes(Int64(clamping: bytes), binary: true)
     }
 }
 

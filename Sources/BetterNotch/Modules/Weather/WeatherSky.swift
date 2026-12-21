@@ -8,13 +8,39 @@ struct WeatherSky: View {
     let sunProgress: Double?
     let animate: Bool
 
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !animate)) { ctx in
-            let t = animate ? ctx.date.timeIntervalSinceReferenceDate : 0
-            Canvas { gc, size in draw(&gc, size, t) }
+    @State private var visible = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// Precipitation needs a few more frames to read as motion; drifting clouds and stars need very few.
+    private var frameInterval: Double {
+        switch condition {
+        case .rain, .drizzle, .snow, .storm: 1.0 / 12
+        default: 1.0 / 8
         }
-        .overlay(LinearGradient(colors: [.black.opacity(0.05), .black.opacity(0.35)], startPoint: .top, endPoint: .bottom))
+    }
+
+    private var running: Bool { animate && visible && !reduceMotion }
+
+    var body: some View {
+        ZStack {
+            TimelineView(.animation(minimumInterval: frameInterval, paused: !running)) { ctx in
+                let t = running ? ctx.date.timeIntervalSinceReferenceDate : 0
+                Canvas { gc, size in draw(&gc, size, t) }
+            }
+            if isDay && (condition == .clear || condition == .partlyCloudy) {
+                // Static layer: the blurred cumulus banks are drawn once per size, not every frame.
+                Canvas { gc, size in drawCumulus(&gc, size, 0, heavy: condition == .partlyCloudy) }
+                    .drawingGroup()
+            }
+        }
+        // Light veil at the top so the header stays readable, a touch at the bottom for the forecast rows.
+        .overlay(LinearGradient(stops: [.init(color: .black.opacity(isDay ? 0.16 : 0.1), location: 0),
+                                        .init(color: .clear, location: 0.35),
+                                        .init(color: .black.opacity(isDay ? 0.06 : 0.2), location: 1)],
+                                startPoint: .top, endPoint: .bottom))
         .allowsHitTesting(false)
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
     }
 
     // MARK: drawing
@@ -35,7 +61,8 @@ struct WeatherSky: View {
 
         switch condition {
         case .clear: break
-        case .partlyCloudy: drawClouds(&gc, size, t, count: 3, alpha: isDay ? 0.55 : 0.25, low: false)
+        case .partlyCloudy:
+            drawClouds(&gc, size, t, count: 3, alpha: isDay ? 0.45 : 0.25, low: false)
         case .overcast: drawClouds(&gc, size, t, count: 6, alpha: isDay ? 0.45 : 0.22, low: true)
         case .fog: drawFog(&gc, size, t)
         case .drizzle: drawClouds(&gc, size, t, count: 5, alpha: 0.35, low: true); drawRain(&gc, size, t, drops: 40, speed: 160)
@@ -55,6 +82,45 @@ struct WeatherSky: View {
         return edge < 0.12 ? 0.5 * (1 - edge / 0.12) : 0
     }
 
+    /// Fluffy white cumulus banks along the bottom and the right edge, drifting very slowly.
+    private func drawCumulus(_ gc: inout GraphicsContext, _ size: CGSize, _ t: Double, heavy: Bool) {
+        let drift = sin(t * 0.03) * 10
+        var banks: [(x: Double, base: Double, width: Double)] = [
+            (0.30, 1.04, 0.30), (0.96, 0.78, 0.24), (0.66, 1.08, 0.16),
+        ]
+        if heavy { banks += [(0.08, 1.02, 0.18), (0.84, 1.02, 0.22)] }
+        for (i, b) in banks.enumerated() {
+            let w = size.width * b.width
+            let cx = size.width * b.x + drift * (i % 2 == 0 ? 1 : -0.6)
+            let base = size.height * b.base
+            drawCumulusBank(&gc, center: CGPoint(x: cx, y: base), width: w, seed: UInt64(11 + i))
+        }
+    }
+
+    private func drawCumulusBank(_ gc: inout GraphicsContext, center c: CGPoint, width w: Double, seed: UInt64) {
+        var rng = WeatherSkyRandom(seed: seed)
+        var puffs = Path()
+        // Flat-ish bottom, round domes on top.
+        puffs.addEllipse(in: CGRect(x: c.x - w / 2, y: c.y - w * 0.16, width: w, height: w * 0.32))
+        let domes = 6
+        for k in 0..<domes {
+            let f = (Double(k) + 0.5) / Double(domes)
+            let r = w * (0.11 + rng.next() * 0.09) * (1 - abs(f - 0.5) * 0.9)
+            let x = c.x - w / 2 + w * f
+            let y = c.y - w * 0.12 - r * (0.6 + rng.next() * 0.5)
+            puffs.addEllipse(in: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
+        }
+        var soft = gc
+        soft.addFilter(.blur(radius: 1.6))
+        soft.fill(puffs, with: .color(.white.opacity(0.92)))
+        // Grey-blue shading on the underside.
+        var shade = gc
+        shade.addFilter(.blur(radius: 6))
+        shade.clip(to: puffs)
+        shade.fill(Path(ellipseIn: CGRect(x: c.x - w * 0.45, y: c.y - w * 0.05, width: w * 0.9, height: w * 0.22)),
+                   with: .color(Color(red: 0.62, green: 0.70, blue: 0.82).opacity(0.55)))
+    }
+
     private func drawSun(_ gc: inout GraphicsContext, _ size: CGSize) {
         let p = sunProgress ?? 0.5
         let x = size.width * (0.08 + 0.84 * p)
@@ -62,11 +128,8 @@ struct WeatherSky: View {
         let dim = condition == .clear ? 1.0 : condition == .partlyCloudy ? 0.75 : 0.35
         let glow = max(size.width, size.height) * 0.45
         gc.fill(Path(ellipseIn: CGRect(x: x - glow, y: y - glow, width: glow * 2, height: glow * 2)),
-                with: .radialGradient(Gradient(colors: [Color(red: 1, green: 0.92, blue: 0.7).opacity(0.45 * dim), .clear]),
+                with: .radialGradient(Gradient(colors: [Color(red: 1, green: 0.96, blue: 0.85).opacity(0.28 * dim), .clear]),
                                       center: CGPoint(x: x, y: y), startRadius: 0, endRadius: glow))
-        let r: CGFloat = 16
-        gc.fill(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)),
-                with: .color(Color(red: 1, green: 0.95, blue: 0.8).opacity(0.85 * dim)))
     }
 
     private func drawNight(_ gc: inout GraphicsContext, _ size: CGSize, _ t: Double) {

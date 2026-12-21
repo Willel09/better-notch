@@ -10,7 +10,7 @@ final class WeatherModule: NotchModule, ObservableObject {
     let category = ModuleCategory.productivity
     let summary = "Live forecast from Open-Meteo. No API key needed."
     let hasNotchTab = true
-    var preferredHeight: CGFloat { UserDefaults.standard.bool(forKey: WeatherPrefs.key("compact")) ? 124 : 200 }
+    var preferredHeight: CGFloat { UserDefaults.standard.bool(forKey: WeatherPrefs.key("compact")) ? 152 : 236 }
     let permissions: [PermissionKind] = [.location]
 
     @Published private(set) var snapshot: WeatherSnapshot?

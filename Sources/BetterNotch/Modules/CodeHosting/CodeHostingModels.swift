@@ -54,6 +54,12 @@ struct PRItem: Identifiable, Sendable {
     var statusCategory: String = ""
     var issueType: String = ""
     var priority: String = ""
+    // Optional extras (GitHub GraphQL)
+    var avatarURL: URL? = nil
+    var commits: Int? = nil
+    var additions: Int? = nil
+    var deletions: Int? = nil
+    var changedFiles: Int? = nil
 }
 
 struct JiraTransition: Identifiable, Hashable, Sendable {

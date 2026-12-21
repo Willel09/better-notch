@@ -8,7 +8,7 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
     let category = ModuleCategory.system
     let summary = "CPU, memory, disk, network and battery at a glance, with history graphs."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 190
+    let preferredHeight: CGFloat = 245
 
     @AppStorage(prefKey("system", "interval")) fileprivate var interval = 2.0 {
         didSet {
@@ -78,7 +78,7 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
 
     private func refresh() {
         guard let sampler, sampleWork == nil, needsSamples else { return }
-        let showProcesses = visibleViews > 0 && cards.contains(.cpu)
+        let showProcesses = false // process list is not shown in System Analytics
         let work = DispatchWorkItem { [weak self] in
             let result = autoreleasepool { sampler.sample(showProcesses: showProcesses) }
             let sessionNetwork = sampler.sessionNetwork
@@ -107,7 +107,7 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
             }
             if let since = highCPUSince, result.time - since >= 30, !cpuAlerted {
                 cpuAlerted = true
-                flash("system.cpu", symbol: "cpu", label: "High CPU", value: cpu.formatted(.percent.precision(.fractionLength(0))))
+                flash("system.cpu", symbol: "cpu", label: "High CPU", value: cpu.bnPercent)
             }
         } else {
             highCPUSince = nil
@@ -118,7 +118,7 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
                 if !batteryAlerted {
                     batteryAlerted = true
                     flash("system.battery", symbol: "battery.25percent", label: "Low battery",
-                          value: battery.fraction.formatted(.percent.precision(.fractionLength(0))))
+                          value: battery.fraction.bnPercent)
                 }
             } else {
                 batteryAlerted = false
@@ -217,127 +217,6 @@ private enum SystemMonitorCard: String, CaseIterable, Identifiable {
     }
 }
 
-private struct SystemMonitorView: View {
-    @ObservedObject var module: SystemMonitorModule
-
-    var body: some View {
-        if module.cards.isEmpty {
-            VStack(spacing: 6) {
-                Image(systemName: "cpu").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
-                Text("No cards shown").font(.system(size: 12, weight: .semibold))
-                Text("Turn cards on in System settings.").font(.system(size: 11)).foregroundStyle(Theme.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            HStack(spacing: 7) {
-                ForEach(module.cards) { card in
-                    NotchCard(padding: 8) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Label(card.rawValue, systemImage: card.symbol)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Theme.secondary)
-                                .labelStyle(.titleAndIcon)
-                                .symbolRenderingMode(.hierarchical)
-                            contents(card)
-                        }
-                        .frame(maxHeight: .infinity, alignment: .top)
-                        .lineLimit(1)
-                    }
-                    .frame(minWidth: 0, maxWidth: .infinity)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func contents(_ card: SystemMonitorCard) -> some View {
-        let sample = module.sample
-        switch card {
-        case .cpu:
-            metric(percent(sample.cpu))
-            SystemMonitorSparkline(values: module.history.map(\.cpu))
-            Text("Top processes").foregroundStyle(Theme.secondary)
-            ForEach(Array(sample.processes.enumerated()), id: \.offset) { _, process in
-                detail(process.name, percent(process.cpu / 100))
-                    .help(process.name)
-            }
-        case .memory:
-            metric(percent(sample.memory?.fraction))
-            SystemMonitorSparkline(values: module.history.map { $0.memory?.fraction })
-            detail("Used", bytes(sample.memory?.used))
-            detail("Wired", bytes(sample.memory?.wired))
-            detail("Compressed", bytes(sample.memory?.compressed))
-            detail("Pressure", sample.memory?.pressure ?? "—")
-        case .disk:
-            metric(bytes(sample.disk?.free))
-            SystemMonitorSparkline(values: module.history.map { $0.disk?.fraction })
-            detail("Free", percent(sample.disk.map { 1 - $0.fraction }))
-            detail("Total", bytes(sample.disk?.total))
-        case .network:
-            metric(rate(sample.network?.download))
-            let down = module.history.map { $0.network?.download }
-            let up = module.history.map { $0.network?.upload }
-            let peak = max(1, (down + up).compactMap { $0 }.max() ?? 1)
-            ZStack {
-                SystemMonitorSparkline(values: down.map { $0.map { $0 / peak } })
-                SystemMonitorSparkline(values: up.map { $0.map { $0 / peak } }, tint: .blue)
-            }
-            detail("Down", rate(sample.network?.download), tint: Theme.accent)
-            detail("Up", rate(sample.network?.upload), tint: .blue)
-        case .battery:
-            metric(percent(sample.battery?.fraction))
-            SystemMonitorSparkline(values: module.history.map { $0.battery?.fraction })
-            if let battery = sample.battery {
-                Text(battery.status).foregroundStyle(Theme.secondary)
-                if battery.charging || !battery.onAC {
-                    detail(battery.charging ? "Until full" : "Remaining", battery.minutes.map(duration) ?? "—")
-                }
-                detail("Cycles", battery.cycles.map(String.init) ?? "—")
-                if let health = battery.health { detail("Health", percent(health)) }
-            } else {
-                Text(module.history.isEmpty ? "Sampling…" : "No battery").foregroundStyle(Theme.secondary)
-            }
-        }
-    }
-
-    private func metric(_ value: String) -> some View {
-        Text(value)
-            .font(.system(size: 22, weight: .semibold, design: .rounded))
-            .monospacedDigit()
-            .minimumScaleFactor(0.5)
-            .lineLimit(1)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func detail(_ name: String, _ value: String, tint: Color = .white) -> some View {
-        HStack(spacing: 3) {
-            Text(name).foregroundStyle(Theme.secondary).help(name)
-            Spacer(minLength: 0)
-            Text(value).monospacedDigit().foregroundStyle(tint).layoutPriority(1)
-        }
-        .font(.system(size: 10))
-        .accessibilityElement(children: .combine)
-    }
-
-    private func percent(_ value: Double?) -> String {
-        value?.formatted(.percent.precision(.fractionLength(0))) ?? "—"
-    }
-
-    private func bytes(_ value: Int64?) -> String {
-        guard let value else { return "—" }
-        return ByteCountFormatter.string(fromByteCount: value, countStyle: .memory)
-    }
-
-    private func rate(_ value: Double?) -> String {
-        guard let value else { return "—" }
-        return ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .decimal) + "/s"
-    }
-
-    private func duration(_ minutes: Int) -> String {
-        minutes >= 60 ? "\(minutes / 60)h \(minutes % 60)m" : "\(minutes)m"
-    }
-}
-
 private struct SystemMonitorSparkline: View {
     let values: [Double?]
     var tint = Theme.accent
@@ -374,10 +253,11 @@ private struct SystemMonitorSparkline: View {
 
 private struct SystemMonitorWidget: View {
     @ObservedObject var module: SystemMonitorModule
+    @Environment(\.dashboardTitlesWidget) private var titled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            NotchLabel(text: "System")
+            if !titled { NotchLabel(text: "System") }
             ViewThatFits(in: .horizontal) {
                 rings(size: 43, spacing: 8)
                 rings(size: 30, spacing: 4)
@@ -394,7 +274,7 @@ private struct SystemMonitorWidget: View {
     }
 
     private func ring(_ label: String, value: Double?, size: CGFloat) -> some View {
-        let percent = value?.formatted(.percent.precision(.fractionLength(0))) ?? "—"
+        let percent = value?.bnPercent ?? "—"
         return VStack(spacing: 4) {
             ZStack {
                 Circle().stroke(Color.white.opacity(0.1), lineWidth: 4)
@@ -410,5 +290,225 @@ private struct SystemMonitorWidget: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityValue(value == nil ? "Unavailable" : percent)
+    }
+}
+
+// MARK: - System Analytics view
+
+private enum SystemInfoStatic {
+    static func string(_ name: String) -> String? {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(name, &buffer, &size, nil, 0) == 0 else { return nil }
+        return String(cString: buffer)
+    }
+    static func int(_ name: String) -> Int? {
+        var value = 0
+        var size = MemoryLayout<Int>.size
+        return sysctlbyname(name, &value, &size, nil, 0) == 0 ? value : nil
+    }
+    static let chip = string("machdep.cpu.brand_string") ?? "Mac"
+    static let cores: String = {
+        if let p = int("hw.perflevel0.logicalcpu"), let e = int("hw.perflevel1.logicalcpu") { return "\(p)P + \(e)E" }
+        return "\(ProcessInfo.processInfo.processorCount)"
+    }()
+    static let macOS: String = {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(v.majorVersion).\(v.minorVersion)"
+    }()
+}
+
+private struct SystemMonitorView: View {
+    @ObservedObject var module: SystemMonitorModule
+    @ObservedObject private var extras = SystemExtras.shared
+    @State private var showCores = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            NotchHeader("System Analytics", subtitle: "\(SystemInfoStatic.chip) · live monitoring") {
+            } trailing: {
+                NotchIconButton(symbol: showCores ? "square.grid.2x2" : "chart.bar.fill", size: 22,
+                                help: showCores ? "Show all metrics" : "Show per-core load") { showCores.toggle() }
+            }
+            if module.cards.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "cpu").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+                    Text("No cards shown").font(.system(size: 12, weight: .semibold))
+                    Text("Turn cards on in System settings.").font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                if showCores && module.cards.contains(.cpu) { coreStrip }
+                grid
+                Spacer(minLength: 0)
+                if !showCores { footer }
+            }
+        }
+        .padding(.horizontal, 4)
+        .onAppear { extras.setSettingsVisible(true) }
+        .onDisappear { extras.setSettingsVisible(false) }
+    }
+
+    // MARK: grid
+
+    private var grid: some View {
+        let s = module.sample
+        let cells = metricCells(s)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .topLeading), count: 4)
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
+            ForEach(cells) { cell in cell.view }
+        }
+    }
+
+    private struct Cell: Identifiable {
+        let id: String
+        let view: AnyView
+    }
+
+    private func metricCells(_ s: SystemSample) -> [Cell] {
+        var out: [Cell] = []
+        func add(_ id: String, _ v: some View) { out.append(Cell(id: id, view: AnyView(v))) }
+        let cards = module.cards
+        if cards.contains(.cpu) {
+            add("cpu", metric("CPU", "cpu", Theme.green, value: percent(s.cpu), bar: s.cpu, barTint: Theme.green, lines: [
+                s.cpuUser.map { u in "\(Int((u * 100).rounded()))% user · \(Int(((s.cpuSystem ?? 0) * 100).rounded()))% sys" } ?? "Sampling…",
+                s.load1.map { "Load \(String(format: "%.2f", $0))" } ?? ""
+            ]))
+            let gpu = extras.snapshot.gpuLoad
+            add("gpu", metric("GPU", "cpu.fill", Theme.blue, value: gpu.map { "\(Int($0.rounded()))%" } ?? "—",
+                              bar: gpu.map { $0 / 100 }, barTint: Theme.blue, lines: [gpu == nil ? "Not reported" : "Utilization"]))
+        }
+        if cards.contains(.memory) {
+            let m = s.memory
+            add("mem", metric("Memory", "memorychip", Theme.green, value: percent(m?.fraction), bar: m?.fraction, barTint: Theme.green, lines: [
+                m.map { "\(bytes($0.used)) / \(bytes($0.total))" } ?? "",
+                m.map { "Wired \(bytes($0.wired)) · \(bytes($0.compressed)) compressed" } ?? ""
+            ]))
+            let sw = s.swap
+            add("swap", metric("Swap", "arrow.left.arrow.right", Theme.orange, value: sw.map { $0.used == 0 ? "Zero KB" : bytes($0.used) } ?? "—", bar: nil, barTint: .clear, lines: [
+                "Pressure: \(m?.pressure ?? "—")",
+                sw.map { $0.total > 0 ? "of \(bytes($0.total)) allocated" : "" } ?? ""
+            ]))
+        }
+        if cards.contains(.disk) {
+            let d = s.disk
+            add("storage", metric("Storage", "internaldrive", Theme.green, value: percent(d?.fraction), bar: d?.fraction, barTint: Theme.green, lines: [
+                d.map { "\(bytes($0.free)) free" } ?? "", d.map { "of \(bytes($0.total))" } ?? ""
+            ]))
+            let io = s.diskIO
+            add("io", metric("Disk I/O", "arrow.up.arrow.down.square", Theme.blue, value: io.map { rate($0.read + $0.write) } ?? "n/a", bar: nil, barTint: .clear, lines: [
+                io == nil ? "Not reported" : "\(rate(io!.read)) read",
+                io.map { "\(rate($0.write)) write" } ?? ""
+            ]))
+        }
+        if cards.contains(.network) {
+            let n = s.network
+            add("net", metric("Network", "network", Theme.green, value: n.map { rate($0.download) } ?? "—", bar: nil, barTint: .clear, lines: [
+                n.map { "\(rate($0.upload)) up" } ?? "",
+                extras.snapshot.localIP ?? ""
+            ]))
+        }
+        if cards.contains(.battery) {
+            if let b = s.battery {
+                add("bat", metric("Battery", "battery.100", Theme.green, value: percent(b.fraction), bar: b.fraction, barTint: b.fraction < 0.2 ? Theme.red : Theme.green, lines: [
+                    b.status == "Plugged in" || b.status == "On battery" ? (b.charging ? "Charging" : b.status) : b.status == "Charging" ? "Charging" : "Not Charging",
+                    b.cycles.map { "\($0) cycles" + (b.health.map { " · \(Int(($0 * 100).rounded()))% health" } ?? "") } ?? ""
+                ]))
+            } else {
+                add("bat", metric("Battery", "battery.100", Theme.green, value: "—", bar: nil, barTint: .clear, lines: [module.history.isEmpty ? "Sampling…" : "No battery"]))
+            }
+        }
+        return out
+    }
+
+    private func metric(_ label: String, _ symbol: String, _ tint: Color, value: String, bar: Double?, barTint: Color, lines: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 9, weight: .semibold)).foregroundStyle(tint)
+                Text(label).font(.system(size: 9.5, weight: .medium)).foregroundStyle(Theme.secondary)
+            }
+            Text(value).font(.system(size: 16, weight: .bold, design: .monospaced)).lineLimit(1).minimumScaleFactor(0.6)
+            if let bar { NotchBar(value: bar, tint: barTint, height: 3) } else { Color.clear.frame(height: 3) }
+            ForEach(Array(lines.filter { !$0.isEmpty }.enumerated()), id: \.offset) { _, line in
+                Text(line).font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1).minimumScaleFactor(0.8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: cores + footer
+
+    private var coreStrip: some View {
+        let cores = module.sample.cores
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Label("Cores", systemImage: "cpu").font(.system(size: 9.5, weight: .medium)).foregroundStyle(Theme.secondary)
+                Spacer()
+                Text("\(SystemInfoStatic.cores)  \(percent(module.sample.cpu)) total").font(.system(size: 9.5, weight: .medium)).monospacedDigit().foregroundStyle(Theme.secondary)
+            }
+            HStack(alignment: .bottom, spacing: 3) {
+                ForEach(Array(cores.enumerated()), id: \.offset) { _, load in
+                    VStack(spacing: 2) {
+                        ZStack(alignment: .bottom) {
+                            RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.08))
+                            RoundedRectangle(cornerRadius: 2).fill(Theme.green).frame(height: max(1.5, 26 * load))
+                        }
+                        .frame(height: 26)
+                        Text("\(Int((load * 100).rounded()))").font(.system(size: 7, weight: .medium)).monospacedDigit().foregroundStyle(Theme.tertiary)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+
+    private var footer: some View {
+        let thermal: String = {
+            switch ProcessInfo.processInfo.thermalState {
+            case .nominal: "Nominal"
+            case .fair: "Fair"
+            case .serious: "Serious"
+            case .critical: "Critical"
+            @unknown default: "—"
+            }
+        }()
+        let up = Int(ProcessInfo.processInfo.systemUptime)
+        let uptime = up >= 86_400 ? "\(up / 86_400)d \(up % 86_400 / 3600)h" : up >= 3600 ? "\(up / 3600)h \(up % 3600 / 60)m" : "\(up / 60)m"
+        return HStack(spacing: 18) {
+            footItem("Chip", SystemInfoStatic.chip.replacingOccurrences(of: "Apple ", with: ""), "cpu")
+            footItem("Cores", SystemInfoStatic.cores, "square.grid.3x3")
+            footItem("Uptime", uptime, "clock")
+            footItem("Thermal", thermal, "thermometer.medium")
+            footItem("macOS", SystemInfoStatic.macOS, "apple.logo")
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 6)
+        .overlay(alignment: .top) { Rectangle().fill(Theme.divider).frame(height: 1) }
+    }
+
+    private func footItem(_ label: String, _ value: String, _ symbol: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol).font(.system(size: 9)).foregroundStyle(Theme.tertiary)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(label).font(.system(size: 8.5)).foregroundStyle(Theme.tertiary)
+                Text(value).font(.system(size: 9.5, weight: .semibold)).lineLimit(1)
+            }
+        }
+    }
+
+    // MARK: formatting
+
+    private func percent(_ value: Double?) -> String {
+        value?.bnPercent ?? "—"
+    }
+
+    private func bytes(_ value: Int64) -> String {
+        BNFormat.bytes(value, binary: true)
+    }
+
+    private func rate(_ value: Double) -> String {
+        BNFormat.bytes(Int64(value)) + "/s"
     }
 }

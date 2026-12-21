@@ -9,7 +9,7 @@ final class HomebrewModule: NotchModule, ObservableObject {
     let category = ModuleCategory.utilities
     let summary = "Search, install, update and remove formulae and casks without a terminal."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 230
+    let preferredHeight: CGFloat = 256
 
     @Published private(set) var brewPath: String?
     @Published private(set) var locating = true

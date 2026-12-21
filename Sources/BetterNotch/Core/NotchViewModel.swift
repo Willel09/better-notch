@@ -72,18 +72,44 @@ final class NotchViewModel: ObservableObject {
     // MARK: sizes
 
     static let sideWidth: CGFloat = 78
+    /// Side width while the pointer rests on a strip that offers inline controls.
+    static let hoverSideWidth: CGFloat = 100
     static let belowHeight: CGFloat = 30
+
+    // Expanded panel layout. Modules get `contentSize`:
+    //   width  = panel width − contentLeading − railGap − railWidth − railTrailing  (= panel − 50)
+    //   height = clamp(module.preferredHeight, 40…maxContentHeight)
+    static let contentLeading: CGFloat = 16
+    static let railWidth: CGFloat = 22
+    static let railGap: CGFloat = 6
+    static let railTrailing: CGFloat = 6
+    static let contentBottom: CGFloat = 12
+    static let maxContentHeight: CGFloat = 300
+    static let tabBarGap: CGFloat = 10
+    static let tabBarHeight: CGFloat = 34
+
+    /// Pointer is on the right side of a collapsed strip that has `hoverTrailing` controls.
+    @Published var stripHover = false
+    /// +1 when the last tab switch went right, −1 when it went left (slide direction).
+    @Published private(set) var tabDirection: CGFloat = 1
+
+    /// Top inset of module content: their header row (24pt) sits centred in the notch band.
+    var contentTop: CGFloat { max(4, ((notchSize.height - 24) / 2).rounded()) }
 
     var collapsedSize: CGSize {
         guard let a = activity else { return notchSize }
-        return CGSize(width: notchSize.width + Self.sideWidth * 2,
+        let side: CGFloat
+        if stripHover, a.hoverTrailing != nil { side = Self.hoverSideWidth }
+        else if hovering { side = Self.sideWidth + 6 }
+        else { side = Self.sideWidth }
+        return CGSize(width: notchSize.width + side * 2,
                       height: notchSize.height + (a.below != nil ? Self.belowHeight : 0))
     }
 
-    /// Largest island that fits the transparent canvas (and the screen).
+    /// Largest island that fits the transparent canvas (and the screen), leaving room for the tab bar.
     private var maxIslandSize: CGSize {
         CGSize(width: min(NotchWindowController.canvas.width, screen.frame.width) - 32,
-               height: min(NotchWindowController.canvas.height, screen.frame.height * 0.6) - 24)
+               height: min(NotchWindowController.canvas.height - Self.tabBarGap - Self.tabBarHeight - 40, screen.frame.height * 0.6))
     }
 
     private func clamp(_ s: CGSize) -> CGSize {
@@ -91,10 +117,18 @@ final class NotchViewModel: ObservableObject {
         return CGSize(width: min(s.width, m.width), height: min(s.height, m.height))
     }
 
+    var contentHeight: CGFloat { min(max(currentModule?.preferredHeight ?? 150, 40), Self.maxContentHeight) }
+
     var expandedSize: CGSize {
-        let content = min(max(currentModule?.preferredHeight ?? 150, 40), 360)
-        let h = notchSize.height + 10 + content + 14
-        return clamp(CGSize(width: max(CGFloat(AppSettings.shared.expandedWidth), notchSize.width + 260), height: h))
+        let h = contentTop + contentHeight + Self.contentBottom
+        return clamp(CGSize(width: max(CGFloat(AppSettings.shared.expandedWidth), notchSize.width + 300), height: h))
+    }
+
+    /// The exact frame a module's `notchView()` gets inside the open panel.
+    var contentSize: CGSize {
+        let s = expandedSize
+        return CGSize(width: s.width - Self.contentLeading - Self.railGap - Self.railWidth - Self.railTrailing,
+                      height: max(0, s.height - contentTop - Self.contentBottom))
     }
 
     var dropSize: CGSize { clamp(CGSize(width: max(CGFloat(AppSettings.shared.expandedWidth), 560), height: notchSize.height + 150)) }
@@ -118,10 +152,36 @@ final class NotchViewModel: ObservableObject {
                       width: s.width + extra * 2, height: s.height + extra + 1)
     }
 
+    /// Measured width of the floating tab bar capsule (set by the view; 0 until first layout).
+    var tabBarWidth: CGFloat = 0
+
+    /// Floating tab bar under the open panel, capsule-wide, including the gap above it
+    /// (so moving from the panel to the bar never closes the notch). nil when not shown.
+    var tabBarRect: CGRect? {
+        guard state == .expanded else { return nil }
+        let w = tabBarWidth > 0 ? tabBarWidth : expandedSize.width - 40
+        let panelBottom = screen.frame.maxY - expandedSize.height
+        return CGRect(x: screen.frame.midX - w / 2, y: panelBottom - Self.tabBarGap - Self.tabBarHeight - 1,
+                      width: w, height: Self.tabBarGap + Self.tabBarHeight + 1)
+    }
+
+    /// Everything that belongs to the notch UI for hit testing: the island plus the tab bar.
+    func contains(_ p: CGPoint) -> Bool {
+        islandRect.contains(p) || (tabBarRect?.contains(p) ?? false)
+    }
+
+    /// Right side of the collapsed strip, where inline `hoverTrailing` controls live.
+    func isInStripControls(_ p: CGPoint) -> Bool {
+        guard state == .collapsed, let a = activity, a.hoverTrailing != nil else { return false }
+        let r = islandRect
+        return r.contains(p) && p.x >= screen.frame.midX + notchSize.width / 2 - 6 && p.y >= screen.frame.maxY - notchSize.height - 2
+    }
+
     // MARK: actions
 
     func expand() {
         guard state == .collapsed else { return }
+        stripHover = false
         if AppSettings.shared.haptics { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
         withAnimation(.notchSpring) { state = .expanded }
     }
@@ -135,6 +195,10 @@ final class NotchViewModel: ObservableObject {
 
     func select(_ id: String) {
         guard id != selectedTab else { return }
+        let t = tabs
+        if let from = t.firstIndex(where: { $0.id == currentModule?.id }), let to = t.firstIndex(where: { $0.id == id }) {
+            tabDirection = to >= from ? 1 : -1
+        }
         withAnimation(.notchSpring) { selectedTab = id }
         AppSettings.shared.lastTab = id
     }

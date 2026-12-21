@@ -9,6 +9,7 @@ private struct DropTile: Identifiable, Equatable {
     let id: String      // airdrop, share, zip, unzip, convert, compress, move.N, copy.N, openwith, trash
     let title: String
     let symbol: String
+    var subtitle: String = ""
 }
 
 private enum DropPrefs {
@@ -18,7 +19,7 @@ private enum DropPrefs {
     static let foldersKey = prefKey(moduleID, "folders")
     static let formatKey = prefKey(moduleID, "imageFormat")
 
-    static let defaultDisabled = "copy.0,copy.1,copy.2,copy.3,copy.4"
+    static let defaultDisabled = "icloud,copy.0,copy.1,copy.2,copy.3,copy.4"
 
     static func decodeList(_ s: String) -> [String] { s.split(separator: ",").map(String.init) }
 
@@ -32,23 +33,26 @@ private enum DropPrefs {
 
     static func baseTiles(folders: [String]) -> [DropTile] {
         var t: [DropTile] = [
-            DropTile(id: "airdrop", title: "AirDrop", symbol: "airplayaudio"),
-            DropTile(id: "share", title: "Share…", symbol: "square.and.arrow.up"),
-            DropTile(id: "zip", title: "Zip", symbol: "doc.zipper"),
-            DropTile(id: "unzip", title: "Unzip", symbol: "arrow.up.doc"),
-            DropTile(id: "convert", title: "Convert", symbol: "photo.on.rectangle"),
-            DropTile(id: "compress", title: "Compress", symbol: "arrow.down.right.and.arrow.up.left"),
+            DropTile(id: "icloud", title: "iCloud", symbol: "icloud.and.arrow.up", subtitle: "Save to Drive"),
+            DropTile(id: "airdrop", title: "AirDrop", symbol: "square.and.arrow.up", subtitle: "Send nearby"),
+            DropTile(id: "open", title: "Open with", symbol: "app.badge", subtitle: "Default app"),
+            DropTile(id: "convert", title: "Convert", symbol: "arrow.triangle.2.circlepath.camera", subtitle: "Images only"),
+            DropTile(id: "shelf", title: "Shelf", symbol: "tray.and.arrow.down", subtitle: "Hold files"),
+            DropTile(id: "share", title: "Share…", symbol: "person.crop.circle.badge.plus", subtitle: "Share menu"),
+            DropTile(id: "zip", title: "Zip", symbol: "doc.zipper", subtitle: "Archive"),
+            DropTile(id: "unzip", title: "Unzip", symbol: "arrow.up.doc", subtitle: "Extract"),
+            DropTile(id: "compress", title: "Compress", symbol: "arrow.down.right.and.arrow.up.left", subtitle: "Smaller images"),
         ]
         for (i, f) in folders.enumerated() {
             let n = URL(fileURLWithPath: f).lastPathComponent
-            t.append(DropTile(id: "move.\(i)", title: "Move › \(n)", symbol: "folder.badge.plus"))
+            t.append(DropTile(id: "move.\(i)", title: "Move", symbol: "folder.badge.plus", subtitle: n))
         }
         for (i, f) in folders.enumerated() {
             let n = URL(fileURLWithPath: f).lastPathComponent
-            t.append(DropTile(id: "copy.\(i)", title: "Copy › \(n)", symbol: "doc.on.doc"))
+            t.append(DropTile(id: "copy.\(i)", title: "Copy", symbol: "doc.on.doc", subtitle: n))
         }
-        t.append(DropTile(id: "openwith", title: "Open with…", symbol: "arrow.up.forward.app"))
-        t.append(DropTile(id: "trash", title: "Trash / Eject", symbol: "trash"))
+        t.append(DropTile(id: "openwith", title: "Choose app…", symbol: "arrow.up.forward.app", subtitle: "Pick an app"))
+        t.append(DropTile(id: "trash", title: "Trash", symbol: "trash", subtitle: "Or eject"))
         return t
     }
 
@@ -272,13 +276,33 @@ private func perform(tile id: String, urls: [URL]) {
         }
     }
     func background(_ work: @escaping @Sendable () throws -> String) {
+        DropState.shared.processing.insert(id)
         Task.detached {
             let r = Result { try work() }
-            await MainActor.run { finish(r) }
+            await MainActor.run {
+                DropState.shared.processing.remove(id)
+                switch r {
+                case .success(let m): DropState.shared.showResult(m, ok: true, tile: id)
+                case .failure(let e): DropState.shared.showResult((e as? DropEngine.Failure)?.message ?? e.localizedDescription, ok: false, tile: id)
+                }
+                finish(r)
+            }
         }
     }
 
     switch id {
+    case "icloud":
+        let drive = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: drive.path) else { dropFlash("iCloud Drive isn’t available", ok: false); return }
+        background { try DropEngine.transfer(urls, to: drive.path, move: false) }
+    case "open":
+        if let app = NSWorkspace.shared.urlForApplication(toOpen: urls[0]) {
+            NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+            dropFlash("Opened with \(app.deletingPathExtension().lastPathComponent)")
+        } else { urls.forEach { NSWorkspace.shared.open($0) } }
+    case "shelf":
+        for u in urls { ShelfStore.shared.addFile(u) }
+        dropFlash("\(urls.count == 1 ? "1 file" : "\(urls.count) files") on the shelf")
     case "airdrop":
         if let service = NSSharingService(named: .sendViaAirDrop), service.canPerform(withItems: urls) {
             service.perform(withItems: urls)
@@ -324,55 +348,171 @@ private func perform(tile id: String, urls: [URL]) {
     }
 }
 
+@MainActor
+private final class DropState: ObservableObject {
+    static let shared = DropState()
+    @Published var processing: Set<String> = []
+    @Published var result: (tile: String, message: String, ok: Bool)?
+    func showResult(_ m: String, ok: Bool, tile: String) {
+        result = (tile, m, ok)
+        let token = m
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+            if self?.result?.message == token { self?.result = nil }
+        }
+    }
+}
+
 private struct DropActionsZone: View {
     @AppStorage(DropPrefs.orderKey) private var order = ""
     @AppStorage(DropPrefs.disabledKey) private var disabled = DropPrefs.defaultDisabled
     @AppStorage(DropPrefs.foldersKey) private var foldersJSON = "[]"
+    @StateObject private var state = DropState.shared
+    @State private var expanded = false
+    @State private var dragged: [URL] = []
 
     private var tiles: [DropTile] {
         let off = Set(DropPrefs.decodeList(disabled))
         return DropPrefs.ordered(folders: DropPrefs.folders(foldersJSON), order: order).filter { !off.contains($0.id) }
     }
 
+    private func refreshDragged() {
+        let pb = NSPasteboard(name: .drag)
+        dragged = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+    private var allImages: Bool {
+        !dragged.isEmpty && dragged.allSatisfy { (UTType(filenameExtension: $0.pathExtension)?.conforms(to: .image)) ?? false }
+    }
+    private var hasZip: Bool { dragged.contains { $0.pathExtension.lowercased() == "zip" } }
+
+    private func applicable(_ id: String) -> Bool {
+        if dragged.isEmpty { return true }
+        switch id {
+        case "convert", "compress": return dragged.contains { (UTType(filenameExtension: $0.pathExtension)?.conforms(to: .image)) ?? false }
+        case "unzip": return hasZip
+        default: return true
+        }
+    }
+
+    private func subtitle(_ t: DropTile) -> String {
+        if t.id == "open", let u = dragged.first, let app = NSWorkspace.shared.urlForApplication(toOpen: u) {
+            return app.deletingPathExtension().lastPathComponent
+        }
+        if t.id == "convert", !dragged.isEmpty { return allImages ? "To \((UserDefaults.standard.string(forKey: DropPrefs.formatKey) ?? "png").uppercased())" : "Images only" }
+        return t.subtitle
+    }
+
     var body: some View {
-        // At most two rows so nothing is clipped: 5…9 columns, 18 tiles max.
-        let shown = Array(tiles.prefix(18))
-        let columns = min(9, max(5, (shown.count + 1) / 2))
-        Group {
-            if shown.isEmpty {
+        let all = tiles
+        let primary = Array(all.prefix(5))
+        let more = Array(all.dropFirst(5).prefix(14))
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "hand.tap").font(.system(size: 11, weight: .semibold))
+                Text("Drop to Action").font(.system(size: 12, weight: .bold))
+                Spacer()
+                Text("Add actions in Settings → Drop Actions").font(.system(size: 9)).foregroundStyle(Theme.secondary).lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            if all.isEmpty {
                 Text("No drop actions enabled. Turn some on in Drop Actions settings.")
                     .font(.system(size: 11)).foregroundStyle(Theme.secondary)
                     .frame(maxWidth: .infinity, minHeight: 58)
+            } else if expanded {
+                let columns = min(7, max(4, (more.count + 1) / 2))
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: columns), spacing: 4) {
+                    ForEach(more) { t in
+                        DropTileView(tile: t, subtitle: subtitle(t), dimmed: !applicable(t.id), compact: true, state: state)
+                    }
+                    ExpandTile(expanded: $expanded, compact: true)
+                }
             } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
-                    ForEach(shown) { t in DropTileView(tile: t) }
+                HStack(spacing: 2) {
+                    ForEach(primary) { t in
+                        DropTileView(tile: t, subtitle: subtitle(t), dimmed: !applicable(t.id), compact: false, state: state)
+                    }
+                    if !more.isEmpty { ExpandTile(expanded: $expanded, compact: false) }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: 130, alignment: .top)
         .notchStyle()
+        .onAppear { refreshDragged(); expanded = false }
+        .onChange(of: expanded) { _, _ in refreshDragged() }
+    }
+}
+
+private struct ExpandTile: View {
+    @Binding var expanded: Bool
+    let compact: Bool
+    @State private var hover = false
+    @State private var targeted = false
+    @State private var pending: DispatchWorkItem?
+    var body: some View {
+        DropTileBody(symbol: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                     title: expanded ? "Less" : "Expand", subtitle: expanded ? "Back" : "Hover to show more",
+                     compact: compact, highlighted: hover || targeted, dimmed: false, busy: false)
+        .contentShape(Rectangle())
+        .onHover { h in
+            hover = h
+            if h && !expanded { withAnimation(.easeOut(duration: 0.15)) { expanded = true } }
+        }
+        .onTapGesture { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } }
+        // onHover doesn't fire during a file drag; the drop target state does.
+        .onDrop(of: [.fileURL], isTargeted: $targeted) { _ in false }
+        .onChange(of: targeted) { _, on in
+            pending?.cancel()
+            guard on, !expanded else { return }
+            let w = DispatchWorkItem { withAnimation(.easeOut(duration: 0.15)) { expanded = true } }
+            pending = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: w)
+        }
+    }
+}
+
+private struct DropTileBody: View {
+    let symbol: String, title: String, subtitle: String
+    let compact: Bool, highlighted: Bool, dimmed: Bool, busy: Bool
+    var body: some View {
+        VStack(spacing: compact ? 1 : 3) {
+            Group {
+                if busy { ProgressView().controlSize(.small).tint(.white) }
+                else { Image(systemName: symbol).font(.system(size: compact ? 17 : 26, weight: .regular)) }
+            }
+            .frame(height: compact ? 20 : 30)
+            Text(busy ? "Processing…" : title).font(.system(size: compact ? 10 : 12, weight: .bold)).lineLimit(1)
+            Text(busy ? "Your file is being handled" : subtitle).font(.system(size: compact ? 8 : 9))
+                .foregroundStyle(Theme.secondary).lineLimit(1).truncationMode(.tail)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 4)
+        .frame(maxWidth: .infinity)
+        .frame(height: compact ? 46 : 74)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(highlighted ? Color.white.opacity(0.12) : .clear))
+        .opacity(dimmed ? 0.35 : 1)
+        .scaleEffect(highlighted ? 1.03 : 1)
+        .animation(.easeOut(duration: 0.12), value: highlighted)
     }
 }
 
 private struct DropTileView: View {
     let tile: DropTile
+    let subtitle: String
+    let dimmed: Bool
+    let compact: Bool
+    @ObservedObject var state: DropState
     @State private var targeted = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hover = false
+
     var body: some View {
-        VStack(spacing: 4) {
-            Image(systemName: tile.symbol).font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(targeted ? Theme.accent : .white)
-            Text(tile.title).font(.system(size: 9, weight: .medium)).lineLimit(1).truncationMode(.tail)
-                .foregroundStyle(targeted ? .white : Theme.secondary)
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: 58)
+        let busy = state.processing.contains(tile.id)
+        let res = state.result?.tile == tile.id ? state.result : nil
+        DropTileBody(symbol: res.map { $0.ok ? "checkmark.circle" : "exclamationmark.triangle" } ?? tile.symbol,
+                     title: tile.title,
+                     subtitle: res?.message ?? subtitle,
+                     compact: compact, highlighted: targeted || hover, dimmed: dimmed && !targeted, busy: busy)
+        .onHover { hover = $0 }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(tile.title)
-        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(targeted ? Theme.cardHover : Theme.card))
-        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(targeted ? Theme.accent : Theme.stroke, lineWidth: targeted ? 1.5 : 0.5))
-        .scaleEffect(targeted && !reduceMotion ? 1.04 : 1)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: targeted)
+        .accessibilityLabel("\(tile.title), \(subtitle)")
         .onDrop(of: [.fileURL], isTargeted: $targeted) { providers in
             let id = tile.id
             Task {

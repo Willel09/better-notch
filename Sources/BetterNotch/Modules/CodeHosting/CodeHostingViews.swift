@@ -5,11 +5,14 @@ import SwiftUI
 
 struct PRWidget: View {
     @ObservedObject var module: CodeHostingModule
+    @Environment(\.dashboardTitlesWidget) private var titled
     var body: some View {
         let n = module.reviewCount
         let jira = module.count(.jira)
         VStack(alignment: .leading, spacing: 4) {
-            Label("Reviews", systemImage: "arrow.triangle.pull").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
+            if !titled {
+                Label("Reviews", systemImage: "arrow.triangle.pull").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
+            }
             Spacer(minLength: 0)
             if module.loading && module.lastRefresh == nil {
                 Text("Checking…").font(.system(size: 11)).foregroundStyle(Theme.secondary)
@@ -45,23 +48,103 @@ struct CHBadge: View {
     }
 }
 
+// MARK: - Avatar
+
+@MainActor
+private enum CHAvatarCache {
+    static let cache = NSCache<NSURL, NSImage>()
+}
+
+/// Round author avatar: loads the public avatar URL once, falls back to a person glyph.
+struct CHAvatar: View {
+    let url: URL?
+    var size: CGFloat = 26
+    @State private var image: NSImage?
+    var body: some View {
+        ZStack {
+            Circle().fill(Color.white.opacity(0.08))
+            if let image {
+                Image(nsImage: image).resizable().scaledToFill()
+            } else {
+                Image(systemName: "person.circle.fill").font(.system(size: size * 0.9)).foregroundStyle(Theme.tertiary)
+            }
+        }
+        .frame(width: size, height: size).clipShape(Circle())
+        .task(id: url) {
+            guard let url else { image = nil; return }
+            if let hit = CHAvatarCache.cache.object(forKey: url as NSURL) { image = hit; return }
+            guard url.scheme == "https",
+                  let (data, resp) = try? await URLSession.shared.data(from: url),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let img = NSImage(data: data) else { return }
+            CHAvatarCache.cache.setObject(img, forKey: url as NSURL)
+            image = img
+        }
+    }
+}
+
+/// Dark chip that opens a menu (same look as NotchChip).
+private struct CHMenuChip<Content: View>: View {
+    let text: String
+    var symbol: String?
+    @ViewBuilder var content: Content
+    var body: some View {
+        Menu { content } label: {
+            HStack(spacing: 4) {
+                if let symbol { Image(systemName: symbol).font(.system(size: 9, weight: .bold)) }
+                Text(text).font(.system(size: 10, weight: .semibold)).lineLimit(1)
+                Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.secondary)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8).frame(height: 20)
+            .background(Capsule().fill(Theme.card))
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+    }
+}
+
 // MARK: - Tab
+
+private enum CHSection: String { case prs, pipelines, jira }
 
 struct PRListView: View {
     @ObservedObject var module: CodeHostingModule
     @State private var selectedIssue: String?
+    @State private var section: CHSection = .prs
+
+    private var reviewItems: [PRItem] {
+        module.items.filter { $0.provider != .jira && (module.filter == nil || $0.provider == module.filter) }
+    }
+    private var pipelineItems: [PRItem] {
+        reviewItems.filter { !$0.ci.isEmpty }
+    }
+    private var jiraItems: [PRItem] { module.items.filter { $0.provider == .jira } }
 
     var body: some View {
         GeometryReader { g in
-            let sidebar = g.size.width >= 600
+            let sidebar = g.size.width >= 520
             VStack(spacing: 6) {
                 if let key = selectedIssue {
                     JiraDetailView(module: module, key: key) { selectedIssue = nil }
                 } else {
-                    header(sidebar: sidebar)
+                    header
+                    if !sidebar {
+                        HStack(spacing: 6) {
+                            NotchChip("PRs / MRs", selected: section == .prs) { section = .prs }
+                            NotchChip("Pipelines", selected: section == .pipelines) { section = .pipelines }
+                            if module.config.enabled.contains(.jira) {
+                                NotchChip("Jira", selected: section == .jira) { section = .jira }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
                     HStack(alignment: .top, spacing: 10) {
-                        if sidebar { CHSidebar(module: module).frame(width: 150) }
-                        list
+                        if sidebar {
+                            CHSidebar(module: module, section: $section, pipelines: pipelineItems.count, jira: jiraItems.count)
+                                .frame(width: 140)
+                            NotchVDivider()
+                        }
+                        content
                     }
                     .frame(maxHeight: .infinity)
                 }
@@ -74,28 +157,65 @@ struct PRListView: View {
             if let selectedIssue, !module.config.enabled.contains(.jira) ||
                 !module.items.contains(where: { $0.issueKey == selectedIssue }) { self.selectedIssue = nil }
         }
+        .onChange(of: module.config.enabled) { if section == .jira && !module.config.enabled.contains(.jira) { section = .prs } }
+        .onChange(of: module.lastRefresh) { if section == .jira && !module.config.enabled.contains(.jira) { section = .prs } }
         .onChange(of: module.config.jiraBase) { selectedIssue = nil }
         .onChange(of: module.config.jiraEmail) { selectedIssue = nil }
         .onChange(of: module.savedTokens.contains(.jira)) { selectedIssue = nil }
     }
 
-    @ViewBuilder private var list: some View {
-        if module.visibleItems.isEmpty {
+    private var header: some View {
+        let title = section == .pipelines ? "Pipelines" : (section == .jira ? "Jira" : "PRs / MRs")
+        let sub: String = section == .pipelines ? "\(pipelineItems.count) pipelines"
+            : (section == .jira ? "\(jiraItems.count) issues" : "\(module.reviewCount) to review")
+        return NotchHeader(title, subtitle: sub) {
+            EmptyView()
+        } trailing: {
+            if let d = module.lastRefresh {
+                Text(d, style: .relative).font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1).fixedSize().environment(\.locale, BNFormat.locale)
+                    .help("Last refreshed")
+            }
+            if module.loading { ProgressView().controlSize(.mini) }
+            if section != .jira {
+                CHMenuChip(text: module.filter?.title ?? "All", symbol: "square.grid.2x2") {
+                    Button("All") { module.filter = nil }
+                    ForEach(module.enabledProviders.filter { $0 != .jira }) { p in
+                        Button("\(p.title)\(module.problems[p] != nil ? " ⚠︎" : "")") { module.filter = p }
+                    }
+                }
+            }
+            NotchIconButton(symbol: "arrow.clockwise", size: 22, help: "Refresh") { module.refresh() }
+                .disabled(module.loading)
+            NotchIconButton(symbol: "macwindow", size: 22, help: "Toggle Code Hosting window") { ModuleWindow.toggle(module) }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        let list: [PRItem] = section == .prs ? reviewItems : (section == .pipelines ? pipelineItems : jiraItems)
+        if list.isEmpty && section == .pipelines && !module.loading {
+            VStack(spacing: 6) {
+                Image(systemName: "point.3.connected.trianglepath.dotted").font(.system(size: 20)).foregroundStyle(Theme.tertiary)
+                Text("No pipelines to show").font(.system(size: 12, weight: .semibold))
+                Text("Pipeline status is available for GitHub and GitLab only (Bitbucket and Jira don't report it here).")
+                    .font(.system(size: 10)).foregroundStyle(Theme.secondary).multilineTextAlignment(.center).frame(maxWidth: 320)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if list.isEmpty {
             CHEmptyState(module: module)
         } else {
             ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(spacing: 4) {
-                    ForEach(module.visibleItems) { item in
-                        if item.provider == .jira {
-                            JiraRow(module: module, item: item) { selectedIssue = item.issueKey }
-                        } else {
-                            PRRow(item: item)
+                LazyVStack(spacing: 2) {
+                    ForEach(list) { item in
+                        switch section {
+                        case .jira: JiraRow(module: module, item: item) { selectedIssue = item.issueKey }
+                        case .pipelines: CHPipelineRow(item: item)
+                        case .prs: PRRow(item: item)
                         }
                     }
                     ForEach(module.problems.keys.sorted { $0.rawValue < $1.rawValue }) { p in
                         HStack(spacing: 6) {
                             CHBadge(provider: p)
-                            Text(module.problems[p] ?? "").font(.system(size: 10)).foregroundStyle(.orange).lineLimit(2)
+                            Text(module.problems[p] ?? "").font(.system(size: 10)).foregroundStyle(Theme.orange).lineLimit(2)
                                 .help(module.problems[p] ?? "")
                             Spacer(minLength: 0)
                         }
@@ -106,55 +226,24 @@ struct PRListView: View {
             }
         }
     }
-
-    private func header(sidebar: Bool) -> some View {
-        HStack(spacing: 6) {
-            if sidebar {
-                Text("PRs / MRs").font(.system(size: 13, weight: .bold)).lineLimit(1).fixedSize()
-                Text("\(module.reviewCount) to review").font(.system(size: 10)).foregroundStyle(Theme.tertiary).lineLimit(1)
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        CHFilterChip(title: "All", count: module.items.count, selected: module.filter == nil) { module.filter = nil }
-                        ForEach(module.enabledProviders) { p in
-                            CHFilterChip(title: p.title, count: module.items.filter { $0.provider == p }.count, selected: module.filter == p, warn: module.problems[p] != nil) {
-                                module.filter = module.filter == p ? nil : p
-                            }
-                        }
-                    }
-                }
-            }
-            Spacer(minLength: 4)
-            if let d = module.lastRefresh {
-                Text(d, style: .relative).font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1).fixedSize()
-                    .help("Last refreshed")
-            }
-            if module.loading { ProgressView().controlSize(.mini) }
-            NotchIconButton(symbol: "arrow.clockwise", size: 22, help: "Refresh") { module.refresh() }
-                .disabled(module.loading)
-            NotchIconButton(symbol: "macwindow", size: 22, help: "Toggle Code Hosting window") { ModuleWindow.toggle(module) }
-        }
-        .frame(height: 24)
-    }
 }
 
-/// Wide layout: provider sections on the left, like the reference's section list.
 private struct CHSidebar: View {
     @ObservedObject var module: CodeHostingModule
+    @Binding var section: CHSection
+    let pipelines: Int
+    let jira: Int
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 3) {
-                CHSidebarRow(symbol: "square.stack.3d.up", title: "All", subtitle: "\(module.items.count) items",
-                             selected: module.filter == nil, warn: false) { module.filter = nil }
-                ForEach(module.enabledProviders) { p in
-                    let n = module.items.filter { $0.provider == p }.count
-                    CHSidebarRow(symbol: p == .jira ? "checklist" : "arrow.triangle.pull", title: p.title,
-                                 subtitle: p == .jira ? "\(n) issues" : "\(module.count(p)) to review",
-                                 selected: module.filter == p, warn: module.problems[p] != nil, tint: p.tint) {
-                        module.filter = module.filter == p ? nil : p
-                    }
-                }
+        VStack(alignment: .leading, spacing: 4) {
+            CHSidebarRow(symbol: "arrow.triangle.pull", title: "PRs / MRs", subtitle: "\(module.reviewCount) to review",
+                         selected: section == .prs, dot: module.reviewCount > 0) { section = .prs }
+            CHSidebarRow(symbol: "point.3.connected.trianglepath.dotted", title: "Pipelines", subtitle: "\(pipelines) pipelines",
+                         selected: section == .pipelines, dot: false) { section = .pipelines }
+            if module.config.enabled.contains(.jira) {
+                CHSidebarRow(symbol: "checklist", title: "Jira", subtitle: "\(jira) issues",
+                             selected: section == .jira, dot: false, tint: Theme.blue) { section = .jira }
             }
+            Spacer(minLength: 0)
         }
     }
 }
@@ -164,25 +253,24 @@ private struct CHSidebarRow: View {
     let title: String
     let subtitle: String
     let selected: Bool
-    let warn: Bool
-    var tint: Color = Theme.accent
+    let dot: Bool
+    var tint: Color = .white
     let action: () -> Void
     @State private var hover = false
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                Image(systemName: warn ? "exclamationmark.triangle.fill" : symbol)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(warn ? Color.orange : (selected ? tint : Theme.secondary))
-                    .frame(width: 16)
+                Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(selected ? tint : Theme.secondary).frame(width: 18)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(title).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+                    Text(title).font(.system(size: 11, weight: .bold)).lineLimit(1)
                     Text(subtitle).font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1)
                 }
                 Spacer(minLength: 0)
+                if selected || dot { Circle().fill(selected ? Color.white : Theme.blue).frame(width: 4, height: 4) }
             }
-            .padding(.horizontal, 8).padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(selected ? Theme.cardHover : (hover ? Theme.card : .clear)))
+            .padding(.horizontal, 6).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(selected ? Theme.card : (hover ? Theme.row : .clear)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -204,7 +292,7 @@ private struct CHEmptyState: View {
                 ProgressView().controlSize(.small)
             } else {
                 Image(systemName: failed ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
-                    .font(.system(size: 20)).foregroundStyle(failed ? Color.orange : Theme.accent)
+                    .font(.system(size: 20)).foregroundStyle(failed ? Theme.orange : Theme.green)
             }
             Text(loading ? "Checking…" : (disabled ? "No providers enabled" : (failed ? "Couldn’t load reviews" : "No items to show")))
                 .font(.system(size: 12, weight: .semibold))
@@ -213,35 +301,10 @@ private struct CHEmptyState: View {
                 .multilineTextAlignment(.center).lineLimit(3).frame(maxWidth: 320)
                 .help(message)
             if !loading && !disabled {
-                Button("Refresh") { module.refresh() }.buttonStyle(.bordered).controlSize(.small)
+                NotchPillButton(title: "Refresh") { module.refresh() }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-private struct CHFilterChip: View {
-    let title: String
-    let count: Int
-    let selected: Bool
-    var warn = false
-    let action: () -> Void
-    @State private var hover = false
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                if warn { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 8)).foregroundStyle(.orange) }
-                Text(title).font(.system(size: 10, weight: .semibold)).lineLimit(1)
-                Text("\(count)").font(.system(size: 9, weight: .bold)).monospacedDigit()
-                    .foregroundStyle(selected ? .black.opacity(0.7) : Theme.secondary)
-            }
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .foregroundStyle(selected ? .black : .white)
-            .background(Capsule().fill(selected ? Theme.accent : (hover ? Theme.cardHover : Theme.card)))
-        }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -252,35 +315,73 @@ private func chAge(_ d: Date) -> String {
     return "\(Int(s / 86400))d"
 }
 
+private func chProviderSymbol(_ p: CHProvider) -> String {
+    switch p {
+    case .github: "cat.fill"
+    case .gitlab: "flame.fill"
+    case .bitbucket: "tray.full.fill"
+    case .jira: "checklist"
+    }
+}
+
+private struct CHProviderChip: View {
+    let provider: CHProvider
+    var body: some View {
+        Text(provider.title).font(.system(size: 8, weight: .semibold))
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.1)))
+            .foregroundStyle(Theme.secondary).fixedSize()
+    }
+}
+
 struct PRRow: View {
     let item: PRItem
     @State private var hover = false
+
+    private var stats: Text? {
+        var parts: [Text] = []
+        if let c = item.commits { parts.append(Text("\(c) commit\(c == 1 ? "" : "s")")) }
+        if let a = item.additions, let d = item.deletions {
+            parts.append(Text("+\(a)").foregroundColor(Theme.green) + Text(" ") + Text("−\(d)").foregroundColor(Theme.red))
+        }
+        if let f = item.changedFiles { parts.append(Text("\(f) file\(f == 1 ? "" : "s")")) }
+        if !item.ci.isEmpty { parts.append(Text(ciText)) }
+        guard !parts.isEmpty else { return nil }
+        var out = parts[0]
+        for p in parts.dropFirst() { out = out + Text(" · ") + p }
+        return out
+    }
+    private var ciText: String {
+        switch item.ci {
+        case "SUCCESS": "Pipeline passed"
+        case "FAILURE", "ERROR": "Pipeline failed"
+        default: "Pipeline running"
+        }
+    }
+
     var body: some View {
         Button { NSWorkspace.shared.open(item.url) } label: {
             HStack(spacing: 8) {
-                Image(systemName: ciSymbol).font(.system(size: 13)).foregroundStyle(ciColor).frame(width: 16)
-                    .help("CI: \(item.ci.isEmpty ? "none" : item.ci.lowercased())")
-                VStack(alignment: .leading, spacing: 2) {
+                CHAvatar(url: item.avatarURL, size: 26)
+                VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 4) {
                         if item.draft {
                             Text("DRAFT").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.secondary)
                                 .padding(.horizontal, 4).padding(.vertical, 1)
                                 .background(RoundedRectangle(cornerRadius: 3).fill(Color.white.opacity(0.1)))
                         }
-                        Text(item.title).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.tail)
+                        Text(item.title).font(.system(size: 11.5, weight: .bold)).lineLimit(1).truncationMode(.tail)
                     }
                     HStack(spacing: 5) {
                         Text("\(item.repo)\(item.ref)").lineLimit(1).truncationMode(.middle)
-                        Text(item.provider.title)
-                            .font(.system(size: 8, weight: .semibold))
-                            .padding(.horizontal, 4).padding(.vertical, 1)
-                            .background(RoundedRectangle(cornerRadius: 3).fill(item.provider.tint.opacity(0.18)))
-                            .foregroundStyle(item.provider.tint)
-                            .fixedSize()
+                        CHProviderChip(provider: item.provider)
                         Text("\(item.mine ? "you" : item.author) · \(chAge(item.created))")
                             .foregroundStyle(Theme.tertiary).lineLimit(1).truncationMode(.tail).layoutPriority(-1)
                     }
-                    .font(.system(size: 10)).foregroundStyle(Theme.secondary)
+                    .font(.system(size: 9.5, weight: .medium)).foregroundStyle(Theme.secondary)
+                    if let stats {
+                        stats.font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 4)
                 if let r = reviewLabel {
@@ -288,13 +389,15 @@ struct PRRow: View {
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Capsule().fill(r.1.opacity(0.2))).foregroundStyle(r.1)
                 }
+                Image(systemName: chProviderSymbol(item.provider)).font(.system(size: 12))
+                    .foregroundStyle(item.provider.tint).help(item.provider.title)
                 Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(hover ? Color.white : Theme.tertiary)
+                    .foregroundStyle(hover ? Color.white : Theme.secondary)
                     .frame(width: 22, height: 22)
                     .background(Circle().fill(hover ? Theme.cardHover : Theme.card))
             }
             .padding(.horizontal, 8).padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 9).fill(hover ? Theme.cardHover : Theme.card))
+            .background(RoundedRectangle(cornerRadius: 10).fill(hover ? Theme.rowHover : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -306,33 +409,58 @@ struct PRRow: View {
             Button("Copy link") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(item.url.absoluteString, forType: .string) }
         }
     }
-    var ciSymbol: String {
-        switch item.ci {
-        case "SUCCESS": return "checkmark.circle.fill"
-        case "FAILURE", "ERROR": return "xmark.circle.fill"
-        case "PENDING", "EXPECTED": return "clock.fill"
-        default: return "circle.dashed"
-        }
-    }
-    var ciColor: Color {
-        switch item.ci {
-        case "SUCCESS": return .green
-        case "FAILURE", "ERROR": return .red
-        case "PENDING", "EXPECTED": return .orange
-        default: return Theme.tertiary
-        }
-    }
     var reviewLabel: (String, Color)? {
         switch item.review {
-        case "APPROVED": return ("Approved", .green)
-        case "MERGEABLE": return ("Ready", .green)
-        case "CHANGES_REQUESTED": return ("Changes", .red)
-        case "REVIEW_REQUIRED": return ("Needs review", .orange)
+        case "APPROVED": return ("Approved", Theme.green)
+        case "MERGEABLE": return ("Ready", Theme.green)
+        case "CHANGES_REQUESTED": return ("Changes", Theme.red)
+        case "REVIEW_REQUIRED": return ("Needs review", Theme.orange)
         default: return nil
         }
     }
 }
 
+/// Pipelines view: CI state of each open request (the providers report one rolled-up state).
+private struct CHPipelineRow: View {
+    let item: PRItem
+    @State private var hover = false
+    private var state: (String, Color, String) {
+        switch item.ci {
+        case "SUCCESS": ("checkmark.circle.fill", Theme.green, "Passed")
+        case "FAILURE", "ERROR": ("xmark.circle.fill", Theme.red, "Failed")
+        default: ("arrow.triangle.2.circlepath.circle.fill", Theme.blue, "Running")
+        }
+    }
+    var body: some View {
+        Button { NSWorkspace.shared.open(item.url) } label: {
+            HStack(spacing: 8) {
+                CHAvatar(url: item.avatarURL, size: 26)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(item.repo).font(.system(size: 11.5, weight: .bold)).lineLimit(1).truncationMode(.middle)
+                        CHProviderChip(provider: item.provider)
+                    }
+                    Text("\(item.ref) · \(item.title) · \(chAge(item.created)) ago")
+                        .font(.system(size: 9.5, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: state.0).font(.system(size: 16)).foregroundStyle(state.1).help("Pipeline: \(state.2.lowercased())")
+                Image(systemName: chProviderSymbol(item.provider)).font(.system(size: 12)).foregroundStyle(item.provider.tint)
+                Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(hover ? Color.white : Theme.secondary)
+                    .frame(width: 22, height: 22).background(Circle().fill(hover ? Theme.cardHover : Theme.card))
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 10).fill(hover ? Theme.rowHover : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .accessibilityLabel("\(item.repo) \(item.ref), pipeline \(state.2.lowercased())")
+    }
+}
+
+// MARK: - Jira legacy anchor
 // MARK: - Jira
 
 private func jiraColor(_ category: String) -> Color {
@@ -410,7 +538,7 @@ private struct JiraRow: View {
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 9).fill(hover ? Theme.cardHover : Theme.card))
+        .background(RoundedRectangle(cornerRadius: 10).fill(hover ? Theme.rowHover : Theme.row))
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .contextMenu {

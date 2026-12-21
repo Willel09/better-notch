@@ -76,7 +76,7 @@ final class ScratchpadModule: NotchModule, ObservableObject {
     let category = ModuleCategory.productivity
     let summary = "Autosaved notes in tabs, right in the notch."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 220
+    let preferredHeight: CGFloat = 250
 
     @Published private(set) var notes: [ScratchNote] = []
     @Published private(set) var selectedID: UUID?

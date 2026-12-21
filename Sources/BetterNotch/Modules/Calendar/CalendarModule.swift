@@ -13,6 +13,7 @@ fileprivate struct CalendarEntry: Identifiable {
     var notes = ""
     var joinURL: URL?
     var isReminder = false
+    var calendarTitle = ""
 
     static func meetingURL(_ event: EKEvent) -> URL? {
         let text = [event.location, event.notes].compactMap { $0 }.joined(separator: "\n")
@@ -36,7 +37,7 @@ final class CalendarModule: NotchModule, ObservableObject {
     let category = ModuleCategory.productivity
     let summary = "Upcoming events and reminders with countdowns to your next meeting."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 226
+    let preferredHeight: CGFloat = 254
     var permissions: [PermissionKind] { showReminders ? [.calendars, .reminders] : [.calendars] }
 
     // nil means all calendars, including ones added later. An empty selection means none.
@@ -57,8 +58,9 @@ final class CalendarModule: NotchModule, ObservableObject {
     @Published fileprivate private(set) var calendars: [EKCalendar] = []
     @Published fileprivate private(set) var selectedDay = Calendar.autoupdatingCurrent.startOfDay(for: Date())
     @Published fileprivate private(set) var now = Date()
-    @Published private var events: [CalendarEntry] = []
-    @Published private var reminders: [CalendarEntry] = []
+    @Published private var events: [CalendarEntry] = [] { didSet { rebuildDays() } }
+    @Published private var reminders: [CalendarEntry] = [] { didSet { rebuildDays() } }
+    private var byDay: [Date: [CalendarEntry]] = [:]
     @Published private var upcoming: [CalendarEntry] = []
     private var timer: Timer?
     private var observer: NSObjectProtocol?
@@ -70,6 +72,27 @@ final class CalendarModule: NotchModule, ObservableObject {
 
     fileprivate var week: DateInterval? {
         Calendar.autoupdatingCurrent.dateInterval(of: .weekOfYear, for: selectedDay)
+    }
+
+    @Published fileprivate private(set) var monthMode = false
+
+    /// Interval fetched from EventKit: the visible month grid in month mode, otherwise the week.
+    fileprivate var range: DateInterval? {
+        let cal = Calendar.autoupdatingCurrent
+        if monthMode, let month = cal.dateInterval(of: .month, for: selectedDay),
+           let first = cal.dateInterval(of: .weekOfYear, for: month.start),
+           let last = cal.dateInterval(of: .weekOfYear, for: month.end.addingTimeInterval(-1)) {
+            return DateInterval(start: first.start, end: last.end)
+        }
+        return week
+    }
+
+    fileprivate func setMonthMode(_ on: Bool) {
+        guard monthMode != on else { return }
+        monthMode = on
+        events = []
+        reminders = []
+        refresh()
     }
 
     fileprivate var nextEvent: CalendarEntry? { upcoming.first { $0.start > now } }
@@ -113,9 +136,9 @@ final class CalendarModule: NotchModule, ObservableObject {
     fileprivate func accessChanged() { refresh() }
 
     fileprivate func selectDay(_ date: Date) {
-        let previousWeek = week
+        let previousRange = range
         selectedDay = Calendar.autoupdatingCurrent.startOfDay(for: date)
-        if week != previousWeek {
+        if range != previousRange {
             events = []
             reminders = []
             refresh()
@@ -123,9 +146,24 @@ final class CalendarModule: NotchModule, ObservableObject {
     }
 
     fileprivate func entries(on date: Date) -> [CalendarEntry] {
-        guard let day = Calendar.autoupdatingCurrent.dateInterval(of: .day, for: date) else { return [] }
-        return (events + reminders).filter { $0.start < day.end && ($0.end > day.start || $0.start >= day.start) }
-            .sorted { ($0.start, $0.title) < ($1.start, $1.title) }
+        byDay[Calendar.autoupdatingCurrent.startOfDay(for: date)] ?? []
+    }
+
+    /// One pass per fetch: every entry is filed under each day it touches, already sorted.
+    private func rebuildDays() {
+        let cal = Calendar.autoupdatingCurrent
+        var map: [Date: [CalendarEntry]] = [:]
+        for entry in events + reminders {
+            var day = cal.startOfDay(for: entry.start)
+            var count = 0
+            repeat {
+                map[day, default: []].append(entry)
+                guard let next = cal.date(byAdding: .day, value: 1, to: day) else { break }
+                day = next
+                count += 1
+            } while day < entry.end && count < 62
+        }
+        byDay = map.mapValues { $0.sorted { ($0.start, $0.title) < ($1.start, $1.title) } }
     }
 
     private func tick() {
@@ -160,7 +198,7 @@ final class CalendarModule: NotchModule, ObservableObject {
         now = Date()
         hasAccess = Permissions.isGranted(.calendars)
         hasReminderAccess = Permissions.isGranted(.reminders)
-        guard hasAccess, let week else {
+        guard hasAccess, let week = range else {
             calendars = []
             events = []
             reminders = []
@@ -231,7 +269,8 @@ final class CalendarModule: NotchModule, ObservableObject {
         CalendarEntry(id: "event:\(event.eventIdentifier ?? event.calendarItemIdentifier):\(event.startDate.timeIntervalSinceReferenceDate)",
                       title: event.title ?? "Untitled Event", start: event.startDate, end: event.endDate,
                       allDay: event.isAllDay, color: event.calendar.cgColor ?? NSColor.systemBlue.cgColor,
-                      location: event.location ?? "", notes: event.notes ?? "", joinURL: CalendarEntry.meetingURL(event))
+                      location: event.location ?? "", notes: event.notes ?? "", joinURL: CalendarEntry.meetingURL(event),
+                      calendarTitle: event.calendar.title)
     }
 
     private nonisolated static func reminderEntry(_ reminder: EKReminder) -> CalendarEntry? {
@@ -240,7 +279,8 @@ final class CalendarModule: NotchModule, ObservableObject {
         return CalendarEntry(id: "reminder:\(reminder.calendarItemIdentifier)", title: reminder.title ?? "Untitled Reminder",
                              start: date, end: date, allDay: due.hour == nil,
                              color: reminder.calendar.cgColor ?? NSColor.systemOrange.cgColor,
-                             notes: reminder.notes ?? "", isReminder: true)
+                             notes: reminder.notes ?? "", isReminder: true,
+                             calendarTitle: reminder.calendar.title)
     }
 
     private func clearActivity() {
@@ -292,135 +332,360 @@ final class CalendarModule: NotchModule, ObservableObject {
     func settingsView() -> AnyView? { AnyView(CalendarSettings(module: self)) }
 }
 
+private enum CalendarViewMode: String { case week, list, month }
+
 private struct CalendarNotchView: View {
     @ObservedObject var module: CalendarModule
+    @AppStorage(prefKey("calendar", "viewMode")) private var modeRaw = CalendarViewMode.week.rawValue
     @State private var search = ""
+    @State private var searching = false
+    @State private var detail: CalendarEntry?
+    @FocusState private var searchFocused: Bool
+
+    private var mode: CalendarViewMode { CalendarViewMode(rawValue: modeRaw) ?? .week }
+    private var cal: Calendar { Calendar.autoupdatingCurrent }
 
     var body: some View {
-        if module.hasAccess {
-            HStack(spacing: 10) {
-                NotchCard { weekStrip }.frame(width: 220)
-                NotchCard {
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "magnifyingglass").foregroundStyle(Theme.secondary)
-                            TextField("Search this day", text: $search)
-                                .textFieldStyle(.plain)
-                                .accessibilityLabel("Search this day’s events")
-                        }
-                        Divider()
-                        agenda
-                    }
-                }
+        VStack(alignment: .leading, spacing: 8) {
+            if !module.hasAccess {
+                NotchHeader("Calendar")
+                EventKitAccessView(type: .event) { module.accessChanged() }
+            } else if let entry = detail {
+                detailPage(entry)
+            } else {
+                header
+                content
             }
-            .font(.system(size: 12))
-        } else {
-            EventKitAccessView(type: .event) { module.accessChanged() }
         }
+        .font(.system(size: 11))
+        .onAppear { module.setMonthMode(mode == .month) }
+        .onChange(of: modeRaw) { module.setMonthMode(mode == .month) }
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        NotchHeader("Calendar", subtitle: module.selectedDay.bnFormatted(.dateTime.month(.wide).year())) {
+            NotchChip("Today") { module.selectDay(Date()) }
+        } trailing: {
+            if searching {
+                HStack(spacing: 4) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 9)).foregroundStyle(Theme.secondary)
+                    TextField("Search events", text: $search).textFieldStyle(.plain).font(.system(size: 10))
+                        .focused($searchFocused).frame(width: 120)
+                        .accessibilityLabel("Search events")
+                }
+                .padding(.horizontal, 8).frame(height: 22)
+                .background(Capsule().fill(Theme.card))
+            }
+            modeButton("rectangle.split.3x1", .week, "Week")
+            modeButton("list.bullet", .list, "List")
+            modeButton("square.grid.3x3", .month, "Month")
+            NotchIconButton(symbol: "chevron.left", size: 22, help: "Previous") { step(-1) }
+            NotchIconButton(symbol: "chevron.right", size: 22, help: "Next") { step(1) }
+            NotchIconButton(symbol: "magnifyingglass", size: 22, help: "Search", tint: searching ? Theme.blue : .white) {
+                searching.toggle()
+                if searching { searchFocused = true } else { search = "" }
+            }
+        }
+    }
+
+    private func modeButton(_ symbol: String, _ value: CalendarViewMode, _ label: String) -> some View {
+        NotchIconButton(symbol: symbol, size: 22, help: "\(label) view", tint: mode == value ? Theme.blue : .white) {
+            modeRaw = value.rawValue
+        }
+    }
+
+    private func step(_ direction: Int) {
+        let component: Calendar.Component = mode == .month ? .month : .day
+        let value = mode == .month ? direction : 7 * direction
+        if let date = cal.date(byAdding: component, value: value, to: module.selectedDay) { module.selectDay(date) }
+    }
+
+    // MARK: Content
+
+    @ViewBuilder private var content: some View {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        HStack(alignment: .top, spacing: 12) {
+            switch mode {
+            case .week:
+                weekStrip.frame(width: 300)
+                NotchVDivider()
+                dayList(query: query)
+            case .month:
+                monthGrid.frame(width: 300)
+                NotchVDivider()
+                dayList(query: query)
+            case .list:
+                weekList(query: query)
+            }
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 
     private var weekStrip: some View {
-        let calendar = Calendar.autoupdatingCurrent
         let days = (0..<7).compactMap { offset in
-            module.week.flatMap { calendar.date(byAdding: .day, value: offset, to: $0.start) }
+            module.week.flatMap { cal.date(byAdding: .day, value: offset, to: $0.start) }
         }
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(module.selectedDay.formatted(.dateTime.month(.wide).year()))
-                    .fontWeight(.semibold)
-                Spacer()
-                weekButton("chevron.left", label: "Previous week", days: -7)
-                weekButton("chevron.right", label: "Next week", days: 7)
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(module.selectedDay.bnFormatted(.dateTime.month(.abbreviated)))
+                    .font(.system(size: 22, weight: .bold)).foregroundStyle(.white)
+                Text(module.selectedDay.bnFormatted(.dateTime.year())).font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.secondary)
             }
-            HStack(spacing: 2) {
+            .frame(width: 48, alignment: .leading)
+            HStack(spacing: 0) {
                 ForEach(days, id: \.self) { date in
-                    let selected = calendar.isDate(date, inSameDayAs: module.selectedDay)
-                    let today = calendar.isDate(date, inSameDayAs: module.now)
-                    let hasEntries = !module.entries(on: date).isEmpty
+                    let selected = cal.isDate(date, inSameDayAs: module.selectedDay)
+                    let today = cal.isDate(date, inSameDayAs: module.now)
+                    let has = !module.entries(on: date).isEmpty
                     Button { module.selectDay(date) } label: {
-                        VStack(spacing: 4) {
-                            Text(date.formatted(.dateTime.weekday(.narrow))).foregroundStyle(selected ? .black : Theme.secondary)
-                            Text(date.formatted(.dateTime.day())).fontWeight(today ? .bold : .medium)
-                            Circle().fill(hasEntries ? (selected ? .black : Theme.accent) : .clear)
-                                .frame(width: 4, height: 4)
+                        VStack(spacing: 3) {
+                            Text(date.bnFormatted(.dateTime.weekday(.abbreviated)).uppercased())
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(today ? Theme.orange : Theme.tertiary)
+                            Text(date.bnFormatted(.dateTime.day(.twoDigits)))
+                                .font(.system(size: 17, weight: .bold).monospacedDigit())
+                                .foregroundStyle(selected ? Theme.blue : .white.opacity(today ? 1 : 0.8))
+                            Circle().fill(has ? Theme.blue : .clear).frame(width: 4, height: 4)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                        .foregroundStyle(selected ? .black : (today ? Theme.accent : .white))
-                        .background(selected ? Theme.accent : .clear, in: RoundedRectangle(cornerRadius: 7))
+                        .frame(maxWidth: .infinity, minHeight: 56)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(selected ? Theme.blue.opacity(0.16) : .clear))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(date.formatted(date: .complete, time: .omitted))
+                    .accessibilityLabel(date.bnFormatted(date: .complete, time: .omitted))
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
-            Button("Today") { module.selectDay(Date()) }.controlSize(.small)
         }
+        .frame(maxHeight: .infinity, alignment: .center)
     }
 
-    private func weekButton(_ symbol: String, label: String, days: Int) -> some View {
-        NotchIconButton(symbol: symbol, size: 23, help: label) {
-            if let date = Calendar.autoupdatingCurrent.date(byAdding: .day, value: days, to: module.selectedDay) {
-                module.selectDay(date)
+    private var monthGrid: some View {
+        let interval = cal.dateInterval(of: .month, for: module.selectedDay)
+        let firstWeek = interval.flatMap { cal.dateInterval(of: .weekOfYear, for: $0.start) }
+        let weeks: [Date] = {
+            guard let interval, var cursor = firstWeek?.start else { return [] }
+            var result: [Date] = []
+            while cursor < interval.end {
+                result.append(cursor)
+                guard let next = cal.date(byAdding: .weekOfYear, value: 1, to: cursor) else { break }
+                cursor = next
+            }
+            return result
+        }()
+        let symbols = (0..<7).map { cal.shortWeekdaySymbols[(cal.firstWeekday - 1 + $0) % 7] }
+        return VStack(spacing: 1) {
+            HStack(spacing: 0) {
+                Color.clear.frame(width: 30)
+                ForEach(symbols, id: \.self) { symbol in
+                    Text(symbol.uppercased()).font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.tertiary)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            ForEach(weeks, id: \.self) { start in
+                HStack(spacing: 0) {
+                    weekLabel(start).frame(width: 30)
+                    ForEach(0..<7, id: \.self) { offset in
+                        if let date = cal.date(byAdding: .day, value: offset, to: start) { dayCell(date, in: interval) }
+                    }
+                }
             }
         }
-        .accessibilityLabel(label)
     }
 
-    private var agenda: some View {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let entries = module.entries(on: module.selectedDay).filter { entry in
-            query.isEmpty || [entry.title, entry.location, entry.notes].contains { $0.localizedStandardContains(query) }
+    private func weekLabel(_ start: Date) -> some View {
+        let days = (0..<7).compactMap { cal.date(byAdding: .day, value: $0, to: start) }
+        let first = days.first { cal.component(.day, from: $0) == 1 }
+        return VStack(spacing: 0) {
+            if let first {
+                Text(first.bnFormatted(.dateTime.month(.abbreviated)).uppercased())
+                    .font(.system(size: 7, weight: .bold)).foregroundStyle(Theme.blue)
+            }
+            Text("\(cal.component(.weekOfYear, from: start))")
+                .font(.system(size: 9, weight: .semibold).monospacedDigit()).foregroundStyle(Theme.tertiary)
         }
+    }
+
+    private func dayCell(_ date: Date, in month: DateInterval?) -> some View {
+        let selected = cal.isDate(date, inSameDayAs: module.selectedDay)
+        let today = cal.isDate(date, inSameDayAs: module.now)
+        let inMonth = month.map { $0.contains(date) } ?? true
+        let has = !module.entries(on: date).isEmpty
+        return Button { module.selectDay(date) } label: {
+            VStack(spacing: 1) {
+                Text("\(cal.component(.day, from: date))")
+                    .font(.system(size: 11, weight: today || selected ? .bold : .medium).monospacedDigit())
+                    .foregroundStyle(selected ? .black : (today ? Theme.blue : .white.opacity(inMonth ? 0.9 : 0.3)))
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(selected ? Color.white : .clear))
+                Circle().fill(has ? Theme.blue : .clear).frame(width: 3, height: 3)
+            }
+            .frame(maxWidth: .infinity, minHeight: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(date.bnFormatted(date: .complete, time: .omitted))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    // MARK: Lists
+
+    private func matches(_ entry: CalendarEntry, _ query: String) -> Bool {
+        query.isEmpty || [entry.title, entry.location, entry.notes].contains { $0.localizedStandardContains(query) }
+    }
+
+    private func dayList(query: String) -> some View {
+        let entries = module.entries(on: module.selectedDay).filter { matches($0, query) }
         return ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(module.selectedDay.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
-                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
-                if entries.isEmpty {
-                    Text(!module.loaded ? "Loading…" :
-                            module.selection?.isEmpty == true ? "No calendars selected. Choose some in Calendar settings." :
-                            query.isEmpty ? "Nothing scheduled." : "No matching events.")
-                        .foregroundStyle(Theme.secondary)
-                }
-                ForEach(entries) { entry in row(entry) }
+            LazyVStack(alignment: .leading, spacing: 4) {
+                if entries.isEmpty { emptyText(query: query) }
+                ForEach(entries) { entry in row(entry, on: module.selectedDay) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func row(_ entry: CalendarEntry) -> some View {
-        let remaining = Int(ceil(entry.start.timeIntervalSince(module.now) / 60))
-        let day = Calendar.autoupdatingCurrent
-        let time = entry.allDay ? (entry.isReminder ? "Due" : "All day") :
-            (day.isDate(entry.start, inSameDayAs: module.selectedDay) ? entry.start.formatted(date: .omitted, time: .shortened) : "Continues")
-        return HStack(spacing: 7) {
-            Capsule().fill(Color(cgColor: entry.color)).frame(width: 3, height: 27)
-            Text(time).foregroundStyle(Theme.secondary).frame(width: 57, alignment: .leading)
-            VStack(alignment: .leading, spacing: 2) {
-                if entry.isReminder {
-                    Label(entry.title, systemImage: "checklist").lineLimit(1)
-                } else {
-                    Text(entry.title).fontWeight(.medium).lineLimit(1)
-                }
-                if !entry.location.isEmpty {
-                    Text(entry.location).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
+    private func weekList(query: String) -> some View {
+        let days = (0..<7).compactMap { offset in
+            module.week.flatMap { cal.date(byAdding: .day, value: offset, to: $0.start) }
+        }
+        let groups = days.map { ($0, module.entries(on: $0).filter { matches($0, query) }) }.filter { !$0.1.isEmpty }
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 4) {
+                if groups.isEmpty { emptyText(query: query) }
+                ForEach(groups, id: \.0) { date, entries in
+                    NotchLabel(text: date.bnFormatted(.dateTime.weekday(.wide).month(.abbreviated).day())).padding(.top, 4)
+                    ForEach(entries) { entry in row(entry, on: date) }
                 }
             }
-            Spacer(minLength: 0)
-            if !entry.allDay, remaining > 0 {
-                let countdown = remaining <= 60 ? "in \(remaining) min" :
-                    entry.start.formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated))
-                Text(countdown).font(.system(size: 10).monospacedDigit()).foregroundStyle(Theme.accent)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func emptyText(query: String) -> some View {
+        Text(!module.loaded ? "Loading…" :
+                module.selection?.isEmpty == true ? "No calendars selected. Choose some in Calendar settings." :
+                query.isEmpty ? "Nothing scheduled." : "No matching events.")
+            .foregroundStyle(Theme.secondary).padding(.top, 6)
+    }
+
+    private func row(_ entry: CalendarEntry, on day: Date) -> some View {
+        let startsToday = cal.isDate(entry.start, inSameDayAs: day)
+        let top = entry.allDay ? (entry.isReminder ? "Due" : "All day") :
+            (startsToday ? entry.start.bnFormatted(date: .omitted, time: .shortened) : "Cont.")
+        let bottom = (entry.allDay || entry.isReminder) ? "" : entry.end.bnFormatted(date: .omitted, time: .shortened)
+        return Button { detail = entry } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(top).font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundStyle(Theme.blue)
+                    Text(bottom).font(.system(size: 9).monospacedDigit()).foregroundStyle(Theme.secondary)
+                }
+                .frame(width: 52, alignment: .leading)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        if entry.isReminder { Image(systemName: "checklist").font(.system(size: 9)).foregroundStyle(Theme.orange) }
+                        Text(entry.title).font(.system(size: 11, weight: .bold)).foregroundStyle(.white).lineLimit(1)
+                    }
+                    if !entry.location.isEmpty {
+                        HStack(spacing: 3) {
+                            Image(systemName: "mappin").font(.system(size: 8))
+                            Text(entry.location).lineLimit(1)
+                        }
+                        .font(.system(size: 9)).foregroundStyle(Theme.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+                if entry.joinURL != nil { Image(systemName: "video.fill").font(.system(size: 9)).foregroundStyle(Theme.blue) }
+                Circle().fill(Color(cgColor: entry.color)).frame(width: 6, height: 6)
             }
-            if let url = entry.joinURL {
-                Link("Join", destination: url).foregroundStyle(Theme.accent)
-                    .accessibilityLabel("Join \(entry.title)")
+            .padding(.vertical, 4).padding(.horizontal, 6)
+            .contentShape(Rectangle())
+            .opacity(!entry.allDay && entry.end < module.now ? 0.5 : 1)
+        }
+        .buttonStyle(.plain)
+        .help([entry.title, entry.location].filter { !$0.isEmpty }.joined(separator: "\n"))
+        .accessibilityLabel("\(entry.title), \(top)")
+    }
+
+    // MARK: Detail
+
+    private func detailPage(_ entry: CalendarEntry) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                NotchChip("Back", symbol: "chevron.left") { detail = nil }
+                NotchChip(entry.isReminder ? "in Reminders" : "in Calendar", symbol: entry.isReminder ? "checklist" : "calendar") {
+                    openApp(entry.isReminder ? "com.apple.reminders" : "com.apple.iCal")
+                }
+                Spacer()
+                if let url = entry.joinURL {
+                    NotchPillButton(title: "Join", symbol: "video.fill") { NSWorkspace.shared.open(url) }
+                }
+            }
+            .frame(height: 24)
+            ScrollView {
+                HStack(alignment: .top, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(entry.title).font(.system(size: 18, weight: .bold)).foregroundStyle(.white).lineLimit(2)
+                        section("Time", symbol: "clock.fill", tint: Theme.blue) {
+                            Text(timeText(entry)).font(.system(size: 12, weight: .bold).monospacedDigit())
+                            Text(entry.start.bnFormatted(date: .complete, time: .omitted)).font(.system(size: 9))
+                                .foregroundStyle(Theme.secondary)
+                        }
+                        if !entry.notes.isEmpty {
+                            section("Notes", symbol: "doc.text", tint: Theme.secondary) {
+                                Text(entry.notes).font(.system(size: 10, weight: .medium)).lineLimit(6)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !entry.location.isEmpty {
+                            section("Location", symbol: "mappin.and.ellipse", tint: Theme.red) {
+                                Text(entry.location).font(.system(size: 12, weight: .bold)).lineLimit(3)
+                            }
+                        }
+                        section("Calendar", symbol: "calendar", tint: Theme.secondary) {
+                            HStack(spacing: 5) {
+                                Circle().fill(Color(cgColor: entry.color)).frame(width: 8, height: 8)
+                                Text(entry.calendarTitle.isEmpty ? (entry.isReminder ? "Reminders" : "Calendar") : entry.calendarTitle)
+                                    .font(.system(size: 12, weight: .bold)).lineLimit(1)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .foregroundStyle(.white)
             }
         }
-        .opacity(!entry.allDay && entry.end < module.now ? 0.5 : 1)
-        .help([entry.title, entry.location].filter { !$0.isEmpty }.joined(separator: "\n"))
+    }
+
+    private func section<Content: View>(_ label: String, symbol: String, tint: Color,
+                                        @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(tint).frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                NotchLabel(text: label)
+                content()
+            }
+        }
+    }
+
+    private func timeText(_ entry: CalendarEntry) -> String {
+        if entry.allDay { return entry.isReminder ? "Due (all day)" : "All day" }
+        if entry.isReminder { return entry.start.bnFormatted(date: .omitted, time: .shortened) }
+        return "\(entry.start.bnFormatted(date: .omitted, time: .shortened)) – \(entry.end.bnFormatted(date: .omitted, time: .shortened))"
+    }
+
+    private func openApp(_ bundleID: String) {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
 }
+
 
 private struct CalendarWidget: View {
     @ObservedObject var module: CalendarModule
@@ -431,8 +696,8 @@ private struct CalendarWidget: View {
             if let event = module.nextEvent {
                 Text(event.title).fontWeight(.semibold).lineLimit(2).help(event.title)
                 Text(event.allDay
-                     ? event.start.formatted(.dateTime.month(.abbreviated).day()) + " · All day"
-                     : event.start.formatted(.dateTime.month(.abbreviated).day().hour().minute()))
+                     ? event.start.bnFormatted(.dateTime.month(.abbreviated).day()) + " · All day"
+                     : event.start.bnFormatted(.dateTime.month(.abbreviated).day().hour().minute()))
                     .foregroundStyle(Theme.secondary)
             } else {
                 Text(module.hasAccess ? (module.loaded ? "No upcoming events" : "Loading…") : "Calendar access needed")

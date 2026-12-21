@@ -20,6 +20,46 @@ enum TimerPhase: String {
     var isBreak: Bool { self == .shortBreak || self == .longBreak }
 }
 
+enum TimerPreset: CaseIterable {
+    case work, shortBreak, longBreak, quick, custom
+
+    var title: String {
+        switch self {
+        case .work: "Work"
+        case .shortBreak: "Short Break"
+        case .longBreak: "Long Break"
+        case .quick: "Quick Timer"
+        case .custom: "Custom"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .work: "briefcase.fill"
+        case .shortBreak: "cup.and.saucer.fill"
+        case .longBreak: "figure.walk"
+        case .quick: "timer"
+        case .custom: "slider.horizontal.3"
+        }
+    }
+    var isBreak: Bool { self == .shortBreak || self == .longBreak }
+    var maxMinutes: Int {
+        switch self {
+        case .work: 120
+        case .shortBreak: 30
+        case .longBreak: 60
+        case .quick, .custom: 240
+        }
+    }
+}
+
+/// Something the timer is attached to (a calendar event or a task), stored locally.
+struct TimerFocusTarget: Codable, Equatable, Identifiable {
+    let id: String
+    let title: String
+    let detail: String
+    let kind: String
+}
+
 /// Pomodoro (focus / short break / long break cycles) and plain countdowns.
 /// Uses an end date, so the remaining time stays right across sleep.
 @MainActor
@@ -30,7 +70,7 @@ final class TimerModule: NotchModule, ObservableObject {
     let category = ModuleCategory.productivity
     let summary = "Pomodoro and countdown timers with a live activity and a done overlay."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 176
+    let preferredHeight: CGFloat = 254
 
     @Published private(set) var mode: TimerMode = .pomodoro
     @Published private(set) var phase: TimerPhase = .focus
@@ -41,6 +81,12 @@ final class TimerModule: NotchModule, ObservableObject {
     @Published private(set) var isActive = false
     /// Focus sessions finished since the last reset. Drives the cycle dots and the long break.
     @Published private(set) var completedFocus = 0
+
+    @Published private(set) var countdownKind = TimerPreset.quick
+    @Published private(set) var sessionsToday = 0
+    @Published private(set) var focusTarget: TimerFocusTarget?
+    /// Task target of the focus session that just finished, offered for "Mark done".
+    @Published private(set) var finishedTask: TimerFocusTarget?
 
     private var countdownTotal: TimeInterval = 300
     private var endDate: Date?
@@ -56,6 +102,73 @@ final class TimerModule: NotchModule, ObservableObject {
     init() {
         remaining = TimerPrefs.focusSeconds
         total = TimerPrefs.focusSeconds
+        if let data = UserDefaults.standard.data(forKey: prefKey("timer", "focusTarget")) {
+            focusTarget = try? JSONDecoder().decode(TimerFocusTarget.self, from: data)
+        }
+        sessionsToday = Self.storedSessions()
+    }
+
+    var selectedPreset: TimerPreset {
+        if mode == .countdown { return countdownKind }
+        switch phase {
+        case .focus, .countdown: return .work
+        case .shortBreak: return .shortBreak
+        case .longBreak: return .longBreak
+        }
+    }
+
+    func selectPreset(_ preset: TimerPreset) {
+        guard enabled else { return }
+        let keep = completedFocus
+        switch preset {
+        case .work, .shortBreak, .longBreak:
+            mode = .pomodoro
+            reset()
+            completedFocus = keep
+            phase = preset == .work ? .focus : (preset == .shortBreak ? .shortBreak : .longBreak)
+        case .quick, .custom:
+            mode = .countdown
+            countdownKind = preset
+            countdownTotal = TimeInterval((preset == .quick ? TimerPrefs.quickMinutes : TimerPrefs.customMinutes) * 60)
+            reset()
+        }
+        total = duration(phase)
+        remaining = total
+    }
+
+    func setFocusTarget(_ target: TimerFocusTarget?) {
+        focusTarget = target
+        if isRunning { refreshLive() }
+        let key = prefKey("timer", "focusTarget")
+        if let target, let data = try? JSONEncoder().encode(target) {
+            UserDefaults.standard.set(data, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    func markTargetDone() {
+        guard let target = finishedTask, target.id.hasPrefix("task:"),
+              let tasks = ModuleRegistry.shared.module("tasks") as? TasksModule else { return }
+        tasks.markDone(taskID: String(target.id.dropFirst(5)))
+        finishedTask = nil
+        if focusTarget == target { setFocusTarget(nil) }
+    }
+
+    func dismissFinishedTask() { finishedTask = nil }
+
+    private static func dayKey() -> String { Date().formatted(.iso8601.year().month().day()) }
+
+    private static func storedSessions() -> Int {
+        let d = UserDefaults.standard
+        return d.string(forKey: prefKey("timer", "sessionsDay")) == dayKey() ? d.integer(forKey: prefKey("timer", "sessionsCount")) : 0
+    }
+
+    private func recordSession() {
+        let count = Self.storedSessions() + 1
+        UserDefaults.standard.set(Self.dayKey(), forKey: prefKey("timer", "sessionsDay"))
+        UserDefaults.standard.set(count, forKey: prefKey("timer", "sessionsCount"))
+        sessionsToday = count
     }
 
     var progress: Double {
@@ -78,6 +191,7 @@ final class TimerModule: NotchModule, ObservableObject {
     func startSession() {
         guard enabled, !isRunning else { return }
         dismissAlert()
+        finishedTask = nil
         if !isActive {
             total = duration(phase)
             remaining = total
@@ -147,6 +261,10 @@ final class TimerModule: NotchModule, ObservableObject {
     /// Called from settings. Idle phases pick up new lengths right away, running ones keep theirs.
     func settingsChanged() {
         guard !isActive else { return }
+        sessionsToday = Self.storedSessions()
+        if mode == .countdown {
+            countdownTotal = TimeInterval((countdownKind == .quick ? TimerPrefs.quickMinutes : TimerPrefs.customMinutes) * 60)
+        }
         total = duration(phase)
         remaining = total
     }
@@ -186,7 +304,11 @@ final class TimerModule: NotchModule, ObservableObject {
 
         let finished = phase
         if mode == .pomodoro {
-            if finished == .focus { completedFocus += 1 }
+            if finished == .focus {
+                completedFocus += 1
+                recordSession()
+                if let target = focusTarget, target.kind == "task" { finishedTask = target }
+            }
             if finished == .focus {
                 phase = completedFocus % TimerPrefs.cycles == 0 ? .longBreak : .shortBreak
             } else {
@@ -252,7 +374,11 @@ final class TimerModule: NotchModule, ObservableObject {
             id: Self.liveID,
             priority: 10,
             leading: AnyView(TimerLiveRing(module: self)),
-            trailing: AnyView(TimerLiveClock(module: self))
+            trailing: AnyView(TimerLiveClock(module: self)),
+            below: focusTarget.map { target in
+                AnyView(Text(target.title).font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary)
+                    .lineLimit(1).padding(.horizontal, 10))
+            }
         ))
     }
 
@@ -320,6 +446,8 @@ enum TimerPrefs {
     static var focusMinutes: Int { int("focusMinutes", 25, 1...120) }
     static var shortMinutes: Int { int("shortMinutes", 5, 1...30) }
     static var longMinutes: Int { int("longMinutes", 15, 1...60) }
+    static var quickMinutes: Int { int("quickMinutes", 5, 1...240) }
+    static var customMinutes: Int { int("customMinutes", 5, 1...240) }
     static var cycles: Int { int("cycles", 4, 2...8) }
 
     static var focusSeconds: TimeInterval { TimeInterval(focusMinutes * 60) }

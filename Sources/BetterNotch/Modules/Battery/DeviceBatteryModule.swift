@@ -9,7 +9,8 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
     let symbol = "airpodspro"
     let category = ModuleCategory.system
     let summary = "Battery levels of AirPods, mice, keyboards and more, with a banner when they connect."
-    let hasNotchTab = false
+    let hasNotchTab = true
+    let preferredHeight: CGFloat = 235
     let permissions: [PermissionKind] = [.bluetooth]
 
     @AppStorage(prefKey("battery", "muteConnect")) fileprivate var muteConnect = false {
@@ -47,14 +48,30 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
             }
         }
         timer?.tolerance = 6
+        // IOBluetooth blocks the calling thread until the user answers the Bluetooth privacy
+        // prompt, so never touch it before access is granted. CoreBluetooth asks asynchronously.
+        if CBManager.authorization == .allowedAlways {
+            registerConnectNotifications()
+        } else if CBManager.authorization == .notDetermined {
+            authorizationProbe = CBCentralManager(delegate: self, queue: nil, options: [CBCentralManagerOptionShowPowerAlertKey: false])
+        }
+        refresh()
+    }
+
+    private var authorizationProbe: CBCentralManager?
+    private var bluetoothAllowed: Bool { CBManager.authorization == .allowedAlways }
+
+    private func registerConnectNotifications() {
+        guard connectObserver == nil, timer != nil, bluetoothAllowed else { return }
         connectObserver = IOBluetoothDevice.register(forConnectNotifications: self,
                                                      selector: #selector(connected(_:device:)))
-        refresh()
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
+        authorizationProbe?.delegate = nil
+        authorizationProbe = nil
         connectObserver?.unregister()
         connectObserver = nil
         for observer in disconnectObservers.values { observer.unregister() }
@@ -108,6 +125,10 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
         }
     }
 
+    private static func dashed(_ address: String) -> String {
+        address.enumerated().map { (index: Int, ch: Character) in (index != 0 && index % 2 == 0 ? "-" : "") + String(ch) }.joined()
+    }
+
     private func watchDisconnect(_ device: IOBluetoothDevice, address: String) {
         guard disconnectObservers[address] == nil else { return }
         disconnectObservers[address] = device.register(forDisconnectNotification: self,
@@ -144,8 +165,16 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
         }
         let id = UUID()
         scanID = id
+        lastScanStart = ProcessInfo.processInfo.systemUptime
         let work = DispatchWorkItem { [weak self] in
             let result = DeviceBatteryScanner.scan()
+            var connected = Set<String>()
+            for address in (CBManager.authorization == .allowedAlways ? result?.compactMap(\.address) : nil) ?? [] {
+                let bytes = address.enumerated().map { index, character in
+                    (index != 0 && index % 2 == 0 ? "-" : "") + String(character)
+                }.joined()
+                if IOBluetoothDevice(addressString: bytes)?.isConnected() == true { connected.insert(address) }
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.scanID == id else { return }
                 self.scanID = nil
@@ -155,7 +184,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
                     self.refresh()
                 } else if let result, !self.bluetoothDenied {
                     self.scanFailed = false
-                    self.update(result)
+                    self.update(result, connected: connected)
                     // Devices missing from Bluetooth notifications still get discovered by the fallback.
                     self.nextPeriodicScan = self.devices.isEmpty ? ProcessInfo.processInfo.systemUptime + 110 : -.infinity
                 } else { self.scanFailed = true }
@@ -165,7 +194,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
         queue.async(execute: work)
     }
 
-    private func update(_ readings: [DeviceBatteryReading]) {
+    private func update(_ readings: [DeviceBatteryReading], connected: Set<String>) {
         let oldDevices = Dictionary(uniqueKeysWithValues: devices.map { ($0.id, $0) })
         let charged = readings.filter { !$0.levels.isEmpty }
         if devices != charged { devices = charged }
@@ -173,11 +202,8 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
         var currentLowDevices = Set<String>()
 
         for reading in readings {
-            if let address = reading.address, disconnectObservers[address] == nil {
-                let bytes = address.enumerated().map { index, character in
-                    (index != 0 && index % 2 == 0 ? "-" : "") + String(character)
-                }.joined()
-                if let device = IOBluetoothDevice(addressString: bytes), device.isConnected() {
+            if bluetoothAllowed, let address = reading.address, disconnectObservers[address] == nil {
+                if connected.contains(address), let device = IOBluetoothDevice(addressString: DeviceBatteryModule.dashed(address)) {
                     watchDisconnect(device, address: address)
                 }
             }
@@ -229,7 +255,17 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
         return true
     }
 
-    func widgetView() -> AnyView? { AnyView(DeviceBatteryWidget(module: self).onAppear { self.refresh() }) }
+    func notchView() -> AnyView { AnyView(DeviceBatteryNotchView(module: self).onAppear { self.refreshIfStale() }) }
+
+    private var lastScanStart = -Double.infinity
+    fileprivate func refreshIfStale() {
+        guard ProcessInfo.processInfo.systemUptime - lastScanStart >= 15 else { return }
+        refresh()
+    }
+
+    fileprivate func rescan() { nextPeriodicScan = -.infinity; refresh() }
+
+    func widgetView() -> AnyView? { AnyView(DeviceBatteryWidget(module: self).onAppear { self.refreshIfStale() }) }
 
     func settingsView() -> AnyView? { AnyView(DeviceBatterySettings(module: self)) }
 }
@@ -257,10 +293,11 @@ private struct DeviceBatterySettings: View {
 
 private struct DeviceBatteryWidget: View {
     @ObservedObject var module: DeviceBatteryModule
+    @Environment(\.dashboardTitlesWidget) private var titled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            NotchLabel(text: "Devices")
+            if !titled { NotchLabel(text: "Devices") }
             if module.bluetoothDenied || module.scanFailed || module.devices.isEmpty {
                 Text(module.bluetoothDenied ? "Bluetooth access needed" :
                         module.scanFailed ? "Battery readings unavailable" :
@@ -307,5 +344,107 @@ private struct DeviceBatteryWidget: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(device.name)
         .accessibilityValue(device.levels.map { "\($0.label) \($0.percent) percent" }.joined(separator: ", "))
+    }
+}
+
+
+extension DeviceBatteryModule: CBCentralManagerDelegate {
+    nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        Task { @MainActor in
+            guard CBManager.authorization != .notDetermined else { return }
+            self.authorizationProbe?.delegate = nil
+            self.authorizationProbe = nil
+            self.registerConnectNotifications()
+            self.refresh()
+        }
+    }
+}
+
+// MARK: - Notch tab (Bluetooth)
+
+private struct DeviceBatteryNotchView: View {
+    @ObservedObject var module: DeviceBatteryModule
+    @AppStorage(prefKey("battery", "listMode")) private var listMode = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            NotchHeader("Bluetooth", chip: {
+                Image(systemName: "airpodspro").font(.system(size: 11)).foregroundStyle(Theme.secondary)
+            }, trailing: {
+                NotchIconButton(symbol: listMode ? "square.grid.2x2" : "list.bullet", size: 22,
+                                help: listMode ? "Grid view" : "List view") { listMode.toggle() }
+                NotchIconButton(symbol: "arrow.clockwise", size: 22, help: "Refresh") { module.rescan() }
+            })
+            NotchDashedContainer {
+                if module.bluetoothDenied {
+                    message("lock.shield", "Bluetooth access needed", "Allow Better Notch in Privacy & Security.")
+                } else if module.scanFailed && module.devices.isEmpty {
+                    message("exclamationmark.triangle", "Battery readings unavailable", "Better Notch will retry.")
+                } else if module.devices.isEmpty {
+                    message("airpodspro", module.hasScanned ? "No battery levels reported" : "Checking Bluetooth…",
+                            module.hasScanned ? "Connected devices that report a battery appear here." : "")
+                } else if listMode {
+                    ScrollView { VStack(spacing: 4) { ForEach(module.devices) { listRow($0) } }.padding(8) }
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: 3), spacing: 12) {
+                            ForEach(module.devices) { gridCell($0) }
+                        }.padding(10)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private func message(_ symbol: String, _ title: String, _ detail: String) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: symbol).font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+            Text(title).font(.system(size: 12, weight: .semibold))
+            if !detail.isEmpty { Text(detail).font(.system(size: 10)).foregroundStyle(Theme.secondary) }
+        }
+    }
+
+    private func gridCell(_ d: DeviceBatteryReading) -> some View {
+        VStack(spacing: 5) {
+            Text(d.name).font(.system(size: 11, weight: .bold)).lineLimit(1)
+            Image(systemName: d.symbol).font(.system(size: 26, weight: .light)).frame(height: 30)
+            if d.levels.count > 1 {
+                HStack(spacing: 4) {
+                    ForEach(d.levels.sorted { order($0.label) < order($1.label) }) { l in
+                        NotchBatteryPill(percent: l.percent).help("\(l.label) \(l.percent)%")
+                    }
+                }
+            } else if let l = d.levels.first {
+                NotchBatteryPill(percent: l.percent)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .help(d.name + " · " + d.levels.map { "\($0.label) \($0.percent)%" }.joined(separator: ", "))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(d.name)
+        .accessibilityValue(d.levels.map { "\($0.label) \($0.percent) percent" }.joined(separator: ", "))
+    }
+
+    private func order(_ label: String) -> Int { label == "Left" ? 0 : label == "Case" ? 1 : label == "Right" ? 2 : 3 }
+
+    private func listRow(_ d: DeviceBatteryReading) -> some View {
+        NotchRow {
+            HStack(spacing: 10) {
+                Image(systemName: d.symbol).font(.system(size: 15)).frame(width: 22)
+                Text(d.name).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+                Spacer(minLength: 8)
+                if let p = d.primary, d.levels.count == 1 {
+                    NotchBar(value: Double(p.percent) / 100, tint: p.percent < module.lowThreshold ? Theme.orange : Theme.green, height: 3)
+                        .frame(width: 90)
+                }
+                ForEach(d.levels.sorted { order($0.label) < order($1.label) }) { l in
+                    HStack(spacing: 3) {
+                        if d.levels.count > 1 { Text(String(l.label.prefix(1))).font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.tertiary) }
+                        NotchBatteryPill(percent: l.percent)
+                    }
+                }
+            }
+        }
     }
 }

@@ -353,8 +353,8 @@ final class MediaImageModel: ObservableObject {
                             let out = try MediaImageEngine.process(f, job: jobCopy)
                             let before = (try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
                             let after = (try? out.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-                            let bf = ByteCountFormatter.string(fromByteCount: Int64(before), countStyle: .file)
-                            let af = ByteCountFormatter.string(fromByteCount: Int64(after), countStyle: .file)
+                            let bf = BNFormat.bytes(Int64(before))
+                            let af = BNFormat.bytes(Int64(after))
                             return MediaResultRow(name: out.lastPathComponent, detail: "\(bf) → \(af)", url: out, ok: true)
                         } catch {
                             return MediaResultRow(name: f.lastPathComponent, detail: error.localizedDescription, url: nil, ok: false)

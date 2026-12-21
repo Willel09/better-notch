@@ -105,7 +105,7 @@ final class CaptureModule: NotchModule, ObservableObject {
     let category = ModuleCategory.utilities
     let summary = "Screenshots with annotation and pinning, screen recording, OCR, QR, color picker, plus image and video tools."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 176
+    let preferredHeight: CGFloat = 192
     let permissions: [PermissionKind] = [.screenRecording]
 
     @AppStorage(prefKey("capture", "colorFormat")) fileprivate var format: CaptureColorFormat = .hex
@@ -504,88 +504,98 @@ private enum PermissionsCheck {
 
 // MARK: - Views
 
+private struct CaptureTile: View {
+    let title: String
+    let symbol: String
+    var tint: Color = .white
+    var disabled = false
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) { tileLabel(title: title, symbol: symbol, tint: tint, hover: hover) }
+            .buttonStyle(.plain).disabled(disabled).opacity(disabled ? 0.4 : 1)
+            .onHover { hover = $0 }.help(title)
+    }
+}
+
+@ViewBuilder
+private func tileLabel(title: String, symbol: String, tint: Color, hover: Bool) -> some View {
+    VStack(spacing: 5) {
+        Image(systemName: symbol).font(.system(size: 18, weight: .medium)).foregroundStyle(tint)
+        Text(title).font(.system(size: 10, weight: .semibold)).lineLimit(1).foregroundStyle(.white)
+    }
+    .frame(maxWidth: .infinity, minHeight: 48)
+    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(hover ? Theme.cardHover : Theme.row))
+    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+}
+
 private struct CaptureNotchView: View {
     @ObservedObject var module: CaptureModule
     @ObservedObject private var recorder = CaptureRecorder.shared
     @State private var hasScreenAccess = CGPreflightScreenCaptureAccess()
 
     var body: some View {
-        NotchCard {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    ForEach([CaptureAction.color, .text, .qr, .screenshot]) { action in
-                        Button { module.run(action) } label: {
-                            Label(action.title, systemImage: action.symbol)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, minHeight: 22)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(module.busy || recorder.busy)
-                        .help(action.title)
-                    }
+        let idle = module.busy || recorder.busy
+        VStack(alignment: .leading, spacing: 8) {
+            NotchHeader("Capture", subtitle: module.status.isEmpty ? nil : module.status) {
+                if recorder.isRecording {
+                    NotchChip(CaptureRecorder.format(recorder.elapsed), symbol: "record.circle", tint: Theme.red)
                 }
-                HStack(spacing: 8) {
-                    Button { module.toggleRecording() } label: {
-                        Label(recorder.finishing ? "Finalizing…" : recorder.isRecording ? "Stop \(CaptureRecorder.format(recorder.elapsed))"
-                              : recorder.countdown > 0 ? "Cancel (\(recorder.countdown))" : recorder.busy ? "Cancel" : "Record Screen",
-                              systemImage: recorder.busy ? "stop.circle.fill" : "record.circle")
-                            .foregroundStyle(recorder.busy ? .red : .white)
-                            .frame(maxWidth: .infinity, minHeight: 22)
-                    }
-                    .buttonStyle(.bordered).disabled(module.busy || recorder.finishing)
-                    Button { module.run(.annotate) } label: {
-                        Label("Annotate", systemImage: CaptureAction.annotate.symbol).frame(maxWidth: .infinity, minHeight: 22)
-                    }
-                    .buttonStyle(.bordered).disabled(module.busy || recorder.busy)
-                    Menu {
-                        Button("Pin Screen Area") { module.run(.pin) }.disabled(module.busy || recorder.busy)
-                        Button("Pin Clipboard Image") { module.run(.pinClipboard) }
-                        Button("Annotate Clipboard Image") { module.run(.annotateClipboard) }
-                        Button("Screenshot to File") { module.run(.file) }.disabled(module.busy || recorder.busy)
-                        Button("Restore Pin Interaction") { CapturePinManager.restoreInteraction() }
-                        Button("Close All Pins…") { module.closePins() }
-                    } label: {
-                        Label("Pin & More", systemImage: "pin").frame(maxWidth: .infinity, minHeight: 22)
-                    }
-                    .menuStyle(.button).buttonStyle(.bordered)
-                    Button { module.run(.library) } label: {
-                        Label("Media Tools", systemImage: CaptureAction.library.symbol).frame(maxWidth: .infinity, minHeight: 22)
-                    }
-                    .buttonStyle(.bordered)
+            } trailing: {
+                if let url = module.qrURL {
+                    NotchPillButton(title: "Open Link", symbol: "link") { NSWorkspace.shared.open(url) }
+                        .help(url.absoluteString)
                 }
-                HStack(spacing: 6) {
-                    Text("Recent colors").foregroundStyle(Theme.secondary)
-                    if module.colors.isEmpty { Text("No colors yet").foregroundStyle(Theme.secondary) }
-                    ForEach(module.colors, id: \.self) { hex in
-                        Button { module.copyColor(hex) } label: {
-                            Circle()
-                                .fill(Color(nsColor: NSColor(hex: hex) ?? .clear))
-                                .overlay(Circle().strokeBorder(.white.opacity(0.35)))
-                                .frame(width: 17, height: 17)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Copy \(hex)")
-                        .help("Copy \(hex) as \(module.format.rawValue)")
-                    }
-                    Spacer()
-                    if !hasScreenAccess {
-                        Button("Screen Access…") { Permissions.request(.screenRecording) }
-                            .buttonStyle(.borderless)
-                    }
-                    Text(module.format.rawValue).foregroundStyle(Theme.secondary)
+                if !hasScreenAccess {
+                    NotchPillButton(title: "Screen Access", symbol: "lock.open", prominent: false) { Permissions.request(.screenRecording) }
                 }
-                HStack {
-                    Text(module.status).foregroundStyle(Theme.secondary).lineLimit(1).help(module.status)
-                    Spacer()
-                    if let url = module.qrURL {
-                        Button("Open Link") { NSWorkspace.shared.open(url) }
-                            .buttonStyle(.borderless)
-                            .help(url.absoluteString)
-                    }
+                NotchChip(module.format.rawValue, symbol: "eyedropper")
+            }
+            HStack(spacing: 6) {
+                ForEach([CaptureAction.color, .text, .qr, .screenshot]) { action in
+                    CaptureTile(title: action.title, symbol: action.symbol, disabled: idle) { module.run(action) }
                 }
+                Button { module.toggleRecording() } label: {
+                    tileLabel(title: recorder.finishing ? "Finalizing…" : recorder.isRecording ? "Stop" : recorder.countdown > 0 ? "Cancel (\(recorder.countdown))" : recorder.busy ? "Cancel" : "Record",
+                              symbol: recorder.busy ? "stop.circle.fill" : "record.circle",
+                              tint: recorder.busy ? Theme.red : .white, hover: false)
+                }
+                .buttonStyle(.plain).disabled(module.busy || recorder.finishing)
+                CaptureTile(title: "Annotate", symbol: CaptureAction.annotate.symbol, disabled: idle) { module.run(.annotate) }
+                Menu {
+                    Button("Pin Screen Area") { module.run(.pin) }.disabled(idle)
+                    Button("Pin Clipboard Image") { module.run(.pinClipboard) }
+                    Button("Annotate Clipboard Image") { module.run(.annotateClipboard) }
+                    Button("Screenshot to File") { module.run(.file) }.disabled(idle)
+                    Button("Restore Pin Interaction") { CapturePinManager.restoreInteraction() }
+                    Button("Close All Pins…") { module.closePins() }
+                } label: {
+                    tileLabel(title: "Pin & More", symbol: "pin", tint: .white, hover: false)
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                CaptureTile(title: "Media Tools", symbol: CaptureAction.library.symbol) { module.run(.library) }
+            }
+            Rectangle().fill(Theme.divider).frame(height: 0.5)
+            HStack(spacing: 8) {
+                NotchLabel(text: "Recent colors")
+                if module.colors.isEmpty { Text("No colors yet").foregroundStyle(Theme.secondary) }
+                ForEach(module.colors, id: \.self) { hex in
+                    Button { module.copyColor(hex) } label: {
+                        Circle()
+                            .fill(Color(nsColor: NSColor(hex: hex) ?? .clear))
+                            .overlay(Circle().strokeBorder(.white.opacity(0.35)))
+                            .frame(width: 17, height: 17)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Copy \(hex)")
+                    .help("Copy \(hex) as \(module.format.rawValue)")
+                }
+                Spacer()
             }
         }
         .font(.system(size: 11))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             hasScreenAccess = CGPreflightScreenCaptureAccess()
         }
@@ -607,7 +617,7 @@ private struct CaptureWidgetView: View {
             HStack(spacing: 6) {
                 NotchIconButton(symbol: recorder.busy ? "stop.circle.fill" : "record.circle", size: 30,
                                 help: recorder.isRecording ? "Stop recording" : recorder.busy ? "Cancel recording" : "Record screen",
-                                tint: recorder.busy ? .red : .white) { module.toggleRecording() }
+                                tint: recorder.busy ? Theme.red : .white) { module.toggleRecording() }
                     .accessibilityLabel(recorder.finishing ? "Finalizing recording" : recorder.isRecording ? "Stop recording" : recorder.busy ? "Cancel recording" : "Record screen")
                     .disabled(module.busy || recorder.finishing)
                 NotchIconButton(symbol: "pin", size: 30, help: "Pin screen area") { module.run(.pin) }

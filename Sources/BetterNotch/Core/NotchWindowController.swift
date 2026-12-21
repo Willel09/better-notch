@@ -91,7 +91,7 @@ final class NotchWindowController {
         observers.append(nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.vm.state != .collapsed else { return }
-                if self.vm.islandRect.contains(NSEvent.mouseLocation) { self.notchMenuOpen = true }
+                if self.vm.contains(NSEvent.mouseLocation) { self.notchMenuOpen = true }
             }
         })
         observers.append(nc.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
@@ -132,7 +132,7 @@ final class NotchWindowController {
         guard h != hidden, !closed else { return }
         hidden = h
         cancelPendingWork()
-        if h { vm.collapse(); setIgnoresMouse(true); setHovering(false) }
+        if h { vm.collapse(); setIgnoresMouse(true); setHovering(false); vm.stripHover = false }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
             panel.animator().alphaValue = h ? 0 : 1
@@ -156,7 +156,7 @@ final class NotchWindowController {
 
     private func setIgnoresMouse(_ v: Bool) { if panel.ignoresMouseEvents != v { panel.ignoresMouseEvents = v } }
     private func setHovering(_ v: Bool) { if vm.hovering != v { vm.hovering = v } }
-    private func updateMouseIgnoring(_ p: CGPoint) { setIgnoresMouse(hidden || !vm.islandRect.contains(p)) }
+    private func updateMouseIgnoring(_ p: CGPoint) { setIgnoresMouse(hidden || !vm.contains(p)) }
 
     private func didCollapse() {
         guard !closed, vm.state == .collapsed else { return }
@@ -223,8 +223,8 @@ final class NotchWindowController {
                 mouseIsDown = true
                 dragChangeCount = NSPasteboard(name: .drag).changeCount
             }
-            let inside = vm.islandRect.contains(p)
-            if inside, local, e.window === panel, vm.state == .collapsed, !hidden, e.type == .leftMouseDown {
+            let inside = vm.contains(p)
+            if inside, local, e.window === panel, vm.state == .collapsed, !hidden, e.type == .leftMouseDown, !vm.isInStripControls(p) {
                 cancelPendingWork()
                 vm.expand()
             } else if !inside, vm.state == .expanded, !vm.pinned, !belongsToNotch(e.window), !modalUIActive {
@@ -236,7 +236,7 @@ final class NotchWindowController {
             mouseIsDown = false
             if vm.state == .dropping {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                    guard let self, self.vm.state == .dropping, !self.mouseIsDown, !self.vm.islandRect.contains(NSEvent.mouseLocation) else { return }
+                    guard let self, self.vm.state == .dropping, !self.mouseIsDown, !self.vm.contains(NSEvent.mouseLocation) else { return }
                     self.vm.collapse()
                 }
             }
@@ -262,19 +262,23 @@ final class NotchWindowController {
 
     private func track(_ p: CGPoint) {
         if hidden { return }
-        let inside = vm.islandRect.contains(p)
+        let inside = vm.contains(p)
         setIgnoresMouse(!inside)
         setHovering(inside)
+        let onControls = inside && vm.isInStripControls(p)
+        if vm.stripHover != onControls { vm.stripHover = onControls }
 
         switch vm.state {
         case .collapsed:
             leaveWork?.cancel(); leaveWork = nil
-            if inside, AppSettings.shared.openTrigger == .hover, !mouseIsDown {
+            // Resting on inline live-activity controls never opens the notch; the rest of the strip does.
+            if inside, !onControls, AppSettings.shared.openTrigger == .hover, !mouseIsDown {
                 if hoverWork == nil {
                     let w = DispatchWorkItem { [weak self] in
                         guard let self else { return }
                         self.hoverWork = nil
-                        if !self.hidden, self.vm.state == .collapsed, self.vm.islandRect.contains(NSEvent.mouseLocation) {
+                        let now = NSEvent.mouseLocation
+                        if !self.hidden, self.vm.state == .collapsed, self.vm.contains(now), !self.vm.isInStripControls(now) {
                             self.vm.expand()
                             self.updateMouseIgnoring(NSEvent.mouseLocation)
                         }
@@ -294,7 +298,7 @@ final class NotchWindowController {
                 let w = DispatchWorkItem { [weak self] in
                     guard let self else { return }
                     self.leaveWork = nil
-                    guard !self.vm.pinned, !self.vm.holdOpenUntilVisited, !self.vm.islandRect.contains(NSEvent.mouseLocation),
+                    guard !self.vm.pinned, !self.vm.holdOpenUntilVisited, !self.vm.contains(NSEvent.mouseLocation),
                           !self.modalUIActive, !(self.vm.state == .expanded && self.isEditingText) else { return }
                     self.vm.collapse()
                     self.setIgnoresMouse(true)

@@ -56,7 +56,7 @@ public final class ClipboardModule: NotchModule, ObservableObject {
     let category = ModuleCategory.files
     let summary = "Searchable clipboard history with pins, previews, plain-text paste, link cleaning, a lock and clear-on-sleep."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 240
+    let preferredHeight: CGFloat = 268
 
     @Published public private(set) var items: [Item] = [] { didSet { revision &+= 1 } }
     /// Bumped on every history change so views can cache filtered lists cheaply.
@@ -781,8 +781,19 @@ private struct ClipboardHistoryView: View {
 
     private var content: some View {
         let focused = ordered.first { $0.id == current } ?? ordered.first
-        return HStack(alignment: .top, spacing: 8) {
-            VStack(spacing: 8) {
+        return VStack(spacing: 6) {
+            NotchHeader("Clipboard", subtitle: "\(module.items.count) items") {
+                if module.paused {
+                    NotchChip("Paused", symbol: "pause.circle.fill", tint: Theme.orange) { module.paused = false }
+                        .help("Recording is paused. Click to resume.")
+                }
+            } trailing: {
+                if module.lockEnabled {
+                    NotchIconButton(symbol: "lock", size: 22, help: "Lock history") { module.lock() }
+                }
+            }
+            HStack(alignment: .top, spacing: 10) {
+            VStack(spacing: 6) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Theme.secondary)
                         .accessibilityHidden(true)
@@ -797,20 +808,9 @@ private struct ClipboardHistoryView: View {
                             search = ""
                             return .handled
                         }
-                    if module.paused {
-                        Button { module.paused = false } label: {
-                            Label("Paused", systemImage: "pause.circle.fill").font(.system(size: 10, weight: .semibold))
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.orange)
-                        .help("Recording is paused. Click to resume.")
-                    }
-                    if module.lockEnabled {
-                        NotchIconButton(symbol: "lock", size: 22, help: "Lock history") { module.lock() }
-                    }
                 }
-                .padding(9)
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: 9))
+                .padding(.horizontal, 10).frame(height: 28)
+                .background(Theme.card, in: Capsule())
 
                 if ordered.isEmpty {
                     Text(emptyText)
@@ -834,9 +834,11 @@ private struct ClipboardHistoryView: View {
                 }
             }
             if module.showPreview, let focused {
+                NotchVDivider()
                 ClipboardPreviewPane(item: focused)
                     .frame(width: 230)
                     .frame(maxHeight: .infinity)
+            }
             }
         }
         .font(.system(size: 12))
@@ -857,13 +859,13 @@ private struct ClipboardHistoryView: View {
             .accessibilityLabel("\(module.pasteOnClick ? "Paste" : "Copy") \(item.title)")
             NotchIconButton(symbol: item.isPinned ? "pin.fill" : "pin",
                             help: item.isPinned ? "Unpin" : "Pin",
-                            tint: item.isPinned ? Theme.accent : .white) { module.togglePin(item) }
+                            tint: item.isPinned ? Theme.blue : .white) { module.togglePin(item) }
                 .accessibilityLabel(item.isPinned ? "Unpin item" : "Pin item")
             NotchIconButton(symbol: "trash", help: "Delete") { module.delete(item) }
                 .accessibilityLabel("Delete item")
         }
         .padding(.trailing, 4)
-        .background(highlighted ? Theme.cardHover : Theme.card, in: RoundedRectangle(cornerRadius: 8))
+        .background(highlighted ? Theme.blue.opacity(0.28) : Theme.row, in: RoundedRectangle(cornerRadius: Theme.rowRadius, style: .continuous))
         .onHover { inside in
             if inside { current = item.id }
         }
@@ -948,9 +950,10 @@ private struct ClipboardPreviewPane: View {
             }
             .font(.system(size: 9.5))
             .foregroundStyle(Theme.tertiary)
+            .environment(\.locale, BNFormat.locale)
         }
         .padding(8)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 9))
+        .background(Theme.row, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var detail: String {
@@ -965,7 +968,7 @@ private struct ClipboardPreviewPane: View {
                let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int {
                 return "\(w)×\(h)"
             }
-            return ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
+            return BNFormat.bytes(Int64(data.count))
         case .files(let urls): return urls.count == 1 ? "1 file" : "\(urls.count) files"
         }
     }
@@ -978,10 +981,11 @@ private struct ClipboardPreviewPane: View {
 
 private struct ClipboardHistoryWidget: View {
     @ObservedObject var module: ClipboardModule
+    @Environment(\.dashboardTitlesWidget) private var titled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            NotchLabel(text: module.title)
+            if !titled { NotchLabel(text: module.title) }
             if module.isLocked {
                 Button { module.unlock() } label: {
                     Label("Locked · Unlock", systemImage: "lock.fill")

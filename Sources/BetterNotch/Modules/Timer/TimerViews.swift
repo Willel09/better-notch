@@ -14,129 +14,234 @@ enum TimerFormat {
     }
 }
 
+// MARK: - Focus targets
+
+/// Loads today's calendar events and open tasks so the timer can be linked to one of them.
+@MainActor
+final class TimerTargetLoader: ObservableObject {
+    @Published private(set) var targets: [TimerFocusTarget] = []
+    private var task: Task<Void, Never>?
+
+    func load() {
+        task?.cancel()
+        let wantEvents = Permissions.isGranted(.calendars)
+        var result: [TimerFocusTarget] = []
+        if ModuleRegistry.shared.isEnabled("tasks"), let tasks = ModuleRegistry.shared.module("tasks") as? TasksModule {
+            let cal = Calendar.autoupdatingCurrent
+            let startOfToday = cal.startOfDay(for: Date())
+            let open = tasks.publicTasks.filter { !$0.completed }
+            let relevant = open.filter { task in
+                guard let due = task.due else { return false }
+                return due < startOfToday || cal.isDateInToday(due)
+            } + open.filter { $0.due == nil }
+            result += relevant.prefix(8).map { task in
+                let detail = task.due.map { "Task · due \($0.bnFormatted(date: .abbreviated, time: .omitted))" } ?? "Task · no due date"
+                return TimerFocusTarget(id: "task:\(task.id)", title: task.title, detail: detail, kind: "task")
+            }
+        }
+        guard wantEvents else {
+            targets = result
+            return
+        }
+        let store = Permissions.eventStore
+        task = Task { [weak self] in
+            let events = await Task.detached(priority: .utility) { () -> [TimerFocusTarget] in
+                let cal = Calendar.autoupdatingCurrent
+                guard let day = cal.dateInterval(of: .day, for: Date()) else { return [] }
+                let predicate = store.predicateForEvents(withStart: day.start, end: day.end, calendars: nil)
+                return store.events(matching: predicate)
+                    .filter { $0.status != .canceled && !$0.isAllDay }
+                    .sorted { $0.startDate < $1.startDate }
+                    .prefix(8)
+                    .map { event in
+                        let time = "\(event.startDate.bnFormatted(date: .omitted, time: .shortened)) – \(event.endDate.bnFormatted(date: .omitted, time: .shortened))"
+                        return TimerFocusTarget(id: "event:\(event.eventIdentifier ?? event.calendarItemIdentifier):\(event.startDate.timeIntervalSinceReferenceDate)",
+                                                title: event.title ?? "Untitled Event", detail: "Event · \(time)", kind: "event")
+                    }
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.targets = events + result
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+    }
+}
+
 // MARK: - Notch tab
 
 struct TimerTabView: View {
     @ObservedObject var module: TimerModule
-    @State private var customMinutes = ""
+    @StateObject private var loader = TimerTargetLoader()
+    @State private var editing = false
+    @AppStorage(prefKey("timer", "focusMinutes")) private var focusMinutes = 25
+    @AppStorage(prefKey("timer", "shortMinutes")) private var shortMinutes = 5
+    @AppStorage(prefKey("timer", "longMinutes")) private var longMinutes = 15
+    @AppStorage(prefKey("timer", "quickMinutes")) private var quickMinutes = 5
+    @AppStorage(prefKey("timer", "customMinutes")) private var customMinutes = 5
 
     var body: some View {
-        HStack(spacing: 26) {
-            TimerRing(module: module, size: 134)
+        VStack(alignment: .leading, spacing: 8) {
+            NotchHeader("Pomodoro", subtitle: "\(module.sessionsToday) session\(module.sessionsToday == 1 ? "" : "s") today") {
+            } trailing: {
+                NotchChip("Edit", symbol: "pencil", selected: editing) { editing.toggle() }
+            }
+            HStack(alignment: .top, spacing: 12) {
+                timerPane.frame(width: 232)
+                NotchVDivider()
+                presetPane.frame(width: 150)
+                NotchVDivider()
+                targetPane
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+        }
+        .font(.system(size: 11))
+        .onAppear { loader.load() }
+        .onDisappear { loader.cancel() }
+        .onChange(of: [focusMinutes, shortMinutes, longMinutes, quickMinutes, customMinutes]) { module.settingsChanged() }
+    }
 
-            VStack(alignment: .leading, spacing: 14) {
-                modePicker
-                if module.mode == .pomodoro {
-                    pomodoroInfo
-                } else {
-                    countdownPresets
+    // MARK: Timer
+
+    private var modeTitle: String {
+        switch module.selectedPreset {
+        case .work: "Work"
+        case .shortBreak: "Short Break"
+        case .longBreak: "Long Break"
+        case .quick: "Quick Timer"
+        case .custom: "Custom"
+        }
+    }
+
+    private var status: String {
+        module.isRunning ? "Running" : module.isActive ? "Paused" : (module.selectedPreset.isBreak ? "Ready to rest" : "Ready to focus")
+    }
+
+    private var timerPane: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Image(systemName: module.selectedPreset.symbol).font(.system(size: 13)).foregroundStyle(Theme.orange)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(modeTitle).font(.system(size: 12, weight: .bold))
+                    Text(module.isRunning ? (module.focusTarget?.title ?? status) : status)
+                        .font(.system(size: 9)).foregroundStyle(module.isRunning && module.focusTarget != nil ? Theme.orange : Theme.secondary)
+                        .lineLimit(1)
                 }
-                controls
-                Text(module.mode == .pomodoro
-                     ? "Focus \(TimerPrefs.cycles) sessions, then take a long break. Adjust lengths in Settings."
-                     : "Pick a preset or type 1–240 minutes. The timer keeps running while the notch is closed.")
-                    .font(.system(size: 10)).foregroundStyle(Theme.tertiary)
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, 28)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var modePicker: some View {
-        Picker("Mode", selection: Binding(get: { module.mode }, set: { module.setMode($0) })) {
-            Text("Pomodoro").tag(TimerMode.pomodoro)
-            Text("Countdown").tag(TimerMode.countdown)
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(maxWidth: 300)
-    }
-
-    private var pomodoroInfo: some View {
-        let cycles = TimerPrefs.cycles
-        let filled = module.phase == .longBreak ? cycles : module.completedFocus % cycles
-        return HStack(spacing: 5) {
-            ForEach(0..<cycles, id: \.self) { i in
-                Capsule()
-                    .fill(i < filled ? Theme.accent : Color.white.opacity(0.14))
-                    .frame(width: 22, height: 5)
+            HStack(spacing: 10) {
+                NotchIconButton(symbol: "arrow.counterclockwise", size: 28, help: "Reset") { module.reset() }
+                TimerRing(module: module, size: 92)
+                NotchIconButton(symbol: "forward.fill", size: 28, help: "Skip this phase") { module.skip() }
+                    .disabled(module.mode != .pomodoro || !module.isActive)
             }
-            Text("\(filled) of \(cycles) focus sessions")
-                .font(.system(size: 11)).foregroundStyle(Theme.secondary)
-                .lineLimit(1)
-                .padding(.leading, 3)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private var countdownPresets: some View {
-        HStack(spacing: 5) {
-            ForEach([1, 5, 10, 25], id: \.self) { m in
-                TimerPresetChip(label: "\(m) min") { module.startCountdown(minutes: m) }
+            .frame(maxWidth: .infinity)
+            Spacer(minLength: 0)
+            if let done = module.finishedTask {
+                HStack(spacing: 6) {
+                    Text("Session done").font(.system(size: 9)).foregroundStyle(Theme.secondary)
+                    NotchPillButton(title: "Mark done", symbol: "checkmark") { module.markTargetDone() }
+                        .help("Complete “\(done.title)”")
+                    NotchIconButton(symbol: "xmark", size: 16, help: "Dismiss") { module.dismissFinishedTask() }
+                }
             }
-            TextField("Minutes", text: $customMinutes, prompt: Text("min"))
-                .textFieldStyle(.plain)
-                .multilineTextAlignment(.center)
-                .font(.system(size: 11, weight: .semibold))
-                .frame(width: 40)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Theme.card))
-                .overlay(Capsule().stroke(Theme.stroke, lineWidth: 0.5))
-                .help("Enter 1–240 minutes")
-                .onSubmit { startCustom() }
-            TimerPresetChip(label: "Start", prominent: true) { startCustom() }
-                .disabled(customDuration == nil)
-                .opacity(customDuration == nil ? 0.4 : 1)
-        }
-    }
-
-    private var customDuration: Int? { TimerFormat.customMinutes(customMinutes) }
-
-    private func startCustom() {
-        guard let m = customDuration else { return }
-        module.startCountdown(minutes: m)
-        customMinutes = ""
-    }
-
-    private var controls: some View {
-        HStack(spacing: 12) {
-            NotchIconButton(symbol: "arrow.counterclockwise", size: 30, help: "Reset") { module.reset() }
-                .accessibilityLabel("Reset timer")
-            Button { module.toggle() } label: {
-                Label(module.controlTitle, systemImage: module.isRunning ? "pause.fill" : "play.fill")
-                    .font(.system(size: 12, weight: .semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(Theme.accent)
-            if module.mode == .pomodoro {
-                NotchIconButton(symbol: "forward.end.fill", size: 30, help: "Skip this phase") { module.skip() }
-                    .accessibilityLabel("Skip this phase")
-                    .disabled(!module.isActive)
+            HStack(spacing: 6) {
+                Image(systemName: module.focusTarget == nil ? "scope" : "scope").font(.system(size: 11))
+                    .foregroundStyle(module.focusTarget == nil ? Theme.tertiary : Theme.orange)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(module.focusTarget?.title ?? "No focus target").font(.system(size: 10, weight: .bold)).lineLimit(1)
+                    Text(module.focusTarget?.detail ?? "Select an event or task")
+                        .font(.system(size: 8)).foregroundStyle(Theme.secondary).lineLimit(1)
+                }
+                if module.focusTarget != nil {
+                    Spacer(minLength: 0)
+                    NotchIconButton(symbol: "xmark", size: 16, help: "Clear focus target") { module.setFocusTarget(nil) }
+                }
             }
         }
     }
-}
 
-private struct TimerPresetChip: View {
-    let label: String
-    var prominent = false
-    let action: () -> Void
-    @State private var hover = false
+    // MARK: Presets
 
-    var body: some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(prominent ? Theme.accent : .white)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(hover ? Theme.cardHover : Theme.card))
-                .overlay(Capsule().stroke(prominent ? Theme.accent.opacity(0.5) : Theme.stroke, lineWidth: 0.5))
+    private func minutes(_ preset: TimerPreset) -> Binding<Int> {
+        switch preset {
+        case .work: $focusMinutes
+        case .shortBreak: $shortMinutes
+        case .longBreak: $longMinutes
+        case .quick: $quickMinutes
+        case .custom: $customMinutes
         }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
+    }
+
+    private var presetPane: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(TimerPreset.allCases, id: \.self) { preset in
+                let selected = module.selectedPreset == preset
+                let value = minutes(preset)
+                HStack(spacing: 7) {
+                    Image(systemName: preset.symbol).font(.system(size: 11)).frame(width: 15)
+                        .foregroundStyle(selected ? Theme.orange : Theme.secondary)
+                    Text(preset.title).font(.system(size: 11, weight: selected ? .bold : .medium)).lineLimit(1)
+                    Spacer(minLength: 2)
+                    if editing {
+                        NotchIconButton(symbol: "minus", size: 16, help: "Shorter") { value.wrappedValue = max(1, value.wrappedValue - 1) }
+                        Text("\(value.wrappedValue)m").font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .frame(minWidth: 24)
+                        NotchIconButton(symbol: "plus", size: 16, help: "Longer") { value.wrappedValue = min(preset.maxMinutes, value.wrappedValue + 1) }
+                    } else {
+                        Text("\(value.wrappedValue)m").font(.system(size: 10).monospacedDigit()).foregroundStyle(Theme.secondary)
+                    }
+                }
+                .padding(.horizontal, 6).frame(height: 26)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selected ? Theme.card : .clear))
+                .contentShape(Rectangle())
+                .onTapGesture { if !editing { module.selectPreset(preset) } }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(selected ? .isSelected : .isButton)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    // MARK: Focus target
+
+    private var targetPane: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Focus Target").font(.system(size: 12, weight: .bold))
+                    Text("Attach this timer to today’s schedule.").font(.system(size: 9)).foregroundStyle(Theme.secondary)
+                }
+                Spacer()
+                NotchIconButton(symbol: "arrow.clockwise", size: 20, help: "Refresh targets") { loader.load() }
+            }
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if loader.targets.isEmpty {
+                        Text("No events or tasks for today.").font(.system(size: 10)).foregroundStyle(Theme.secondary)
+                            .padding(.top, 8)
+                    }
+                    ForEach(loader.targets) { target in
+                        let selected = module.focusTarget?.id == target.id
+                        HStack(spacing: 8) {
+                            Image(systemName: target.kind == "event" ? "calendar" : "checklist").font(.system(size: 13))
+                                .frame(width: 18).foregroundStyle(.white.opacity(0.85))
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(target.title).font(.system(size: 10, weight: .bold)).lineLimit(1).help(target.title)
+                                Text(target.detail).font(.system(size: 8)).foregroundStyle(Theme.secondary).lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            NotchPillButton(title: selected ? "Selected" : "Select", prominent: !selected) {
+                                module.setFocusTarget(selected ? nil : target)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
 
@@ -152,25 +257,34 @@ private struct TimerRing: View {
     }
 
     private var ring: some View {
-        ZStack {
-            Circle().stroke(Color.white.opacity(0.09), lineWidth: 8)
+        let progress = module.progress
+        let radius = size / 2 - 5
+        let angle = Angle.degrees(-90 + 360 * progress)
+        return ZStack {
+            Circle().stroke(Color.white.opacity(0.10), lineWidth: 5)
             Circle()
-                .trim(from: 0, to: module.progress)
-                .stroke(Theme.accent, style: StrokeStyle(lineWidth: 8, lineCap: .round))
+                .trim(from: 0, to: max(0.001, progress))
+                .stroke(AngularGradient(colors: [Theme.orange.opacity(0.55), Color(red: 0.86, green: 0.72, blue: 0.52)],
+                                        center: .center, startAngle: .degrees(0), endAngle: .degrees(360 * max(progress, 0.01))),
+                        style: StrokeStyle(lineWidth: 5, lineCap: .round))
                 .rotationEffect(.degrees(-90))
-                .animation(reduceMotion || !module.isRunning ? nil : .linear(duration: 0.5), value: module.progress)
+            Circle().fill(.white).frame(width: 8, height: 8)
+                .offset(x: radius * CGFloat(cos(angle.radians)), y: radius * CGFloat(sin(angle.radians)))
             VStack(spacing: 2) {
-                Text(module.phase.label.uppercased())
-                    .font(.system(size: 9, weight: .semibold))
-                    .tracking(0.6)
-                    .foregroundStyle(module.isRunning ? Theme.accent : Theme.tertiary)
                 Text(TimerFormat.clock(module.secondsLeft))
-                    .font(.system(size: size * 0.24, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
+                    .font(.system(size: size * 0.21, weight: .bold, design: .rounded))
+                    .monospacedDigit().minimumScaleFactor(0.7).lineLimit(1)
+                Button { module.toggle() } label: {
+                    Image(systemName: module.isRunning ? "pause.fill" : "play.fill")
+                        .font(.system(size: 10)).foregroundStyle(module.isRunning ? Theme.orange : Theme.secondary)
+                        .frame(width: 22, height: 16).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(module.controlTitle) timer")
             }
         }
+        .animation(reduceMotion || !module.isRunning ? nil : .linear(duration: 0.5), value: progress)
         .frame(width: size, height: size)
-        .accessibilityElement(children: .combine)
     }
 }
 

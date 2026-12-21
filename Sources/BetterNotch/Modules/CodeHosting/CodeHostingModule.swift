@@ -10,7 +10,7 @@ final class CodeHostingModule: NotchModule, ObservableObject {
     let category = ModuleCategory.dev
     let summary = "Reviews from GitHub, GitLab and Bitbucket, plus your Jira issues, right in the notch."
     let hasNotchTab = true
-    var preferredHeight: CGFloat { UserDefaults.standard.bool(forKey: CHConfig.key("tall")) ? 250 : 200 }
+    var preferredHeight: CGFloat { UserDefaults.standard.bool(forKey: CHConfig.key("tall")) ? 280 : 228 }
 
     @AppStorage(prefKey("codehosting", "includeMine")) var includeMine = false
     @AppStorage(prefKey("codehosting", "notifyNew")) var notifyNew = true

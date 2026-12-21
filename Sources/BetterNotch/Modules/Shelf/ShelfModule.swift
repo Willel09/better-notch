@@ -148,6 +148,15 @@ final class ShelfStore: ObservableObject {
         edit { $0.removeAll { $0.id == item.id } }
     }
 
+    /// Removes several items as one undoable step.
+    func remove(_ batch: [ShelfItem]) {
+        guard !batch.isEmpty else { return }
+        let ids = Set(batch.map(\.id))
+        for i in batch { urlCache[i.id] = nil }
+        lastRemoved = batch
+        edit { $0.removeAll { ids.contains($0.id) } }
+    }
+
     func clear() {
         guard !items.isEmpty else { return }
         urlCache.removeAll()
@@ -260,6 +269,19 @@ final class ShelfStore: ObservableObject {
         service.perform(withItems: objs)
     }
 
+    func pasteboardWriter(for item: ShelfItem) -> NSPasteboardWriting? {
+        switch item.kind {
+        case .file: return url(for: item) as NSURL?
+        case .link: return item.text.flatMap { URL(string: $0) } as NSURL?
+        case .text: return (item.text ?? "") as NSString
+        }
+    }
+
+    func dragImage(for item: ShelfItem) -> NSImage {
+        if item.kind == .file, let u = url(for: item) { return NSWorkspace.shared.icon(forFile: u.path) }
+        return NSImage(systemSymbolName: item.kind == .link ? "link" : "doc.text", accessibilityDescription: nil) ?? NSImage()
+    }
+
     func provider(for item: ShelfItem) -> NSItemProvider {
         switch item.kind {
         case .file:
@@ -285,7 +307,7 @@ final class ShelfModule: NotchModule, NotchDropZoneProvider, ObservableObject {
     let summary = "Park files in the notch and drag them out later."
     let hasNotchTab = true
     let dropZoneOrder = 0
-    var preferredHeight: CGFloat { ShelfDownloads.isEnabled ? 192 : 150 }
+    var preferredHeight: CGFloat { ShelfDownloads.isEnabled ? 236 : 196 }
 
     private let store = ShelfStore.shared
 
@@ -297,7 +319,11 @@ final class ShelfModule: NotchModule, NotchDropZoneProvider, ObservableObject {
     func stop() { ShelfDownloads.shared.stop() }
 
     func notchView() -> AnyView { AnyView(ShelfTabView(store: store)) }
-    func dropZoneView() -> AnyView { AnyView(ShelfDropZone(store: store)) }
+    func dropZoneView() -> AnyView {
+        // With Drop Actions on, the Shelf is one of its "Hold files" tiles.
+        if ModuleRegistry.shared.isEnabled("dropactions") { return AnyView(EmptyView()) }
+        return AnyView(ShelfDropZone(store: store))
+    }
 
     func widgetView() -> AnyView? { AnyView(ShelfWidget(store: store)) }
 
@@ -361,60 +387,88 @@ private struct ShelfWidget: View {
 private struct ShelfTabView: View {
     @ObservedObject var store: ShelfStore
     @AppStorage(ShelfDownloads.prefEnabledKey) var showDownloads = false
+    @AppStorage(prefKey("shelf", "dragMode")) private var dragMode = "copy"
     @State private var targeted = false
+    @State private var selecting = false
+    @State private var selected: Set<UUID> = []
+    @State private var errorText: String?
+
+    private var isMove: Bool { dragMode == "move" }
+
+    private func trashSelected() {
+        let chosen = store.items.filter { selected.contains($0.id) && $0.kind == .file }
+        guard !chosen.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "Move \(chosen.count) file\(chosen.count == 1 ? "" : "s") to the Trash?"
+        alert.informativeText = "The files are moved to the Trash and removed from the shelf. You can restore them from the Trash."
+        alert.addButton(withTitle: "Move to Trash"); alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        var done: [ShelfItem] = []
+        var failure: String?
+        for i in chosen {
+            guard let u = store.url(for: i) else { done.append(i); continue }   // file already gone
+            do { try FileManager.default.trashItem(at: u, resultingItemURL: nil); done.append(i) }
+            catch { failure = "Couldn’t trash \(i.name): \(error.localizedDescription)" }
+        }
+        store.remove(done)
+        errorText = failure
+        selected.subtract(done.map(\.id))
+        if failure == nil { selecting = false }
+    }
 
     var body: some View {
         VStack(spacing: 6) {
-            HStack(spacing: 6) {
-                NotchLabel(text: "Shelf")
-                if !store.items.isEmpty {
-                    Text("\(store.items.count)").font(.system(size: 10, weight: .semibold).monospacedDigit())
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().fill(Theme.card)).foregroundStyle(Theme.secondary)
+            NotchHeader("Shelf", subtitle: store.items.isEmpty ? nil : "\(store.items.count) item\(store.items.count == 1 ? "" : "s")") {
+                Image(systemName: "tray").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
+                if let error = errorText ?? store.saveError {
+                    Text(error).font(.system(size: 10)).foregroundStyle(Theme.orange).lineLimit(1).help(error)
                 }
-                if let error = store.saveError {
-                    Text(error).font(.system(size: 10)).foregroundStyle(.orange).lineLimit(1).help(error)
+            } trailing: {
+                if !store.lastRemoved.isEmpty { NotchChip("Undo", symbol: "arrow.uturn.backward") { store.undoRemove() } }
+                NotchIconButton(symbol: selecting ? "checkmark.circle.fill" : "checkmark.circle", size: 22, help: selecting ? "Done selecting" : "Select items") {
+                    selecting.toggle(); if !selecting { selected.removeAll() }
                 }
-                Spacer()
-                if !store.lastRemoved.isEmpty {
-                    Button("Undo remove") { store.undoRemove() }.controlSize(.small)
+                NotchIconButton(symbol: "xmark.circle", size: 22, help: selecting && !selected.isEmpty ? "Remove selected from shelf" : "Remove all from shelf (files stay where they are)") {
+                    if selecting && !selected.isEmpty {
+                        store.remove(store.items.filter { selected.contains($0.id) })
+                        selected.removeAll()
+                    } else { store.clear(); selected.removeAll() }
                 }
+                NotchChip(isMove ? "Move" : "Copy", symbol: "arrow.left.arrow.right") { dragMode = isMove ? "copy" : "move" }
+                    .help(isMove ? "Dragging out moves the item off the shelf" : "Dragging out keeps the item on the shelf")
+                NotchIconButton(symbol: "trash", size: 22, help: "Move selected files to the Trash") { trashSelected() }
+                    .opacity(selected.isEmpty ? 0.35 : 1).disabled(selected.isEmpty)
                 NotchIconButton(symbol: "doc.on.clipboard", size: 22, help: "Add clipboard to shelf") { store.addFromPasteboard() }
-                    .accessibilityLabel("Add clipboard to shelf")
                 if !store.items.isEmpty {
                     NotchIconButton(symbol: "airplayaudio", size: 22, help: "AirDrop all") { store.airDropAll() }
-                        .accessibilityLabel("AirDrop all shelf items")
-                    NotchIconButton(symbol: "xmark", size: 22, help: "Remove all from shelf (files stay where they are)") { store.clear() }
-                        .accessibilityLabel("Remove all items from shelf")
                 }
             }
-            if showDownloads {
-                ShelfDownloadsStrip()
-            }
-            if store.items.isEmpty {
-                VStack(spacing: 5) {
-                    Image(systemName: targeted ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
-                        .font(.system(size: 22)).foregroundStyle(targeted ? Theme.accent : Theme.tertiary)
-                    Text("Shelf is empty").font(.system(size: 12, weight: .semibold))
-                    Text("Drop files, links or text on the notch, then drag them out anywhere.")
-                        .font(.system(size: 11)).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
-                    .strokeBorder(targeted ? Theme.accent : Theme.stroke, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 8) {
-                        ForEach(store.items) { item in ShelfItemView(store: store, item: item) }
+            if showDownloads { ShelfDownloadsStrip() }
+            NotchDashedContainer(highlighted: targeted) {
+                if store.items.isEmpty {
+                    VStack(spacing: 4) {
+                        Image(systemName: targeted ? "tray.and.arrow.down.fill" : "tray")
+                            .font(.system(size: 26)).foregroundStyle(targeted ? Theme.blue : Theme.secondary)
+                        Text("Drop files here").font(.system(size: 12, weight: .semibold))
+                        Text("Drag them out anywhere later").font(.system(size: 10)).foregroundStyle(Theme.tertiary)
                     }
-                    .padding(.vertical, 2)
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 68, maximum: 76), spacing: 4, alignment: .top)], alignment: .leading, spacing: 6) {
+                            ForEach(store.items) { item in
+                                ShelfItemView(store: store, item: item, selecting: selecting, isSelected: selected.contains(item.id), moveMode: isMove) {
+                                    if selected.contains(item.id) { selected.remove(item.id) } else { selected.insert(item.id) }
+                                }
+                            }
+                        }
+                        .padding(8)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
-                .frame(maxHeight: .infinity)
             }
         }
         .padding(.horizontal, 4)
         .notchStyle()
-        .background(RoundedRectangle(cornerRadius: Theme.radius).fill(targeted ? Theme.cardHover.opacity(0.5) : .clear))
         .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $targeted) { store.ingest($0) }
     }
 }
@@ -422,18 +476,28 @@ private struct ShelfTabView: View {
 private struct ShelfItemView: View {
     @ObservedObject var store: ShelfStore
     let item: ShelfItem
+    var selecting = false
+    var isSelected = false
+    var moveMode = false
+    var toggleSelect: () -> Void = {}
     @State private var hover = false
     @State private var thumb: NSImage?
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 3) {
             ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(hover ? Theme.cardHover : Theme.card)
+                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(isSelected ? Theme.blue.opacity(0.25) : (hover ? Theme.rowHover : .clear))
                 content
             }
-            .frame(width: 74, height: 74)
+            .frame(width: 56, height: 52)
+            .overlay(alignment: .topLeading) {
+                if selecting {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle").font(.system(size: 13))
+                        .foregroundStyle(isSelected ? Theme.blue : Theme.secondary, .black.opacity(0.4))
+                }
+            }
             .overlay(alignment: .topTrailing) {
-                if hover {
+                if hover && !selecting {
                     Button { store.remove(item) } label: {
                         Image(systemName: "xmark.circle.fill").font(.system(size: 15)).foregroundStyle(.white, Color.black.opacity(0.7))
                     }
@@ -441,16 +505,27 @@ private struct ShelfItemView: View {
                     .accessibilityLabel("Remove \(item.name) from shelf")
                 }
             }
-            Text(item.name).font(.system(size: 10)).lineLimit(1).truncationMode(.middle)
-                .foregroundStyle(hover ? .white : Theme.secondary).frame(width: 74)
+            Text(item.name).font(.system(size: 9, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                .foregroundStyle(hover || isSelected ? .white : Theme.secondary).frame(width: 66)
         }
+        .contentShape(Rectangle())
         .onHover { hover = $0 }
         .help(item.kind == .text ? (item.text ?? item.name) : (item.kind == .link ? (item.text ?? item.name) : item.name))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(item.name)
         .accessibilityHint(item.kind == .text ? "Double-click to copy" : "Double-click to open. Drag to move out.")
-        .onTapGesture(count: 2) { store.open(item) }
+        .onTapGesture(count: 2) { if selecting { toggleSelect() } else { store.open(item) } }
+        .onTapGesture { if selecting { toggleSelect() } }
         .onDrag { store.provider(for: item) }
+        .overlay {
+            // Move mode needs a reliable "drag finished" signal, which only an AppKit drag source gives.
+            if moveMode && !selecting {
+                ShelfMoveDragSource(writer: { store.pasteboardWriter(for: item) },
+                                    image: { thumb ?? store.dragImage(for: item) },
+                                    onDouble: { store.open(item) },
+                                    onMoved: { store.remove(item) })
+            }
+        }
         .contextMenu {
             Button(item.kind == .text ? "Copy" : "Open") { store.open(item) }
             if item.kind == .file {
@@ -465,8 +540,8 @@ private struct ShelfItemView: View {
     @ViewBuilder private var content: some View {
         switch item.kind {
         case .file:
-            if let thumb { Image(nsImage: thumb).resizable().scaledToFit().padding(5) }
-            else if let u = store.url(for: item) { Image(nsImage: NSWorkspace.shared.icon(forFile: u.path)).resizable().scaledToFit().padding(10) }
+            if let thumb { Image(nsImage: thumb).resizable().scaledToFit().frame(width: 44, height: 44) }
+            else if let u = store.url(for: item) { Image(nsImage: NSWorkspace.shared.icon(forFile: u.path)).resizable().scaledToFit().frame(width: 44, height: 44) }
             else { Image(systemName: "questionmark.folder").font(.system(size: 24)).foregroundStyle(Theme.tertiary) }
         case .link:
             VStack(spacing: 4) {
@@ -481,7 +556,7 @@ private struct ShelfItemView: View {
 
     private func loadThumb() async {
         guard item.kind == .file, let url = await MainActor.run(body: { store.url(for: item) }) else { return }
-        let req = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 74, height: 74),
+        let req = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 44, height: 44),
                                                scale: NSScreen.main?.backingScaleFactor ?? 2, representationTypes: .thumbnail)
         if let rep = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: req) {
             await MainActor.run { thumb = rep.nsImage }
@@ -518,5 +593,55 @@ private struct ShelfSettings: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+// MARK: - Move-mode drag source
+
+private struct ShelfMoveDragSource: NSViewRepresentable {
+    let writer: () -> NSPasteboardWriting?
+    let image: () -> NSImage
+    let onDouble: () -> Void
+    let onMoved: () -> Void
+
+    func makeNSView(context: Context) -> ShelfDragNSView { ShelfDragNSView() }
+    func updateNSView(_ v: ShelfDragNSView, context: Context) {
+        v.writer = writer; v.image = image; v.onDouble = onDouble; v.onMoved = onMoved
+    }
+}
+
+private final class ShelfDragNSView: NSView, NSDraggingSource {
+    var writer: () -> NSPasteboardWriting? = { nil }
+    var image: () -> NSImage = { NSImage() }
+    var onDouble: () -> Void = {}
+    var onMoved: () -> Void = {}
+    private var downPoint: NSPoint?
+    private var dragging = false
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        downPoint = event.locationInWindow
+        dragging = false
+        if event.clickCount == 2 { onDouble() }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !dragging, let p = downPoint, hypot(event.locationInWindow.x - p.x, event.locationInWindow.y - p.y) > 4,
+              let w = writer() else { return }
+        dragging = true
+        let item = NSDraggingItem(pasteboardWriter: w)
+        item.setDraggingFrame(NSRect(x: bounds.midX - 22, y: bounds.midY - 22, width: 44, height: 44), contents: image())
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        dragging = false
+        // Cancelled or dropped nowhere: operation is empty and the item stays.
+        guard !operation.isEmpty else { return }
+        DispatchQueue.main.async { self.onMoved() }
     }
 }

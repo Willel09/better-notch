@@ -55,7 +55,7 @@ final class UtilitiesModule: NotchModule, ObservableObject, NotchDropZoneProvide
     let category = ModuleCategory.utilities
     let summary = "Uninstaller, cache cleaner, port manager and quit-all in one place."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 230
+    let preferredHeight: CGFloat = 255
     var permissions: [PermissionKind] { [.fullDiskAccess] + (finderTools.enabled ? [.automation] : []) }
     let dropZoneOrder = 50
 
@@ -452,25 +452,25 @@ final class UtilitiesModule: NotchModule, ObservableObject, NotchDropZoneProvide
 }
 
 private func utilitiesBytes(_ bytes: Int64) -> String {
-    ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    BNFormat.bytes(bytes)
 }
 
 private struct UtilitiesNotchView: View {
     @ObservedObject var module: UtilitiesModule
 
     var body: some View {
-        NotchCard {
+        VStack(alignment: .leading, spacing: 6) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Picker("App Tools", selection: $module.tab) {
-                        ForEach(UtilitiesTab.allCases) { tab in Text(tab.rawValue).tag(tab) }
+                NotchHeader("Utilities", subtitle: module.scanning ? "Scanning…" : module.working ? "Working…" : nil, chip: {
+                    HStack(spacing: 4) {
+                        ForEach(UtilitiesTab.allCases) { tab in
+                            NotchChip(tab.rawValue, selected: module.tab == tab) { module.tab = tab }
+                        }
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    NotchIconButton(symbol: "arrow.clockwise", help: "Refresh") { module.refresh(clearMessage: true) }
-                        .accessibilityLabel("Refresh")
+                }, trailing: {
+                    NotchIconButton(symbol: "arrow.clockwise", size: 22, help: "Refresh") { module.refresh(clearMessage: true) }
                         .disabled(module.scanning || module.working)
-                }
+                })
                 if let confirmation = module.confirmation {
                     VStack(spacing: 10) {
                         Text(confirmation.title).fontWeight(.semibold)
@@ -502,6 +502,7 @@ private struct UtilitiesNotchView: View {
             .font(.system(size: 11))
             .controlSize(.small)
         }
+        .padding(.horizontal, 4)
         .onAppear { module.setVisible(true) }
         .onDisappear { module.setVisible(false) }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
@@ -588,11 +589,11 @@ private struct UtilitiesNotchView: View {
     private var cleaner: some View {
         VStack(spacing: 6) {
             HStack {
-                Picker("Cleaner Review", selection: $module.cleanerPage) {
-                    ForEach(UtilitiesCleanerPage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                HStack(spacing: 4) {
+                    ForEach(UtilitiesCleanerPage.allCases, id: \.self) { page in
+                        NotchChip(page.rawValue, selected: module.cleanerPage == page) { module.cleanerPage = page }
+                    }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
                 .disabled(module.working)
                 Spacer()
                 UtilitiesReviewReminderPicker(reminder: module.reviewReminder)
@@ -639,7 +640,7 @@ private struct UtilitiesNotchView: View {
                     .toggleStyle(.checkbox)
                     .disabled(module.scanning || module.working)
                     Spacer()
-                    Text(item.activity.formatted(date: .abbreviated, time: .omitted))
+                    Text(item.activity.bnFormatted(date: .abbreviated, time: .omitted))
                         .foregroundStyle(Theme.secondary)
                     Text(utilitiesBytes(item.bytes)).monospacedDigit().foregroundStyle(Theme.secondary)
                     NotchIconButton(symbol: "folder", help: "Show in Finder") {
@@ -683,7 +684,7 @@ private struct UtilitiesNotchView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 5) {
                 if items.isEmpty && !module.scanning { Text(empty).foregroundStyle(Theme.secondary) }
-                ForEach(items, id: id) { item in row(item).frame(minHeight: 20) }
+                ForEach(items, id: id) { item in NotchRow { row(item).frame(minHeight: 20) } }
             }
             .padding(.trailing, 10)
         }

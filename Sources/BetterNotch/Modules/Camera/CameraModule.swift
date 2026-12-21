@@ -15,7 +15,7 @@ final class CameraModule: NotchModule, ObservableObject {
     let defaultEnabled = false
     let permissions: [PermissionKind] = [.camera, .screenRecording]
     @Published var watchMode = false
-    let preferredHeight: CGFloat = 170
+    let preferredHeight: CGFloat = 214
 
     @Published private(set) var authorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
     @Published private(set) var running = false
@@ -152,17 +152,16 @@ final class CameraModule: NotchModule, ObservableObject {
 private struct MirrorSwitcher: View {
     @ObservedObject var module: CameraModule
     var body: some View {
-        HStack(spacing: 12) {
-            Picker("Preview mode", selection: $module.watchMode) {
-                Text("Mirror").tag(false)
-                Text("Watch").tag(true)
+        VStack(spacing: 6) {
+            NotchHeader("Camera", subtitle: module.watchMode ? "Window preview" : "Mirror", chip: { EmptyView() }) {
+                NotchChip("Mirror", symbol: "person.crop.square", selected: !module.watchMode) { module.watchMode = false }
+                NotchChip("Watch", symbol: "macwindow", selected: module.watchMode) { module.watchMode = true }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 130)
             if module.watchMode { WatchWindowView() }
             else { CameraNotchView(module: module) }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 4)
     }
 }
 
@@ -170,15 +169,14 @@ private struct CameraNotchView: View {
     @ObservedObject var module: CameraModule
 
     var body: some View {
-        NotchCard(padding: 0) {
+        Group {
             ZStack {
                 if module.requestingAccess {
                     ProgressView("Waiting for Camera access…").controlSize(.small)
                 } else if !module.authorized {
                     VStack(spacing: 4) {
                         PermissionNeededView(kind: .camera)
-                        Button("Open Camera Privacy Settings") { Permissions.openPane("Privacy_Camera") }
-                            .controlSize(.small)
+                        NotchPillButton(title: "Open Camera Privacy Settings", prominent: false) { Permissions.openPane("Privacy_Camera") }
                     }.padding(8)
                 } else if module.noCamera || module.cameraFailed {
                     VStack(spacing: 6) {
@@ -188,7 +186,7 @@ private struct CameraNotchView: View {
                         Text(module.noCamera ? "No usable camera found" : "Camera could not start")
                             .font(.system(size: 12))
                             .foregroundStyle(Theme.secondary)
-                        Button("Try Again") { module.startPreviewIfNeeded() }.controlSize(.small)
+                        NotchPillButton(title: "Try Again") { module.startPreviewIfNeeded() }
                     }
                 } else if module.running {
                     CameraPreview(session: module.session, running: module.running)
@@ -199,6 +197,7 @@ private struct CameraNotchView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .font(.system(size: 12))
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.row))
         }
         .onAppear { module.previewAppeared() }
         .onDisappear { module.previewDisappeared() }

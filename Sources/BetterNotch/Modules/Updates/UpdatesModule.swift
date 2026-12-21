@@ -9,7 +9,7 @@ final class UpdatesModule: NotchModule, ObservableObject {
     let category = ModuleCategory.utilities
     let summary = "See updates for App Store, Homebrew and Sparkle apps in one list."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 240
+    let preferredHeight: CGFloat = 262
 
     @AppStorage(prefKey("updates", "intervalHours")) fileprivate var intervalHours = 6 {
         didSet { scheduleTimer() }
@@ -157,20 +157,17 @@ private struct UpdatesList: View {
         let entries = module.visible
         let casks = entries.filter { $0.source == .brew }
         let busy = module.scanning || !module.upgrading.isEmpty
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Text("App Updates").font(.system(size: 13, weight: .semibold))
+        VStack(spacing: 6) {
+            NotchHeader("App Updates", subtitle: module.hasScanned ? "\(entries.count) update\(entries.count == 1 ? "" : "s")" : nil) {
                 if module.scanning {
                     ProgressView().controlSize(.small).accessibilityLabel("Checking for updates")
                 }
-                Spacer()
+            } trailing: {
                 if !casks.isEmpty {
-                    Button("Update all casks") { confirm(casks) }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                    NotchPillButton(title: "Update all casks", symbol: "arrow.down.circle") { confirm(casks) }
                         .disabled(busy)
                 }
-                NotchIconButton(symbol: "arrow.clockwise", help: "Check for updates") { module.refresh() }
+                NotchIconButton(symbol: "arrow.clockwise", size: 24, help: "Check for updates") { module.refresh() }
                     .accessibilityLabel("Check for updates")
                     .disabled(busy)
             }
@@ -189,13 +186,13 @@ private struct UpdatesList: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 4) {
+                    LazyVStack(spacing: 0) {
                         ForEach(entries) { entry in row(entry, busy: busy) }
                     }
                 }
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 14)
         .alert("Upgrade Homebrew casks?", isPresented: $confirming) {
             Button("Upgrade", role: .destructive) { module.upgrade(pending); pending = [] }
             Button("Cancel", role: .cancel) { pending = [] }
@@ -228,38 +225,41 @@ private struct UpdatesList: View {
             Text(entry.source.rawValue)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(Theme.secondary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
                 .background(Theme.card, in: Capsule())
             if module.upgrading.contains(entry.id) {
                 ProgressView().controlSize(.small).accessibilityLabel("Updating \(entry.name)")
             } else {
-                Button(entry.source == .brew ? "Update" : "Open") {
+                NotchPillButton(title: entry.source == .brew ? "Update" : "Open", prominent: entry.source == .brew) {
                     if entry.source == .brew { confirm([entry]) } else { module.act(on: entry) }
                 }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                     .accessibilityLabel(entry.source == .store ? "Open App Store updates" :
                         "\(entry.source == .brew ? "Update" : "Open") \(entry.name)")
                     .disabled((entry.source == .brew && busy) || (entry.source == .sparkle && entry.appURL == nil))
             }
         }
-        .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.divider).frame(height: 0.5) }
         .contextMenu { Button("Ignore \(entry.name)") { module.setIgnored(entry.appKey, name: entry.name) } }
     }
 }
 
 private struct UpdatesWidget: View {
     @ObservedObject var module: UpdatesModule
+    @Environment(\.dashboardTitlesWidget) private var titled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("App Updates").font(.system(size: 11, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.75)
-            Text(module.hasScanned ? module.visible.count.formatted() : "—")
-                .font(.system(size: 26, weight: .semibold, design: .rounded))
-                .foregroundStyle(Theme.accent)
+            if !titled {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.down.app").font(.system(size: 9)).foregroundStyle(Theme.blue)
+                    Text("App Updates").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary).lineLimit(1)
+                }
+            }
+            Text(module.hasScanned ? module.visible.count.formatted(.number.locale(BNFormat.locale)) : "—")
+                .font(.system(size: 26, weight: .bold)).monospacedDigit()
+                .foregroundStyle(.white)
             Text(module.scanning ? "Checking…" : (module.scanNotes.isEmpty ? "Available" : "Partial check"))
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.secondary)

@@ -16,7 +16,7 @@ final class HUDModule: NotchModule, ObservableObject {
     @AppStorage(prefKey("hud", "volumeHUD")) private var volumeHUD = true
 
     var hasNotchTab: Bool { mirrorNotifications && showNotificationsTab }
-    var preferredHeight: CGFloat { 190 }
+    var preferredHeight: CGFloat { 220 }
 
     private var device: AudioObjectID = 0
     private var deviceListener: AudioObjectPropertyListenerBlock?

@@ -98,12 +98,12 @@ struct SwitcherGrid: View {
         }
         .padding(7)
         .frame(width: Self.columnPitch - 8, height: Self.rowPitch - 8)
-        .background(selected ? Theme.accent.opacity(0.18) : Theme.card, in: RoundedRectangle(cornerRadius: 11))
+        .background(selected ? Theme.blue.opacity(0.28) : Theme.row, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 11)
-                .strokeBorder(selected ? Theme.accent : Theme.stroke, lineWidth: selected ? 2 : 1)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(selected ? Theme.blue : Color.clear, lineWidth: 1.5)
         }
-        .contentShape(RoundedRectangle(cornerRadius: 11))
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private func appIcon(_ window: SwitcherWindow, size: CGFloat) -> some View {

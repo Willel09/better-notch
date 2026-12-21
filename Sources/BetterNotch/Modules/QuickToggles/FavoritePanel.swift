@@ -88,7 +88,7 @@ private struct FavoritePanelContent: View {
         let actions = panel.ids.compactMap { id in available.first { $0.id == id } }
         VStack(spacing: 12) {
             HStack {
-                Text("Quick Panel").font(.headline)
+                Text("Quick Panel").font(.system(size: 14, weight: .bold))
                 Spacer()
                 NotchIconButton(symbol: "slider.horizontal.3", help: "Choose favorites") {
                     panel.dismiss()
@@ -106,12 +106,16 @@ private struct FavoritePanelContent: View {
                         action.perform()
                     } label: {
                         VStack(spacing: 6) {
-                            Image(systemName: action.symbol).font(.title3)
-                                .foregroundStyle(on == true ? Theme.accent : .white)
-                            Text(action.title).font(.caption).lineLimit(2).multilineTextAlignment(.center)
+                            Image(systemName: action.symbol)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(on == true ? Color.black : .white)
+                                .frame(width: 40, height: 40)
+                                .background(Circle().fill(on == true ? Color.white : Color.white.opacity(0.12)))
+                            Text(action.title).font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary)
+                                .lineLimit(2).multilineTextAlignment(.center)
                         }
                         .frame(maxWidth: .infinity, minHeight: 72)
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(action.title)

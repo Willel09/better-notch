@@ -333,7 +333,7 @@ private struct CleaningBlackView: View {
             NotchBar(value: state.progress, tint: .white.opacity(0.8), height: 4)
                  .frame(width: 240)
                  .accessibilityLabel("Escape hold")
-                 .accessibilityValue(state.progress.formatted(.percent.precision(.fractionLength(0))))
+                 .accessibilityValue(state.progress.bnPercent)
             if state.showDone {
                 Button("Done") { state.onDone() }
                     .buttonStyle(.bordered)
@@ -368,7 +368,7 @@ private struct CleaningPillView: View {
                 NotchBar(value: state.progress, height: 3)
                     .frame(width: 60)
                     .accessibilityLabel("Escape hold")
-                    .accessibilityValue(state.progress.formatted(.percent.precision(.fractionLength(0))))
+                    .accessibilityValue(state.progress.bnPercent)
             }
             Spacer(minLength: 0)
             if state.showDone {

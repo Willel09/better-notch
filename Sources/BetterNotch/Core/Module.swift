@@ -95,7 +95,7 @@ protocol NotchDropZoneProvider: NotchModule {
 @MainActor
 enum ModulePresets {
     static let essentials = ["dashboard", "media", "calendar", "weather", "shelf", "dropactions", "hud", "battery",
-                             "clipboard", "toggles", "timer", "system", "mixer"]
+                             "clipboard", "toggles", "timer", "system", "mixer", "liveactivities"]
     static let developerExtras = ["aiagents", "codehosting", "commandbar", "scratchpad", "utilities", "homebrew", "snippets"]
     static var developer: [String] { essentials + developerExtras }
     /// Modules that switch on hardware (camera light) are never part of "everything".

@@ -36,25 +36,17 @@ struct BrewTabView: View {
         } else if module.brewPath == nil {
             BrewMissingView(module: module)
         } else {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Picker("View", selection: $tab) {
-                        ForEach(BrewTab.allCases) { Text($0.rawValue).tag($0) }
+            VStack(alignment: .leading, spacing: 6) {
+                NotchHeader("Homebrew", subtitle: module.hasLoaded ? "\(module.outdated.count) outdated" : nil) {
+                    ForEach(BrewTab.allCases) { t in
+                        NotchChip(t.rawValue, selected: tab == t) { tab = t }
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 260)
-                    Spacer(minLength: 4)
+                } trailing: {
                     if tab == .outdated, !module.outdated.isEmpty {
-                        Button {
-                            confirmation = .upgradeAll
-                        } label: {
-                            Label("Upgrade all", systemImage: "arrow.up.circle")
-                        }
-                        .controlSize(.small)
-                        .disabled(changing)
+                        NotchPillButton(title: "Upgrade all", symbol: "arrow.up.circle") { confirmation = .upgradeAll }
+                            .disabled(changing)
                     }
-                    NotchIconButton(symbol: "arrow.clockwise", size: 26, help: "Check for updates") {
+                    NotchIconButton(symbol: "arrow.clockwise", size: 24, help: "Check for updates") {
                         module.refresh()
                     }
                     .disabled(changing)
@@ -76,7 +68,7 @@ struct BrewTabView: View {
                 }
 
                 ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 4) {
+                    LazyVStack(spacing: 0) {
                         rows
                     }
                 }
@@ -120,7 +112,7 @@ struct BrewTabView: View {
             }
             ForEach(module.installed) { package in
                 BrewRow(package: package, detail: detail(version: package.installedVersion, desc: package.desc)) {
-                    NotchIconButton(symbol: "trash", size: 24, help: "Uninstall \(package.name)", tint: .red) {
+                    NotchIconButton(symbol: "trash", size: 24, help: "Uninstall \(package.name)", tint: Theme.red) {
                         confirmation = .uninstall(package)
                     }
                     .disabled(changing)
@@ -133,9 +125,7 @@ struct BrewTabView: View {
             ForEach(module.outdated) { package in
                 BrewRow(package: package,
                         detail: "\(package.installedVersion ?? "?") → \(package.latestVersion ?? "?")") {
-                    Button("Upgrade") { confirmation = .upgrade(package) }
-                        .controlSize(.small)
-                        .buttonStyle(.borderedProminent)
+                    NotchPillButton(title: "Upgrade") { confirmation = .upgrade(package) }
                         .accessibilityLabel("Upgrade \(package.name)")
                         .disabled(changing)
                 }
@@ -151,12 +141,10 @@ struct BrewTabView: View {
             ForEach(module.results) { package in
                 BrewRow(package: package, detail: module.isInstalled(package) ? "Installed" : "Not installed") {
                     if module.isInstalled(package) {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.accent)
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.green)
                             .help("Installed")
                     } else {
-                        Button("Install") { module.install(package) }
-                            .controlSize(.small)
-                            .buttonStyle(.borderedProminent)
+                        NotchPillButton(title: "Install") { module.install(package) }
                             .accessibilityLabel("Install \(package.name)")
                             .disabled(changing || !module.hasLoaded)
                     }
@@ -222,9 +210,9 @@ private struct BrewRow<Actions: View>: View {
             Spacer(minLength: 6)
             actions
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(hovered ? Theme.cardHover : Theme.card))
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(hovered ? Theme.row : .clear))
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.divider).frame(height: 0.5) }
         .onHover { hovered = $0 }
     }
 }
@@ -241,7 +229,7 @@ private struct BrewStatusBar: View {
             }
             Text(message.isEmpty ? "Ready" : message)
                 .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(error != nil && module.queued == 0 ? Color.orange : Theme.secondary)
+                .foregroundStyle(error != nil && module.queued == 0 ? Theme.orange : Theme.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .help(message)
@@ -252,10 +240,8 @@ private struct BrewStatusBar: View {
                     .foregroundStyle(Theme.tertiary)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.card))
     }
 }
 
@@ -274,13 +260,10 @@ private struct BrewMissingView: View {
                 .foregroundStyle(Theme.secondary)
                 .multilineTextAlignment(.center)
             HStack(spacing: 8) {
-                Button("Open brew.sh") {
+                NotchPillButton(title: "Open brew.sh", prominent: false) {
                     if let url = URL(string: "https://brew.sh") { NSWorkspace.shared.open(url) }
                 }
-                .controlSize(.small)
-                Button("Check again") { module.refresh() }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
+                NotchPillButton(title: "Check again") { module.refresh() }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -289,16 +272,22 @@ private struct BrewMissingView: View {
 
 struct BrewWidgetView: View {
     @ObservedObject var module: HomebrewModule
+    @Environment(\.dashboardTitlesWidget) private var titled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Homebrew").font(.system(size: 11, weight: .semibold)).lineLimit(1)
+            if !titled {
+                HStack(spacing: 4) {
+                    Image(systemName: "shippingbox").font(.system(size: 9)).foregroundStyle(Theme.orange)
+                    Text("Homebrew").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary).lineLimit(1)
+                }
+            }
             if module.locating {
                 Text("Checking…").foregroundStyle(Theme.secondary)
             } else if module.brewPath == nil {
                 Text("Not installed").foregroundStyle(Theme.secondary)
             } else if let error = module.refreshError {
-                Text("Check failed").foregroundStyle(.orange).help(error)
+                Text("Check failed").foregroundStyle(Theme.orange).help(error)
             } else if !module.hasLoaded {
                 Text("Checking…").foregroundStyle(Theme.secondary)
             } else if module.outdated.isEmpty {
@@ -306,8 +295,8 @@ struct BrewWidgetView: View {
                 Text("\(module.installed.count) packages").foregroundStyle(Theme.secondary)
             } else {
                 Text("\(module.outdated.count)")
-                    .font(.system(size: 26, weight: .bold, design: .rounded))
-                    .foregroundStyle(Theme.accent)
+                    .font(.system(size: 26, weight: .bold)).monospacedDigit()
+                    .foregroundStyle(Theme.orange)
                 Text(module.outdated.count == 1 ? "update" : "updates")
                     .foregroundStyle(Theme.secondary)
             }

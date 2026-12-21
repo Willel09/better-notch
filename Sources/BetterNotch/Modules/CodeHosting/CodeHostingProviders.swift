@@ -82,8 +82,8 @@ enum CHAPI {
         guard let api = CHURL.githubAPI, let gql = CHURL.endpoint(api, "/graphql") else { throw CHError(message: "GitHub URL error.") }
         let query = """
         query($q: String!) { search(query: $q, type: ISSUE, first: 30) { nodes { ... on PullRequest {
-          id number title url createdAt isDraft reviewDecision author { login } repository { nameWithOwner }
-          commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }
+          id number title url createdAt isDraft reviewDecision additions deletions changedFiles author { login avatarUrl(size: 48) } repository { nameWithOwner }
+          commits(last: 1) { totalCount nodes { commit { statusCheckRollup { state } } } } } } } }
         """
         var queries = [("is:open is:pr review-requested:@me archived:false", false)]
         if cfg.includeMine { queries.append(("is:open is:pr author:@me archived:false", true)) }
@@ -104,10 +104,16 @@ enum CHAPI {
                 let repo = (n["repository"] as? [String: Any])?["nameWithOwner"] as? String ?? ""
                 guard cfg.passesFilter(repo) else { continue }
                 let ci = ((((n["commits"] as? [String: Any])?["nodes"] as? [[String: Any]])?.first?["commit"] as? [String: Any])?["statusCheckRollup"] as? [String: Any])?["state"] as? String ?? ""
-                out.append(PRItem(id: "gh-\(id)", provider: .github, repo: repo, ref: "#\(n["number"] as? Int ?? 0)",
+                var item = PRItem(id: "gh-\(id)", provider: .github, repo: repo, ref: "#\(n["number"] as? Int ?? 0)",
                                   title: n["title"] as? String ?? "", author: (n["author"] as? [String: Any])?["login"] as? String ?? "ghost",
                                   created: date(n["createdAt"]) ?? Date(), url: u, ci: ci, review: n["reviewDecision"] as? String ?? "",
-                                  draft: n["isDraft"] as? Bool ?? false, mine: mine))
+                                  draft: n["isDraft"] as? Bool ?? false, mine: mine)
+                item.avatarURL = CHURL.link((n["author"] as? [String: Any])?["avatarUrl"])
+                item.commits = (n["commits"] as? [String: Any])?["totalCount"] as? Int
+                item.additions = n["additions"] as? Int
+                item.deletions = n["deletions"] as? Int
+                item.changedFiles = n["changedFiles"] as? Int
+                out.append(item)
             }
         }
         return out
@@ -146,10 +152,11 @@ enum CHAPI {
                 case "mergeable": "MERGEABLE"
                 default: ""
                 }
-                let item = PRItem(id: "gl-\(gid)", provider: .gitlab, repo: repo, ref: "!\(iid)",
+                var item = PRItem(id: "gl-\(gid)", provider: .gitlab, repo: repo, ref: "!\(iid)",
                                   title: mr["title"] as? String ?? "", author: (mr["author"] as? [String: Any])?["username"] as? String ?? "",
                                   created: date(mr["created_at"]) ?? Date(), url: web, review: review,
                                   draft: (mr["draft"] as? Bool) ?? (mr["work_in_progress"] as? Bool) ?? false, mine: mine)
+                item.avatarURL = CHURL.link((mr["author"] as? [String: Any])?["avatar_url"])
                 if let pid = mr["project_id"] as? Int { numbers[item.id] = (pid, iid) }
                 out.append(item)
             }

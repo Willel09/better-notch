@@ -20,17 +20,19 @@ struct WatchWindowView: View {
                         Button(title(window)) { frame = nil; selected = window }
                     }
                 } label: {
-                    Text(label).lineLimit(1).truncationMode(.tail)
+                    NotchChip(label, symbol: "macwindow", chevron: true)
                 }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                 .disabled(windows.isEmpty)
                 .help(label)
-                NotchIconButton(symbol: "arrow.clockwise", help: "Refresh windows") { refresh += 1 }
+                NotchIconButton(symbol: "arrow.clockwise", size: 22, help: "Refresh windows") { refresh += 1 }
                     .accessibilityLabel("Refresh windows")
                     .disabled(loading)
-                if selected != nil { Button("Stop") { stop() } }
+                Spacer()
+                if selected != nil { NotchPillButton(title: "Stop", symbol: "stop.fill", prominent: false) { stop() } }
             }
             ZStack {
-                RoundedRectangle(cornerRadius: 12).fill(Theme.card)
+                RoundedRectangle(cornerRadius: 12).fill(Theme.row)
                 if let frame {
                     Image(decorative: frame, scale: 1).resizable().scaledToFit()
                         .accessibilityLabel("Window preview")

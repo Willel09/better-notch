@@ -181,7 +181,7 @@ final class ScreenTimeModule: NotchModule, ObservableObject {
     let id = "screentime", title = "Screen Time", symbol = "hourglass", category = ModuleCategory.productivity
     let summary = "See where your time goes by app and category. Data stays on your Mac."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 208
+    let preferredHeight: CGFloat = 236
 
     @AppStorage(prefKey("screentime", "excluded")) fileprivate var excluded = "" {
         didSet {
@@ -589,74 +589,75 @@ private struct ScreenTimePane: View {
         let report = module.report(for: period)
         let categories = module.categories(in: report)
         let apps = report.apps.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
-        VStack(spacing: 8) {
-            HStack {
-                Picker("Period", selection: $period) {
-                    ForEach(ScreenTimePeriod.allCases) { Text($0.rawValue).tag($0) }
+        VStack(spacing: 6) {
+            NotchHeader("Screen Time", subtitle: "\(screenTimeDuration(report.total)) · \(report.switches) app switches") {
+                EmptyView()
+            } trailing: {
+                ForEach(ScreenTimePeriod.allCases) { p in
+                    NotchChip(p.rawValue, selected: period == p) { period = p }
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 250)
-                Spacer()
-                Text("\(report.switches) app switches").foregroundStyle(Theme.secondary)
             }
-            HStack(spacing: 10) {
+            HStack(spacing: 0) {
                 ZStack {
-                    ScreenTimeDonut(values: categories, size: 108, thickness: 10)
-                    Text(screenTimeDuration(report.total)).font(.system(size: 16, weight: .semibold)).monospacedDigit()
+                    ScreenTimeDonut(values: categories, size: 104, thickness: 10)
+                    Text(screenTimeDuration(report.total)).font(.system(size: 16, weight: .bold)).monospacedDigit()
                         .accessibilityLabel("Recorded use: \(screenTimeDuration(report.total))")
                 }
-                NotchCard {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(ScreenTimeCategory.allCases) { category in
-                            HStack(spacing: 5) {
-                                Circle().fill(category.color).frame(width: 6, height: 6).accessibilityHidden(true)
-                                Text(category.title)
-                                Spacer(minLength: 3)
-                                Text(screenTimeDuration(categories[category, default: 0]))
-                                    .monospacedDigit().foregroundStyle(Theme.secondary)
-                            }
+                .padding(.trailing, 14)
+                NotchVDivider()
+                VStack(alignment: .leading, spacing: 4) {
+                    NotchLabel(text: "Categories")
+                    ForEach(ScreenTimeCategory.allCases) { category in
+                        HStack(spacing: 5) {
+                            Circle().fill(category.color).frame(width: 6, height: 6).accessibilityHidden(true)
+                            Text(category.title)
+                            Spacer(minLength: 3)
+                            Text(screenTimeDuration(categories[category, default: 0]))
+                                .monospacedDigit().foregroundStyle(Theme.secondary)
                         }
                     }
                 }
-                .frame(minWidth: 130, maxWidth: 166)
-                NotchCard {
-                    VStack(alignment: .leading, spacing: 4) {
-                        NotchLabel(text: "Top apps")
-                        if apps.isEmpty {
-                            Text(emptyMessage).foregroundStyle(Theme.secondary)
-                                .frame(maxHeight: .infinity, alignment: .center)
-                        }
-                        ForEach(apps.prefix(5), id: \.key) { app, time in
-                            let info = module.info(for: app)
-                            let tint = module.category(for: app).color
-                            HStack(spacing: 5) {
-                                Group {
-                                    if let icon = info.icon { Image(nsImage: icon).resizable() }
-                                    else { Image(systemName: "app") }
-                                }
-                                .frame(width: 14, height: 14).accessibilityHidden(true)
-                                 Text(info.name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                     .help(info.name)
-                                NotchBar(value: time / max(apps.first?.value ?? 0, 0.001), tint: tint)
-                                    .frame(width: 50).accessibilityHidden(true)
-                                Text(screenTimeDuration(time)).monospacedDigit().foregroundStyle(Theme.secondary)
-                                    .frame(width: 52, alignment: .trailing)
+                .frame(minWidth: 130, maxWidth: 170)
+                .padding(.horizontal, 12)
+                NotchVDivider()
+                VStack(alignment: .leading, spacing: 4) {
+                    NotchLabel(text: "Top apps")
+                    if apps.isEmpty {
+                        Text(emptyMessage).foregroundStyle(Theme.secondary)
+                            .frame(maxHeight: .infinity, alignment: .center)
+                    }
+                    ForEach(apps.prefix(5), id: \.key) { app, time in
+                        let info = module.info(for: app)
+                        let tint = module.category(for: app).color
+                        HStack(spacing: 6) {
+                            Group {
+                                if let icon = info.icon { Image(nsImage: icon).resizable() }
+                                else { Image(systemName: "app") }
                             }
+                            .frame(width: 14, height: 14).accessibilityHidden(true)
+                            Text(info.name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                .help(info.name)
+                            NotchBar(value: time / max(apps.first?.value ?? 0, 0.001), tint: tint)
+                                .frame(width: 50).accessibilityHidden(true)
+                            Text(screenTimeDuration(time)).monospacedDigit().foregroundStyle(Theme.secondary)
+                                .frame(width: 52, alignment: .trailing)
                         }
                     }
+                    Spacer(minLength: 0)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 12)
             }
             if let error = module.storageError {
                 HStack {
                     Label(error, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange).lineLimit(1).help(error)
-                    if !module.loaded { Button("Retry") { module.load() }.controlSize(.small).disabled(module.loading) }
+                        .foregroundStyle(Theme.orange).lineLimit(1).help(error)
+                    if !module.loaded { NotchPillButton(title: "Retry", prominent: false) { module.load() }.disabled(module.loading) }
                 }
             }
         }
         .font(.system(size: 11))
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 6)
     }
 
@@ -670,6 +671,7 @@ private struct ScreenTimePane: View {
 
 private struct ScreenTimeWidget: View {
     @ObservedObject var module: ScreenTimeModule
+    @Environment(\.dashboardTitlesWidget) private var titled
 
     var body: some View {
         let report = module.report(for: .today)
@@ -692,7 +694,7 @@ private struct ScreenTimeWidget: View {
     private func totals(_ report: ScreenTimeDay) -> some View {
         let value = module.loaded ? screenTimeDuration(report.total) : "—"
         return VStack(spacing: 3) {
-            Text("Screen Time").font(.system(size: 10)).foregroundStyle(Theme.secondary)
+            if !titled { Text("Screen Time").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary) }
             Text(value).font(.system(size: 13, weight: .semibold)).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.75)
                 .help(module.loaded ? "Today: \(value)" : module.loading ? "Loading" : "History unavailable")

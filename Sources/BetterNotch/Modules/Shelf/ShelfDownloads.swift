@@ -400,9 +400,9 @@ private struct ShelfDownloadChip: View {
     private var detail: String {
         switch entry.state {
         case .inProgress:
-            return ByteCountFormatter.string(fromByteCount: entry.bytes, countStyle: .file) + " so far"
+            return BNFormat.bytes(entry.bytes) + " so far"
         case .done:
-            return "Downloaded " + entry.date.formatted(.relative(presentation: .named))
+            return "Downloaded " + entry.date.formatted(.relative(presentation: .named).locale(BNFormat.locale))
         }
     }
 }

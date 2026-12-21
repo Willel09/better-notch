@@ -59,9 +59,9 @@ private enum WellbeingGoal: String, CaseIterable {
 
     var color: Color {
         switch self {
-        case .breaks: .green
-        case .water: .cyan
-        case .mindful: .purple
+        case .breaks: Theme.green
+        case .water: Theme.blue
+        case .mindful: Theme.purple
         }
     }
 }
@@ -83,7 +83,7 @@ final class WellbeingModule: NotchModule, ObservableObject {
     let id = "wellbeing", title = "Wellbeing", symbol = "heart.fill", category = ModuleCategory.productivity
     let summary = "Take breaks, stretch, wind down and follow your daily goals."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 226
+    let preferredHeight: CGFloat = 250
 
     @AppStorage(prefKey("wellbeing", "breakGoal")) fileprivate var breakGoal = 8 { didSet { objectWillChange.send() } }
     @AppStorage(prefKey("wellbeing", "waterGoal")) fileprivate var waterGoal = 8 { didSet { objectWillChange.send() } }
@@ -652,10 +652,21 @@ private struct WellbeingPane: View {
     @ObservedObject var module: WellbeingModule
     @ObservedObject private var overlay = NotchOverlay.shared
 
+    private var goalsMet: Int {
+        WellbeingGoal.allCases.filter { Int($0.progress(in: module.progress)) >= module.target(for: $0) }.count
+    }
+
     var body: some View {
-        HStack(spacing: 10) {
-            NotchCard {
-                VStack(spacing: 10) {
+        VStack(spacing: 6) {
+            NotchHeader("Health", subtitle: "\(goalsMet) of \(WellbeingGoal.allCases.count) goals") {
+                NotchChip("Today", symbol: "heart.fill", tint: Theme.green)
+            } trailing: {
+                NotchPillButton(title: "Stretch", symbol: "figure.flexibility", prominent: false) { module.startStretch() }
+                    .disabled(!module.canStartStretch || overlay.item != nil)
+                    .help("Four 20-second stretches")
+            }
+            HStack(spacing: 0) {
+                VStack(spacing: 8) {
                     HStack { NotchLabel(text: "Daily goals"); Spacer() }
                     HStack(spacing: 4) {
                         ForEach(WellbeingGoal.allCases, id: \.self) { goal($0) }
@@ -663,35 +674,35 @@ private struct WellbeingPane: View {
                     Spacer(minLength: 0)
                     HStack(spacing: 5) {
                         Label("Water", systemImage: "drop.fill")
-                            .foregroundStyle(.cyan).lineLimit(1).help("Glasses of water")
+                            .foregroundStyle(Theme.blue).lineLimit(1).help("Glasses of water")
                         Spacer(minLength: 0)
-                        NotchIconButton(symbol: "minus", size: 23, help: "Remove a glass") { module.addWater(-1) }
+                        NotchIconButton(symbol: "minus", size: 22, help: "Remove a glass") { module.addWater(-1) }
                             .accessibilityLabel("Remove a glass of water")
                             .disabled(module.progress.water == 0)
-                        NotchIconButton(symbol: "plus", size: 23, help: "Add a glass") { module.addWater(1) }
+                        NotchIconButton(symbol: "plus", size: 22, help: "Add a glass") { module.addWater(1) }
                             .accessibilityLabel("Add a glass of water")
                     }
                 }
-            }
-            WellbeingHistory(module: module)
-                .frame(minWidth: 190)
-            NotchCard {
+                .padding(.trailing, 12)
+                NotchVDivider()
+                WellbeingHistory(module: module)
+                    .frame(minWidth: 190)
+                    .padding(.horizontal, 12)
+                NotchVDivider()
                 VStack(spacing: 6) {
                     HStack { NotchLabel(text: "Box breathing"); Spacer() }
                     WellbeingBreathing(start: module.breathStart)
                         .frame(maxHeight: .infinity)
-                    Button(module.breathStart == nil ? "Start breathing" : "Finish") { module.toggleBreathing() }
-                        .controlSize(.small)
+                    NotchPillButton(title: module.breathStart == nil ? "Start breathing" : "Finish",
+                                    symbol: module.breathStart == nil ? "wind" : "stop.fill") { module.toggleBreathing() }
                         .disabled(module.breathStart == nil && module.reminder != nil)
-                    Button("Guided stretch") { module.startStretch() }
-                        .controlSize(.small)
-                        .help("Four 20-second stretches")
-                        .disabled(!module.canStartStretch || overlay.item != nil)
                 }
+                .frame(minWidth: 130)
+                .padding(.leading, 12)
             }
         }
         .font(.system(size: 11))
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 6)
         .onDisappear { module.stopBreathing() }
     }
@@ -725,7 +736,7 @@ private struct WellbeingHistory: View {
 
     var body: some View {
         let days = module.recentDays
-        NotchCard {
+        Group {
             VStack(alignment: .leading, spacing: 10) {
                 NotchLabel(text: "Last 7 days")
                 Grid(alignment: .center, horizontalSpacing: 4, verticalSpacing: 6) {
@@ -733,12 +744,12 @@ private struct WellbeingHistory: View {
                         Color.clear.frame(width: 16, height: 1)
                         ForEach(days, id: \.date) { day in
                             let isToday = Calendar.current.isDateInToday(day.date)
-                            Text(day.date.formatted(.dateTime.weekday(.narrow)))
+                            Text(day.date.bnFormatted(.dateTime.weekday(.narrow)))
                                 .fontWeight(isToday ? .bold : .regular)
                                 .foregroundStyle(isToday ? .white : Theme.secondary)
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity)
-                                .help(day.date.formatted(date: .complete, time: .omitted))
+                                .help(day.date.bnFormatted(date: .complete, time: .omitted))
                         }
                     }
                     ForEach(WellbeingGoal.allCases, id: \.self) { goal in
@@ -754,14 +765,14 @@ private struct WellbeingHistory: View {
                                     .foregroundStyle(value > 0 ? goal.color : Theme.secondary)
                                     .lineLimit(1).fixedSize()
                                     .frame(maxWidth: .infinity)
-                                    .help("\(day.date.formatted(date: .abbreviated, time: .omitted)): \(value) \(goal.historyLabel.lowercased())")
+                                    .help("\(day.date.bnFormatted(date: .abbreviated, time: .omitted)): \(value) \(goal.historyLabel.lowercased())")
                             }
                         }
                     }
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Last 7 days")
-                .accessibilityValue(days.map { "\($0.date.formatted(date: .abbreviated, time: .omitted)): \(daySummary($0.totals))" }.joined(separator: "; "))
+                .accessibilityValue(days.map { "\($0.date.bnFormatted(date: .abbreviated, time: .omitted)): \(daySummary($0.totals))" }.joined(separator: "; "))
                 .font(.system(size: 10))
             }
             .monospacedDigit()
@@ -811,17 +822,23 @@ private struct WellbeingBreathing: View {
 
 private struct WellbeingWidget: View {
     @ObservedObject var module: WellbeingModule
+    @Environment(\.dashboardTitlesWidget) private var titled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            NotchLabel(text: "Wellbeing")
-            ZStack {
-                WellbeingRing(progress: Double(module.progress.breaks) / Double(max(1, module.breakGoal)), color: .green, size: 56)
-                WellbeingRing(progress: Double(module.progress.water) / Double(max(1, module.waterGoal)), color: .cyan, size: 42)
-                WellbeingRing(progress: module.progress.mindfulSeconds / (60 * Double(max(1, module.mindfulGoal))), color: .purple, size: 28)
-                Image(systemName: "heart.fill").font(.system(size: 9)).foregroundStyle(Theme.secondary)
+            if !titled {
+                HStack(spacing: 4) {
+                    Image(systemName: "heart.fill").font(.system(size: 9)).foregroundStyle(Theme.green)
+                    Text("Health").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary)
+                    Spacer(minLength: 0)
+                }
             }
-            .frame(maxWidth: .infinity)
+            ZStack {
+                WellbeingRing(progress: Double(module.progress.breaks) / Double(max(1, module.breakGoal)), color: Theme.green, size: 56)
+                WellbeingRing(progress: Double(module.progress.water) / Double(max(1, module.waterGoal)), color: Theme.blue, size: 42)
+                WellbeingRing(progress: module.progress.mindfulSeconds / (60 * Double(max(1, module.mindfulGoal))), color: Theme.purple, size: 28)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Wellbeing")

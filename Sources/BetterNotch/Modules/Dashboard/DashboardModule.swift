@@ -1,4 +1,5 @@
 import AppKit
+import EventKit
 import SwiftUI
 
 /// Home tab: four widget slots, named profiles that switch by schedule or Focus,
@@ -13,17 +14,23 @@ final class DashboardModule: NotchModule, ObservableObject {
     let title = "Dashboard"
     let symbol = "square.grid.2x2.fill"
     let category = ModuleCategory.notch
-    let summary = "Four widget slots with profiles, schedules, a launcher and Shortcuts."
+    let summary = "Widget rows with profiles, schedules, a launcher, Shortcuts, a calculator and day progress."
     let hasNotchTab = true
     var preferredHeight: CGFloat {
+        // Header row (title, profile chip, buttons) + one or two widget rows split by a hairline.
         let rows = CGFloat(active.rows)
         let row: CGFloat = compact ? 92 : 112
-        return min(260, (showHeaderBar ? 26 : 0) + rows * row + (rows - 1) * 8)
+        return min(260, 30 + rows * row + (rows - 1) * 9)
     }
 
     @AppStorage(prefKey("dashboard", "compact")) var compact = false { didSet { relayout() } }
     @AppStorage(prefKey("dashboard", "showHeaderBar")) var showHeaderBar = true { didSet { relayout() } }
     @AppStorage(prefKey("dashboard", "announceSwitch")) var announceSwitch = true
+    /// Title row (icon + name) above widgets that other features provide.
+    @AppStorage(prefKey("dashboard", "widgetTitles")) var widgetTitles = true { didSet { objectWillChange.send() } }
+    /// Working hours for the Day progress card, minutes after midnight.
+    @AppStorage(prefKey("dashboard", "workStart")) var workStart = 9 * 60 { didSet { objectWillChange.send() } }
+    @AppStorage(prefKey("dashboard", "workEnd")) var workEnd = 18 * 60 { didSet { objectWillChange.send() } }
     /// "flat" = widgets on black separated by hairlines, "cards" = rounded cards.
     @AppStorage(prefKey("dashboard", "style")) var styleRaw = "flat" { didSet { objectWillChange.send() } }
     var flat: Bool { styleRaw == "flat" }
@@ -52,6 +59,7 @@ final class DashboardModule: NotchModule, ObservableObject {
     private var manualUntil: Date? { didSet { UserDefaults.standard.set(manualUntil, forKey: prefKey("dashboard", "manualUntil")) } }
     private var timer: Timer?
     private var started = false
+    private var calendarObserver: NSObjectProtocol?
 
     init() {
         loadConfig()
@@ -72,6 +80,9 @@ final class DashboardModule: NotchModule, ObservableObject {
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
+        calendarObserver = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { DashAgenda.shared.refresh(force: true) }
+        }
         tick()
     }
 
@@ -79,6 +90,8 @@ final class DashboardModule: NotchModule, ObservableObject {
         started = false
         timer?.invalidate()
         timer = nil
+        if let o = calendarObserver { NotificationCenter.default.removeObserver(o) }
+        calendarObserver = nil
         LiveActivityCenter.shared.remove("dashboard.profile")
         LiveActivityCenter.shared.remove("dashboard.shortcut")
     }
@@ -103,8 +116,8 @@ final class DashboardModule: NotchModule, ObservableObject {
             var slots = legacy.prefix(Self.slotCount).map { DashSlot(kind: .module, ref: $0) }
             while slots.count < Self.maxSlots { slots.append(DashSlot()) }
             var work = DashProfile(name: "Work", symbol: "briefcase.fill", rows: 2)
-            work.slots = [DashSlot(), DashSlot(), DashSlot(), DashSlot(kind: .clock),
-                          DashSlot(kind: .launcher, ref: launchers[0].id, wide: true), DashSlot(kind: .actions), DashSlot()]
+            work.slots = [DashSlot(kind: .clock), DashSlot(), DashSlot(), DashSlot(kind: .progress),
+                          DashSlot(kind: .launcher, ref: launchers[0].id, wide: true), DashSlot(kind: .calculator), DashSlot(kind: .quote)]
             work.slots.append(DashSlot())
             profiles = [DashProfile(name: "Home", symbol: "house.fill", slots: slots), work]
         }
@@ -116,6 +129,7 @@ final class DashboardModule: NotchModule, ObservableObject {
     var active: DashProfile { profiles.first { $0.id == activeID } ?? profiles.first ?? DashProfile(name: "Home") }
 
     private func tick() {
+        DashAgenda.shared.refresh()
         guard useFocus, !focusRules.isEmpty else {
             if activeFocus != nil { activeFocus = nil }
             evaluate()

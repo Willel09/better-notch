@@ -291,11 +291,14 @@ final class SwitcherModule: NotchModule, ObservableObject {
         panel.appearance = NSAppearance(named: .darkAqua)
 
         let background = NSVisualEffectView(frame: CGRect(origin: .zero, size: frame.size))
-        background.material = .hudWindow
+        background.material = .underWindowBackground
         background.blendingMode = .behindWindow
         background.state = .active
         background.wantsLayer = true
-        background.layer?.cornerRadius = 18
+        background.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.72).cgColor
+        background.layer?.borderWidth = 0.5
+        background.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        background.layer?.cornerRadius = 22
         background.layer?.masksToBounds = true
         let host = NSHostingView(rootView: SwitcherGrid(module: self, columns: columns))
         host.frame = background.bounds

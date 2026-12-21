@@ -534,7 +534,7 @@ private struct DockToolsPreview: View {
                                 }
                             }
                             .padding(.horizontal, 4)
-                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 8))
+                            .background(Theme.row, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
                     }
                 }
@@ -544,7 +544,9 @@ private struct DockToolsPreview: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .font(.system(size: 12))
         .foregroundStyle(.white)
-        .background(.black, in: RoundedRectangle(cornerRadius: 14))
+        .background(LinearGradient(colors: [.black, Color.black.opacity(0.88)], startPoint: .top, endPoint: .bottom),
+                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.1), lineWidth: 0.5))
         .preferredColorScheme(.dark)
     }
 

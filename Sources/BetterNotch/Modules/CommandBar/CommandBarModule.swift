@@ -628,7 +628,7 @@ private struct CommandBarView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 13) {
-                Image(systemName: "magnifyingglass").foregroundStyle(Theme.accent)
+                Image(systemName: "magnifyingglass").foregroundStyle(Theme.blue)
                 TextField("Search apps, files, windows, menus…", text: $module.query)
                     .textFieldStyle(.plain)
                     .focused($searchFocused)
@@ -666,7 +666,7 @@ private struct CommandBarView: View {
                                             Text(glyph).font(.system(size: 17)).frame(width: 19)
                                         } else {
                                             Image(systemName: result.symbol)
-                                                .foregroundStyle(selected ? Theme.accent : Theme.secondary)
+                                                .foregroundStyle(selected ? Theme.blue : Theme.secondary)
                                                 .frame(width: 19)
                                         }
                                         Text(result.title).lineLimit(1).truncationMode(.middle)
@@ -677,7 +677,7 @@ private struct CommandBarView: View {
                                                 .font(.system(size: 10, weight: .semibold))
                                                 .foregroundStyle(on ? Color.black : Theme.secondary)
                                                 .padding(.horizontal, 6).padding(.vertical, 2)
-                                                .background(Capsule().fill(on ? Theme.accent : Theme.card))
+                                                .background(Capsule().fill(on ? Theme.green : Theme.card))
                                         }
                                         Text(result.source).font(.system(size: 11)).lineLimit(1).truncationMode(.head)
                                             .foregroundStyle(Theme.secondary)
@@ -685,8 +685,8 @@ private struct CommandBarView: View {
                                     .font(.system(size: 13, weight: .medium))
                                     .padding(.horizontal, 11)
                                     .frame(height: 38)
-                                    .background(selected ? Theme.cardHover : (hovered == result.id ? Theme.card : .clear),
-                                                in: RoundedRectangle(cornerRadius: 7))
+                                    .background(selected ? Theme.blue.opacity(0.28) : (hovered == result.id ? Theme.rowHover : .clear),
+                                                in: RoundedRectangle(cornerRadius: Theme.rowRadius, style: .continuous))
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)

@@ -39,8 +39,24 @@ struct SystemSample {
         let cpu: Double
     }
 
+    struct Swap {
+        let used: Int64
+        let total: Int64
+    }
+
+    struct DiskIO {
+        let read: Double   // bytes/s
+        let write: Double
+    }
+
     var time: TimeInterval = 0
     var cpu: Double?
+    var cpuUser: Double?
+    var cpuSystem: Double?
+    var cores: [Double] = []
+    var load1: Double?
+    var swap: Swap?
+    var diskIO: DiskIO?
     var memory: Memory?
     var disk: Disk?
     var network: Network?
@@ -72,9 +88,53 @@ final class SystemSampler: @unchecked Sendable {
             processSampleTime = now
             processes = topProcesses()
         }
-        return SystemSample(time: now, cpu: cpuUsage(), memory: memoryUsage(), disk: diskUsage(),
-                            network: networkUsage(at: now), battery: batteryStatus(at: now),
-                            processes: showProcesses ? processes : [])
+        var result = SystemSample(time: now, cpu: cpuUsage(), memory: memoryUsage(), disk: diskUsage(),
+                                  network: networkUsage(at: now), battery: batteryStatus(at: now),
+                                  processes: showProcesses ? processes : [])
+        result.cpuUser = lastUser
+        result.cpuSystem = lastSystem
+        result.cores = lastCores
+        var load = [Double](repeating: 0, count: 3)
+        result.load1 = getloadavg(&load, 3) > 0 ? load[0] : nil
+        result.swap = swapUsage()
+        result.diskIO = diskIOUsage(at: now)
+        return result
+    }
+
+    private var lastUser: Double?
+    private var lastSystem: Double?
+    private var lastCores: [Double] = []
+    private var previousIO: (read: UInt64, write: UInt64)?
+    private var previousIOTime: TimeInterval?
+
+    private func swapUsage() -> SystemSample.Swap? {
+        var usage = xsw_usage()
+        var size = MemoryLayout<xsw_usage>.size
+        guard sysctlbyname("vm.swapusage", &usage, &size, nil, 0) == 0 else { return nil }
+        return .init(used: Int64(usage.xsu_used), total: Int64(usage.xsu_total))
+    }
+
+    private func diskIOUsage(at time: TimeInterval) -> SystemSample.DiskIO? {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+        var read: UInt64 = 0
+        var write: UInt64 = 0
+        var found = false
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            guard let raw = IORegistryEntryCreateCFProperty(service, "Statistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue(),
+                  let stats = raw as? [String: Any] else { continue }
+            found = true
+            read += (stats["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
+            write += (stats["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
+        }
+        guard found else { return nil }
+        defer { previousIO = (read, write); previousIOTime = time }
+        guard let previousIO, let previousIOTime, time - previousIOTime >= 0.1,
+              read >= previousIO.read, write >= previousIO.write else { return nil }
+        let dt = time - previousIOTime
+        return .init(read: Double(read - previousIO.read) / dt, write: Double(write - previousIO.write) / dt)
     }
 
     private func cpuUsage() -> Double? {
@@ -100,11 +160,25 @@ final class SystemSampler: @unchecked Sendable {
         guard let previous, previous.count == ticks.count, ticks.count == Int(cpuCount) * states else { return nil }
         var total: UInt64 = 0
         var idle: UInt64 = 0
+        var user: UInt64 = 0
+        var system: UInt64 = 0
+        var perCoreTotal = [UInt64](repeating: 0, count: Int(cpuCount))
+        var perCoreIdle = [UInt64](repeating: 0, count: Int(cpuCount))
         for index in ticks.indices {
             let delta = UInt64(ticks[index] &- previous[index])
             total += delta
-            if index % states == Int(CPU_STATE_IDLE) { idle += delta }
+            let core = index / states
+            perCoreTotal[core] += delta
+            switch index % states {
+            case Int(CPU_STATE_IDLE): idle += delta; perCoreIdle[core] += delta
+            case Int(CPU_STATE_USER), Int(CPU_STATE_NICE): user += delta
+            case Int(CPU_STATE_SYSTEM): system += delta
+            default: break
+            }
         }
+        lastCores = (0..<Int(cpuCount)).map { perCoreTotal[$0] > 0 ? Double(perCoreTotal[$0] - perCoreIdle[$0]) / Double(perCoreTotal[$0]) : 0 }
+        lastUser = total > 0 ? Double(user) / Double(total) : nil
+        lastSystem = total > 0 ? Double(system) / Double(total) : nil
         return total > 0 ? Double(total - idle) / Double(total) : nil
     }
 

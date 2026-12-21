@@ -4,7 +4,7 @@ import SwiftUI
 // MARK: - Slots & profiles
 
 enum DashSlotKind: String, Codable, CaseIterable, Identifiable {
-    case auto, module, launcher, actions, quote, clock, empty
+    case auto, module, launcher, actions, quote, clock, progress, calculator, empty
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -13,7 +13,9 @@ enum DashSlotKind: String, Codable, CaseIterable, Identifiable {
         case .launcher: "Launcher"
         case .actions: "Shortcuts"
         case .quote: "Quote"
-        case .clock: "Clock & progress"
+        case .clock: "Date & clock"
+        case .progress: "Day progress"
+        case .calculator: "Calculator"
         case .empty: "Empty"
         }
     }
@@ -25,6 +27,8 @@ enum DashSlotKind: String, Codable, CaseIterable, Identifiable {
         case .actions: "bolt.fill"
         case .quote: "quote.opening"
         case .clock: "clock.fill"
+        case .progress: "sun.horizon.fill"
+        case .calculator: "plus.forwardslash.minus"
         case .empty: "square.dashed"
         }
     }
@@ -62,6 +66,21 @@ struct DashProfile: Codable, Identifiable, Hashable {
         hideHeaders = try c.decodeIfPresent(Bool.self, forKey: .hideHeaders) ?? false
         rows = min(2, max(1, try c.decodeIfPresent(Int.self, forKey: .rows) ?? 1))
         while slots.count < DashboardModule.maxSlots { slots.append(DashSlot()) }
+    }
+
+    /// Accent used for the profile's icon in the header chip and the profile bar.
+    var tint: Color { DashProfile.tint(for: symbol) }
+
+    static func tint(for symbol: String) -> Color {
+        let s = symbol.lowercased()
+        if s.contains("briefcase") || s.contains("building") { return Theme.orange }
+        if s.contains("moon") || s.contains("leaf") || s.contains("brain") || s.contains("figure") { return Theme.green }
+        if s.contains("person") || s.contains("heart") { return Theme.purple }
+        if s.contains("chevron.left.forwardslash") || s.contains("terminal") || s.contains("hammer") || s.contains("laptop") { return Theme.blue }
+        if s.contains("house") { return Theme.blue }
+        if s.contains("gamecontroller") || s.contains("flame") { return Theme.red }
+        let palette = [Theme.blue, Theme.orange, Theme.green, Theme.purple, Theme.yellow]
+        return palette[abs(s.unicodeScalars.reduce(0) { $0 &+ Int($1.value) }) % palette.count]
     }
 
     /// Slots that are actually shown (not counting empties).

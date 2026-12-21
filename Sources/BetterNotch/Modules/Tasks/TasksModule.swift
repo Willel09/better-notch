@@ -3,7 +3,7 @@ import SwiftUI
 
 fileprivate struct TasksItem: Identifiable, Codable, Sendable {
     let id: String
-    let title: String
+    var title: String
     var due: DateComponents? = nil
     var completed = false
     var deletedAt: Date? = nil
@@ -39,7 +39,7 @@ final class TasksModule: NotchModule, ObservableObject {
     let category = ModuleCategory.productivity
     let summary = "Quick to-dos in the notch, synced with macOS Reminders."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 226
+    let preferredHeight: CGFloat = 254
     var permissions: [PermissionKind] { listID.isEmpty ? [] : [.reminders] }
 
     @AppStorage(prefKey("tasks", "reminderList")) fileprivate var listID = "" {
@@ -55,6 +55,7 @@ final class TasksModule: NotchModule, ObservableObject {
     @Published fileprivate private(set) var ready = false
     @Published fileprivate private(set) var error: String?
     @Published fileprivate private(set) var composeRequest = 0
+    fileprivate var handledComposeRequest = 0
     @Published private var saved: [TasksItem] = []
     @Published private var reminderItems: [TasksItem] = []
     private var recentlyCompleted: Set<String> = []
@@ -265,6 +266,30 @@ final class TasksModule: NotchModule, ObservableObject {
         }
     }
 
+    /// Completes an open task by id (used by the Focus Timer's "Mark done").
+    func markDone(taskID: String) {
+        if let item = items.first(where: { $0.id == taskID && !$0.completed }) { toggle(item) }
+    }
+
+    fileprivate func rename(_ item: TasksItem, to newTitle: String) {
+        let newTitle = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newTitle.isEmpty, newTitle != item.title else { return }
+        run {
+            if let listID = item.reminderList {
+                let store = Permissions.eventStore
+                try await Task.detached(priority: .userInitiated) {
+                    let reminder = try Self.reminder(item.id, listID: listID, store: store)
+                    reminder.title = newTitle
+                    try store.save(reminder, commit: true)
+                }.value
+            } else if let index = self.saved.firstIndex(where: { $0.id == item.id }) {
+                var updated = self.saved
+                updated[index].title = newTitle
+                try await self.save(updated)
+            }
+        }
+    }
+
     fileprivate func delete(_ item: TasksItem) {
         run {
             let previous = self.saved
@@ -368,69 +393,217 @@ private enum TasksReminderError: LocalizedError {
     }
 }
 
+private enum TasksScope: String, CaseIterable {
+    case all = "All", active = "Active", done = "Done", trash = "Trash"
+    var symbol: String {
+        switch self {
+        case .all: "tray.full"
+        case .active: "circle"
+        case .done: "checkmark.circle"
+        case .trash: "trash"
+        }
+    }
+}
+
+private enum TasksDueFilter: String, CaseIterable {
+    case day = "Day", overdue = "Overdue", upcoming = "Upcoming", noDate = "No date", all = "All"
+}
+
 private struct TasksNotchView: View {
     @ObservedObject var module: TasksModule
+    @State private var scope = TasksScope.active
+    @State private var filter = TasksDueFilter.all
+    @State private var search = ""
+    @State private var searching = false
+    @State private var adding = false
     @State private var draft = ""
     @State private var dueDate = Date()
     @State private var hasDueDate = false
     @State private var showDatePicker = false
-    @State private var showTrash = false
+    @State private var editingID: String?
+    @State private var editText = ""
     @FocusState private var composerFocused: Bool
+    @FocusState private var searchFocused: Bool
+    @FocusState private var editFocused: Bool
 
     private var editable: Bool { module.ready && (module.listID.isEmpty || module.list?.allowsContentModifications == true) }
+    private var cal: Calendar { Calendar.autoupdatingCurrent }
 
     var body: some View {
-        NotchCard {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack {
-                    Text(showTrash ? "Trash" : module.list?.title ?? "Tasks").fontWeight(.semibold)
-                    Spacer()
-                    Button(showTrash ? "Back to tasks" : "Trash") { showTrash.toggle() }
-                        .controlSize(.small)
-                }
-                if let error = module.error {
-                    Text(error).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(2).help(error)
-                    if !module.ready { Button("Retry loading tasks") { module.load() }.controlSize(.small) }
-                }
-                if showTrash {
-                    Text("Deleted tasks are kept for 7 days.").foregroundStyle(Theme.secondary)
-                    taskList(module.trash, empty: "Trash is empty.")
-                } else if !module.listID.isEmpty && !module.hasReminderAccess {
-                    EventKitAccessView(type: .reminder) { module.accessChanged() }
-                } else if !module.listID.isEmpty && module.list == nil {
-                    Text("Choose an available Reminders list in Tasks settings.").foregroundStyle(Theme.secondary)
-                } else {
-                    composer
-                    Divider()
-                    taskList(module.items, empty: module.ready ? "No tasks yet." : "Loading tasks…")
+        VStack(alignment: .leading, spacing: 8) {
+            header
+            if let error = module.error {
+                HStack(spacing: 8) {
+                    Text(error).font(.system(size: 10)).foregroundStyle(Theme.orange).lineLimit(2).help(error)
+                    if !module.ready { NotchChip("Retry") { module.load() } }
                 }
             }
+            if !module.listID.isEmpty && !module.hasReminderAccess {
+                EventKitAccessView(type: .reminder) { module.accessChanged() }
+            } else if !module.listID.isEmpty && module.list == nil {
+                Text("Choose an available Reminders list in Tasks settings.").foregroundStyle(Theme.secondary)
+                    .font(.system(size: 11))
+            } else {
+                HStack(alignment: .top, spacing: 10) {
+                    sidebar.frame(width: 92)
+                    NotchVDivider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        if adding && scope != .trash { composer }
+                        if scope == .trash {
+                            Text("Deleted tasks are kept for 7 days.").font(.system(size: 9)).foregroundStyle(Theme.secondary)
+                        } else {
+                            filterChips
+                        }
+                        taskList
+                    }
+                }
+                .frame(maxHeight: .infinity, alignment: .top)
+            }
         }
-        .font(.system(size: 12))
-        .onAppear { if module.composeRequest > 0 { composerFocused = true } }
+        .font(.system(size: 11))
+        .onAppear {
+            if module.composeRequest > module.handledComposeRequest {
+                module.handledComposeRequest = module.composeRequest
+                startAdding()
+            }
+        }
         .onChange(of: module.composeRequest) {
-            showTrash = false
-            composerFocused = true
+            module.handledComposeRequest = module.composeRequest
+            scope = scope == .trash ? .active : scope
+            startAdding()
         }
     }
 
-    private var composer: some View {
-        HStack(spacing: 7) {
-            TextField("Add a task", text: $draft)
-                .textFieldStyle(.roundedBorder)
-                .focused($composerFocused)
-                .onSubmit(add)
-            Button {
-                showDatePicker.toggle()
-            } label: {
-                if hasDueDate {
-                    Text(dueDate.formatted(.dateTime.month(.abbreviated).day()))
-                } else {
-                    Label("Due date", systemImage: "calendar").labelStyle(.iconOnly)
+    // MARK: Header
+
+    private var activeCount: Int { module.items.filter { !$0.completed }.count }
+
+    private var header: some View {
+        NotchHeader("Todo List", subtitle: "\(activeCount) active task\(activeCount == 1 ? "" : "s")") {
+            if let list = module.list { NotchChip(list.title, symbol: "list.bullet") }
+        } trailing: {
+            if searching {
+                HStack(spacing: 4) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 9)).foregroundStyle(Theme.secondary)
+                    TextField("Search tasks", text: $search).textFieldStyle(.plain).font(.system(size: 10))
+                        .focused($searchFocused).frame(width: 120)
+                        .accessibilityLabel("Search tasks")
+                }
+                .padding(.horizontal, 8).frame(height: 22)
+                .background(Capsule().fill(Theme.card))
+            }
+            NotchIconButton(symbol: "magnifyingglass", size: 22, help: "Search", tint: searching ? Theme.blue : .white) {
+                searching.toggle()
+                if searching { searchFocused = true } else { search = "" }
+            }
+            NotchIconButton(symbol: "plus", size: 22, help: "Add task", tint: adding ? Theme.blue : .white) {
+                if adding { adding = false } else { startAdding() }
+            }
+            .disabled(!editable || module.busy)
+        }
+    }
+
+    private func startAdding() {
+        if scope == .trash { scope = .active }
+        adding = true
+        composerFocused = true
+    }
+
+    // MARK: Sidebar
+
+    private func count(_ scope: TasksScope) -> Int {
+        switch scope {
+        case .all: module.items.count
+        case .active: activeCount
+        case .done: module.items.filter(\.completed).count
+        case .trash: module.trash.count
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(TasksScope.allCases, id: \.self) { item in
+                Button { scope = item } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: item.symbol).font(.system(size: 12)).frame(width: 16)
+                            .foregroundStyle(scope == item ? Theme.blue : Theme.secondary)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(item.rawValue).font(.system(size: 11, weight: .bold))
+                            Text("\(count(item)) items").font(.system(size: 8)).foregroundStyle(Theme.secondary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(scope == item ? Theme.card : .clear))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(item.rawValue), \(count(item)) items")
+                .accessibilityAddTraits(scope == item ? .isSelected : [])
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    // MARK: Filters
+
+    private func scoped() -> [TasksItem] {
+        switch scope {
+        case .all: module.items
+        case .active: module.items.filter { !$0.completed }
+        case .done: module.items.filter(\.completed)
+        case .trash: module.trash
+        }
+    }
+
+    private func matches(_ item: TasksItem, _ filter: TasksDueFilter) -> Bool {
+        let startOfToday = cal.startOfDay(for: Date())
+        let due = item.dueDate
+        switch filter {
+        case .all: return true
+        case .noDate: return due == nil
+        case .day: return due.map { cal.isDateInToday($0) } ?? false
+        case .overdue: return due.map { $0 < startOfToday && !item.completed } ?? false
+        case .upcoming:
+            guard let due, let tomorrow = cal.date(byAdding: .day, value: 1, to: startOfToday) else { return false }
+            return due >= tomorrow
+        }
+    }
+
+    private var filterChips: some View {
+        let base = scoped()
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                ForEach(TasksDueFilter.allCases, id: \.self) { value in
+                    let n = base.filter { matches($0, value) }.count
+                    NotchChip(n > 0 || value == .all ? "\(value.rawValue) \(n)" : value.rawValue, selected: filter == value) {
+                        filter = value
+                    }
                 }
             }
-            .help("Set a due date")
-            .accessibilityLabel("Set a due date")
+        }
+    }
+
+    private var visible: [TasksItem] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return scoped().filter { scope == .trash || matches($0, filter) }
+            .filter { query.isEmpty || $0.title.localizedStandardContains(query) }
+    }
+
+    // MARK: Composer
+
+    private var composer: some View {
+        HStack(spacing: 6) {
+            TextField("Add a task", text: $draft)
+                .textFieldStyle(.plain).font(.system(size: 11))
+                .padding(.horizontal, 10).frame(height: 24)
+                .background(Capsule().fill(Theme.card))
+                .focused($composerFocused)
+                .onSubmit(add)
+            NotchChip(hasDueDate ? dueDate.bnFormatted(.dateTime.month(.abbreviated).day()) : "Due date", symbol: "calendar") {
+                showDatePicker.toggle()
+            }
             .popover(isPresented: $showDatePicker) {
                 VStack(alignment: .leading, spacing: 10) {
                     DatePicker("Due date", selection: $dueDate, displayedComponents: .date)
@@ -445,9 +618,9 @@ private struct TasksNotchView: View {
                 .padding()
                 .frame(width: 235)
             }
-            Button("Add", action: add).disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            NotchPillButton(title: "Add", action: add)
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        .controlSize(.small)
         .disabled(!editable || module.busy)
     }
 
@@ -459,55 +632,92 @@ private struct TasksNotchView: View {
         }
     }
 
-    private func taskList(_ items: [TasksItem], empty: String) -> some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 5) {
-                if items.isEmpty { Text(empty).foregroundStyle(Theme.secondary) }
-                ForEach(items) { item in
-                    HStack(spacing: 8) {
-                        if !showTrash {
-                            NotchIconButton(symbol: item.completed ? "checkmark.circle.fill" : "circle",
-                                            size: 23, help: item.completed ? "Mark incomplete" : "Complete",
-                                            tint: item.completed ? Theme.accent : .white) { module.toggle(item) }
-                            .accessibilityLabel(item.completed ? "Mark \(item.title) incomplete" : "Complete \(item.title)")
-                            .disabled(!editable)
-                        }
-                        Text(item.title).strikethrough(item.completed).opacity(item.completed ? 0.55 : 1).lineLimit(1)
-                            .help(item.title)
-                        Spacer(minLength: 0)
-                        if let due = item.dueDate {
-                            Text(due.formatted(.dateTime.month(.abbreviated).day()))
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(!item.completed && !showTrash && due < Calendar.current.startOfDay(for: Date())
-                                                 ? Color.orange : Theme.secondary)
-                                .padding(.horizontal, 6).padding(.vertical, 3)
-                                .background(Theme.card, in: Capsule())
-                                .accessibilityLabel("Due \(due.formatted(date: .abbreviated, time: .omitted))")
-                        }
-                        if showTrash {
-                            Button("Restore") { module.restore(item) }.controlSize(.small)
-                                .accessibilityLabel("Restore \(item.title)")
-                        } else {
-                            NotchIconButton(symbol: "trash", size: 23, help: "Move to Trash") { module.delete(item) }
-                                .accessibilityLabel("Move \(item.title) to Trash")
-                                .disabled(!editable)
-                        }
-                    }
+    // MARK: List
+
+    private var taskList: some View {
+        let items = visible
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                if items.isEmpty {
+                    Text(!module.ready ? "Loading tasks…" : scope == .trash ? "Trash is empty." : "No tasks here.")
+                        .foregroundStyle(Theme.secondary).padding(.top, 6)
                 }
+                ForEach(items) { item in row(item) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .disabled(module.busy)
     }
+
+    private func timeText(_ item: TasksItem) -> String {
+        guard let due = item.dueDate else { return "" }
+        if item.due?.hour != nil { return due.bnFormatted(date: .omitted, time: .shortened) }
+        return due.bnFormatted(.dateTime.month(.abbreviated).day())
+    }
+
+    private func dueLine(_ item: TasksItem) -> String {
+        guard let due = item.dueDate else { return "No due date" }
+        if item.due?.hour != nil { return "Due \(due.bnFormatted(.dateTime.month(.abbreviated).day().hour().minute()))" }
+        return "Due \(due.bnFormatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()))"
+    }
+
+    private func row(_ item: TasksItem) -> some View {
+        let overdue = !item.completed && scope != .trash && (item.dueDate.map { $0 < cal.startOfDay(for: Date()) } ?? false)
+        return HStack(spacing: 8) {
+            Circle().fill(overdue ? Theme.orange : Theme.blue).frame(width: 5, height: 5)
+            Text(timeText(item)).font(.system(size: 9).monospacedDigit()).foregroundStyle(Theme.secondary)
+                .frame(width: 44, alignment: .leading).lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                if editingID == item.id {
+                    TextField("Task", text: $editText).textFieldStyle(.plain)
+                        .font(.system(size: 11, weight: .bold)).focused($editFocused)
+                        .onSubmit { commitEdit(item) }
+                        .onExitCommand { editingID = nil }
+                } else {
+                    Text(item.title).font(.system(size: 11, weight: .bold)).strikethrough(item.completed)
+                        .lineLimit(1).help(item.title)
+                }
+                Text(dueLine(item)).font(.system(size: 9)).foregroundStyle(overdue ? Theme.orange : Theme.secondary).lineLimit(1)
+            }
+            .opacity(item.completed ? 0.55 : 1)
+            Spacer(minLength: 4)
+            if scope == .trash {
+                NotchPillButton(title: "Restore", prominent: false) { module.restore(item) }
+                    .accessibilityLabel("Restore \(item.title)")
+            } else {
+                NotchIconButton(symbol: item.completed ? "checkmark.circle.fill" : "circle", size: 22,
+                                help: item.completed ? "Mark \(item.title) incomplete" : "Complete \(item.title)",
+                                tint: item.completed ? Theme.blue : .white) { module.toggle(item) }
+                    .disabled(!editable)
+                NotchIconButton(symbol: editingID == item.id ? "checkmark" : "pencil", size: 22, help: "Edit \(item.title)") {
+                    if editingID == item.id { commitEdit(item) } else {
+                        editText = item.title
+                        editingID = item.id
+                        editFocused = true
+                    }
+                }
+                .disabled(!editable)
+                NotchIconButton(symbol: "trash", size: 22, help: "Move \(item.title) to Trash") { module.delete(item) }
+                    .disabled(!editable)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func commitEdit(_ item: TasksItem) {
+        module.rename(item, to: editText)
+        editingID = nil
+    }
 }
 
 private struct TasksWidget: View {
     @ObservedObject var module: TasksModule
+    @Environment(\.dashboardTitlesWidget) private var titled
 
     var body: some View {
         let open = module.items.filter { !$0.completed }
         VStack(alignment: .leading, spacing: 4) {
-            NotchLabel(text: "Tasks")
+            if !titled { NotchLabel(text: "Tasks") }
             if !module.listID.isEmpty && module.list == nil {
                 Text(module.hasReminderAccess ? "List unavailable" : "Reminders access needed")
                     .foregroundStyle(Theme.secondary)

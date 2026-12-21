@@ -109,7 +109,7 @@ final class UtilitiesReviewReminder: ObservableObject {
     }
 
     private func showNext(for trigger: UNTimeIntervalNotificationTrigger) {
-        status = trigger.nextTriggerDate().map { "Next reminder: \($0.formatted(date: .abbreviated, time: .shortened))." }
+        status = trigger.nextTriggerDate().map { "Next reminder: \($0.bnFormatted(date: .abbreviated, time: .shortened))." }
             ?? "Cleaner review reminder scheduled."
     }
 

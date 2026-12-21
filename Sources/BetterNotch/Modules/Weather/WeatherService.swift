@@ -198,8 +198,8 @@ struct WeatherSnapshot: Sendable {
         let tz = TimeZone(identifier: f.timezone) ?? .current
         let stamp = Self.formatter("yyyy-MM-dd'T'HH:mm", tz, posix: true)
         let dayStamp = Self.formatter("yyyy-MM-dd", tz, posix: true)
-        let hourLabel = Self.formatter(DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: .current) ?? "HH", tz, posix: false)
-        let clock = Self.formatter(DateFormatter.dateFormat(fromTemplate: "jm", options: 0, locale: .current) ?? "HH:mm", tz, posix: false)
+        let hourLabel = Self.formatter(DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: BNFormat.locale) ?? "HH", tz, posix: false)
+        let clock = Self.formatter(DateFormatter.dateFormat(fromTemplate: "jm", options: 0, locale: BNFormat.locale) ?? "HH:mm", tz, posix: false)
         let weekday = Self.formatter("EEE", tz, posix: true)  // English, matching the rest of the UI
 
         let cur = f.current
@@ -254,7 +254,7 @@ struct WeatherSnapshot: Sendable {
 
     private static func formatter(_ format: String, _ tz: TimeZone, posix: Bool) -> DateFormatter {
         let f = DateFormatter()
-        f.locale = posix ? Locale(identifier: "en_US_POSIX") : .current
+        f.locale = posix ? Locale(identifier: "en_US_POSIX") : BNFormat.locale
         f.timeZone = tz
         f.dateFormat = format
         return f
@@ -330,8 +330,8 @@ enum WeatherCondition: Sendable {
     func palette(isDay: Bool) -> (Color, Color) {
         let values: ([Double], [Double]) = {
             switch self {
-            case .clear: ([0.20, 0.52, 0.98, 0.10, 0.30, 0.72], [0.12, 0.16, 0.42, 0.04, 0.05, 0.16])
-            case .partlyCloudy: ([0.35, 0.60, 0.90, 0.18, 0.32, 0.56], [0.16, 0.20, 0.36, 0.05, 0.06, 0.14])
+            case .clear: ([0.30, 0.53, 0.80, 0.55, 0.73, 0.90], [0.05, 0.08, 0.20, 0.02, 0.03, 0.08])
+            case .partlyCloudy: ([0.36, 0.55, 0.78, 0.60, 0.73, 0.86], [0.08, 0.10, 0.20, 0.03, 0.04, 0.09])
             case .overcast: ([0.50, 0.54, 0.60, 0.26, 0.29, 0.34], [0.24, 0.26, 0.31, 0.08, 0.09, 0.12])
             case .fog: ([0.62, 0.64, 0.66, 0.34, 0.36, 0.38], [0.30, 0.31, 0.34, 0.10, 0.11, 0.13])
             case .drizzle, .rain: ([0.30, 0.42, 0.54, 0.12, 0.18, 0.26], [0.16, 0.22, 0.32, 0.05, 0.07, 0.11])

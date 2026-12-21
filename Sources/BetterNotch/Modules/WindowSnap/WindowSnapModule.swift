@@ -209,26 +209,54 @@ private final class WSOverlayModel: ObservableObject {
     @Published var hovered: WindowSnapLayout?
 }
 
-private enum WSGeometry {
-    static let size = CGSize(width: 560, height: 86)
-    static let pad: CGFloat = 8
-    static let gap: CGFloat = 4
-    static let maxTileW: CGFloat = 56
+private struct WSGroup {
+    let title: String
+    let cols: Int
+    let rows: Int
+    let layouts: [WindowSnapLayout]   // row-major
+    let width: CGFloat
+}
 
-    static var tileSize: (CGFloat) -> CGFloat = { n in
-        let avail = size.width - pad * 2 - gap * (n - 1)
-        return min(maxTileW, avail / n)
+private struct WSCell { let layout: WindowSnapLayout; let rect: CGRect }
+
+private enum WSGeometry {
+    static let size = CGSize(width: 600, height: 100)
+    static let sidePad: CGFloat = 20
+    static let headerH: CGFloat = 22
+    static let cellsTop: CGFloat = 28
+    static let cellsH: CGFloat = 46
+    static let cellGap: CGFloat = 3
+
+    static let groups: [WSGroup] = [
+        WSGroup(title: "Quarters", cols: 2, rows: 2, layouts: [.topLeft, .topRight, .bottomLeft, .bottomRight], width: 104),
+        WSGroup(title: "Split Screen", cols: 2, rows: 1, layouts: [.leftHalf, .rightHalf], width: 104),
+        WSGroup(title: "Maximize", cols: 1, rows: 1, layouts: [.maximize], width: 54),
+        WSGroup(title: "Thirds", cols: 3, rows: 1, layouts: [.leftThird, .centerThird, .rightThird], width: 104),
+        WSGroup(title: "More", cols: 3, rows: 1, layouts: [.leftTwoThirds, .rightTwoThirds, .center], width: 84),
+    ]
+
+    /// Group frames (local, top-left origin), spread across the width.
+    static func groupFrames() -> [CGRect] {
+        let total = groups.reduce(0) { $0 + $1.width }
+        let gap = (size.width - sidePad * 2 - total) / CGFloat(groups.count - 1)
+        var x = sidePad
+        return groups.map { g in
+            defer { x += g.width + gap }
+            return CGRect(x: x, y: cellsTop, width: g.width, height: cellsH)
+        }
     }
 
-    /// Tile rects relative to the overlay content (top-left origin).
-    static func localRects(count: Int) -> [CGRect] {
-        guard count > 0 else { return [] }
-        let n = CGFloat(count)
-        let w = tileSize(n)
-        let total = w * n + gap * (n - 1)
-        let startX = (size.width - total) / 2
-        let h = size.height - pad * 2
-        return (0..<count).map { CGRect(x: startX + CGFloat($0) * (w + gap), y: pad, width: w, height: h) }
+    static func cells(enabled: [WindowSnapLayout]) -> [WSCell] {
+        var out: [WSCell] = []
+        for (g, f) in zip(groups, groupFrames()) {
+            let cw = (f.width - cellGap * CGFloat(g.cols - 1)) / CGFloat(g.cols)
+            let ch = (f.height - cellGap * CGFloat(g.rows - 1)) / CGFloat(g.rows)
+            for (i, l) in g.layouts.enumerated() where enabled.contains(l) {
+                let c = i % g.cols, r = i / g.cols
+                out.append(WSCell(layout: l, rect: CGRect(x: f.minX + CGFloat(c) * (cw + cellGap), y: f.minY + CGFloat(r) * (ch + cellGap), width: cw, height: ch)))
+            }
+        }
+        return out
     }
 
     static func notchHeight(_ screen: NSScreen) -> CGFloat {
@@ -244,47 +272,42 @@ private enum WSGeometry {
 
     static func hit(point p: CGPoint, screen: NSScreen, layouts: [WindowSnapLayout]) -> WindowSnapLayout? {
         let c = contentRect(on: screen)
-        // Forgiving vertically: anywhere from the screen top to the bottom of the row.
         guard p.y >= c.minY - 6, p.y <= screen.frame.maxY else { return nil }
-        let rects = localRects(count: layouts.count)
-        for (i, r) in rects.enumerated() {
-            let sx = c.minX + r.minX
-            if p.x >= sx - gap / 2 && p.x <= sx + r.width + gap / 2 { return layouts[i] }
+        let lx = p.x - c.minX
+        let ly = c.maxY - p.y            // top-left origin inside the overlay
+        let slack: CGFloat = cellGap + 1
+        for cell in cells(enabled: layouts) where cell.rect.insetBy(dx: -slack, dy: -slack).contains(CGPoint(x: lx, y: ly)) {
+            return cell.layout
         }
         return nil
-    }
-}
-
-private struct WSTileDiagram: View {
-    let layout: WindowSnapLayout
-    let active: Bool
-    var body: some View {
-        GeometryReader { g in
-            let u = layout.unit
-            ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(active ? Theme.accent.opacity(0.18) : Color.white.opacity(0.06))
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(active ? Theme.accent : Theme.stroke, lineWidth: active ? 1.2 : 0.8)
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(active ? Theme.accent : Color.white.opacity(0.4))
-                    .frame(width: max(2, (g.size.width - 8) * u.width), height: max(2, (g.size.height - 8) * u.height))
-                    .offset(x: 4 + (g.size.width - 8) * u.minX, y: 4 + (g.size.height - 8) * u.minY)
-            }
-        }
-        .animation(.easeOut(duration: 0.1), value: active)
     }
 }
 
 private struct WSOverlayView: View {
     @ObservedObject var model: WSOverlayModel
     var body: some View {
-        let rects = WSGeometry.localRects(count: model.layouts.count)
+        let cells = WSGeometry.cells(enabled: model.layouts)
+        let frames = WSGeometry.groupFrames()
         ZStack(alignment: .topLeading) {
-            ForEach(Array(model.layouts.enumerated()), id: \.element.id) { i, l in
-                WSTileDiagram(layout: l, active: model.hovered == l)
-                    .frame(width: rects[i].width, height: rects[i].height)
-                    .offset(x: rects[i].minX, y: rects[i].minY)
+            HStack(spacing: 6) {
+                Image(systemName: "macwindow.on.rectangle").font(.system(size: 10, weight: .semibold))
+                Text("Snap Window").font(.system(size: 11, weight: .bold))
+                Spacer()
+                Text("Halves, quarters & thirds").font(.system(size: 9)).foregroundStyle(Theme.secondary)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, WSGeometry.sidePad - 4)
+            .frame(width: WSGeometry.size.width, height: WSGeometry.headerH, alignment: .leading)
+            ForEach(Array(zip(WSGeometry.groups, frames)).filter { pair in pair.0.layouts.contains { model.layouts.contains($0) } }, id: \.0.title) { g, f in
+                Text(g.title).font(.system(size: 8, weight: .medium)).foregroundStyle(Theme.tertiary)
+                    .frame(width: f.width + 20).offset(x: f.minX - 10, y: f.maxY + 5)
+            }
+            ForEach(cells, id: \.layout.id) { c in
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(model.hovered == c.layout ? Color.white.opacity(0.95) : Color.white.opacity(0.16))
+                    .frame(width: c.rect.width, height: c.rect.height)
+                    .offset(x: c.rect.minX, y: c.rect.minY)
+                    .animation(.easeOut(duration: 0.1), value: model.hovered)
             }
         }
         .frame(width: WSGeometry.size.width, height: WSGeometry.size.height, alignment: .topLeading)

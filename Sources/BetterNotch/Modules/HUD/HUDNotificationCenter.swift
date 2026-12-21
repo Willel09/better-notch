@@ -16,6 +16,9 @@ struct HUDBanner: Identifiable {
     var body: String
     var actions: [HUDBannerAction]
     var isRead = false
+    /// Source app when it could be identified (bundle id in the banner's identifier, or a leading app-name text).
+    var appName: String?
+    var bundleID: String?
     /// Redacted snapshot of the AX element, valid only while the banner is on screen.
     fileprivate var element: AXUIElement?
 }
@@ -148,7 +151,7 @@ final class HUDNotificationCenter: ObservableObject {
         }
     }
 
-    private struct Parsed { var title: String; var body: String; var actions: [HUDBannerAction] }
+    private struct Parsed { var title: String; var body: String; var actions: [HUDBannerAction]; var texts: [String]; var identifier: String }
 
     private nonisolated static func attr<T>(_ el: AXUIElement, _ name: String) -> T? {
         var v: CFTypeRef?
@@ -183,7 +186,8 @@ final class HUDNotificationCenter: ObservableObject {
         }
         visit(window, depth: 0)
         guard !texts.isEmpty else { return nil }
-        return Parsed(title: texts[0], body: texts.dropFirst().joined(separator: " "), actions: Array(actions.prefix(4)))
+        let ident: String = attr(window, kAXIdentifierAttribute) ?? ""
+        return Parsed(title: texts[0], body: texts.dropFirst().joined(separator: " "), actions: Array(actions.prefix(4)), texts: texts, identifier: ident)
     }
 
     private nonisolated static func label(for raw: String, element: AXUIElement) -> String? {
@@ -201,16 +205,20 @@ final class HUDNotificationCenter: ObservableObject {
 
     private func ingest(_ p: Parsed, element: AXUIElement) {
         guard isObserving else { return }
-        let title = Self.redact(p.title, limit: 60)
-        let body = Self.redact(p.body, limit: 140)
+        let app = Self.identifyApp(p)
+        let rawTitle = app?.dropsFirstText == true ? p.texts[1] : p.title
+        let rawBody = app?.dropsFirstText == true ? p.texts.dropFirst(2).joined(separator: " ") : p.body
+        let title = Self.redact(rawTitle, limit: 60)
+        let body = Self.redact(rawBody, limit: 400)
         let key = title + "\u{1}" + body
         let now = Date()
         if let t = lastSeen[key], now.timeIntervalSince(t) < 3 { return }
         lastSeen[key] = now
         lastSeen = lastSeen.filter { now.timeIntervalSince($0.value) < 10 }
 
-        let item = HUDBanner(title: title, body: body,
+        var item = HUDBanner(title: title, body: body,
                              actions: p.actions, element: element)
+        item.appName = app?.name; item.bundleID = app?.bundleID
         banners.insert(item, at: 0)
         if banners.count > Self.maxItems {
             banners.removeLast(banners.count - Self.maxItems)
@@ -227,6 +235,26 @@ final class HUDNotificationCenter: ObservableObject {
                 .frame(width: 26, height: 26)),
             trailing: AnyView(Text(n > 1 ? "\(n) new" : "New").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white))),
             seconds: 2)
+    }
+
+    private struct AppGuess { var name: String?; var bundleID: String?; var dropsFirstText = false }
+
+    /// Best effort: a bundle id inside the banner identifier, else a leading text equal to a running app's name.
+    private static func identifyApp(_ p: Parsed) -> AppGuess? {
+        let tokens = p.identifier.components(separatedBy: CharacterSet(charactersIn: "-: /|,"))
+        for token in tokens where token.contains(".") && token.count > 5 {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: token) {
+                let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+                return AppGuess(name: name, bundleID: token)
+            }
+        }
+        if p.texts.count >= 3 {
+            let first = p.texts[0].lowercased()
+            if let app = NSWorkspace.shared.runningApplications.first(where: { $0.activationPolicy != .prohibited && $0.localizedName?.lowercased() == first }) {
+                return AppGuess(name: app.localizedName, bundleID: app.bundleIdentifier, dropsFirstText: true)
+            }
+        }
+        return nil
     }
 
     // MARK: User controls
@@ -291,81 +319,231 @@ final class HUDNotificationCenter: ObservableObject {
 
 // MARK: - Notch tab
 
+@MainActor private enum HUDAppIcons {
+    private static var cache: [String: NSImage] = [:]
+    static func icon(_ bundleID: String?) -> NSImage? {
+        guard let bundleID else { return nil }
+        if let c = cache[bundleID] { return c }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        let img = NSWorkspace.shared.icon(forFile: url.path)
+        img.size = NSSize(width: 28, height: 28)
+        cache[bundleID] = img
+        return img
+    }
+}
+
+private struct HUDAppBadge: View {
+    let banner: HUDBanner
+    var size: CGFloat = 28
+    var body: some View {
+        Group {
+            if let icon = HUDAppIcons.icon(banner.bundleID) {
+                Image(nsImage: icon).resizable().scaledToFit()
+            } else {
+                Image(systemName: "bell.fill").font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(Theme.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).background(Circle().fill(Theme.card))
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
 struct HUDNotificationsView: View {
     @ObservedObject var center = HUDNotificationCenter.shared
     @State private var note = ""
+    @State private var appFilter: String?
+    @State private var selected: UUID?
+
+    private var appNames: [String] {
+        Array(Set(center.banners.compactMap(\.appName))).sorted()
+    }
+
+    private var visible: [HUDBanner] {
+        guard let appFilter else { return center.banners }
+        return center.banners.filter { $0.appName == appFilter }
+    }
 
     var body: some View {
         if !AXIsProcessTrusted() {
-            PermissionNeededView(kind: .accessibility)
+            VStack(spacing: 8) {
+                NotchHeader("Notifications")
+                PermissionNeededView(kind: .accessibility)
+            }
         } else if !center.isObserving {
-            VStack(spacing: 6) {
-                Image(systemName: "bell.slash").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
-                Text("Notification mirroring is off").font(.system(size: 12, weight: .semibold))
-                Text("Enable it in Volume HUD settings. Banners are read through Accessibility, kept in memory only.")
-                    .font(.system(size: 10)).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 8) {
+                NotchHeader("Notifications")
+                VStack(spacing: 6) {
+                    Image(systemName: "bell.slash").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+                    Text("Notification mirroring is off").font(.system(size: 12, weight: .semibold))
+                    Text("Enable it in Volume HUD settings. Banners are read through Accessibility, kept in memory only.")
+                        .font(.system(size: 10)).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        } else if let id = selected, let banner = center.banners.first(where: { $0.id == id }) {
+            detail(banner)
         } else {
-            VStack(spacing: 6) {
-                HStack {
-                    NotchLabel(text: "Notifications")
-                    if center.unreadCount > 0 {
-                        Text("\(center.unreadCount)").font(.system(size: 10, weight: .bold)).padding(.horizontal, 5)
-                            .background(Capsule().fill(Theme.accent)).foregroundStyle(.black)
-                    }
-                    Spacer()
-                    if !note.isEmpty { Text(note).font(.system(size: 10)).foregroundStyle(Theme.secondary) }
-                    NotchIconButton(symbol: "checkmark.circle", size: 22, help: "Mark all read") { center.markAllRead() }
-                        .accessibilityLabel("Mark all notifications read")
-                    NotchIconButton(symbol: "trash", size: 22, help: "Clear all") { center.clear() }
-                        .accessibilityLabel("Clear all notifications")
+            list
+        }
+    }
+
+    // MARK: List
+
+    private var list: some View {
+        VStack(spacing: 6) {
+            NotchHeader("Notifications") {
+                if !center.banners.isEmpty {
+                    Text("\(center.banners.count)").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
+                        .padding(.horizontal, 6).frame(height: 16)
+                        .background(Capsule().fill(Color.white.opacity(0.18)))
+                        .accessibilityLabel("\(center.banners.count) notifications")
                 }
-                if center.banners.isEmpty {
-                    VStack(spacing: 3) {
-                        Text("No banners captured yet").font(.system(size: 11)).foregroundStyle(Theme.secondary)
-                        Text(center.status).font(.system(size: 10)).foregroundStyle(Theme.tertiary)
-                        Text("Banners hidden by Do Not Disturb or Focus can’t be mirrored.")
-                            .font(.system(size: 10)).foregroundStyle(Theme.tertiary)
-                    }
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        VStack(spacing: 4) { ForEach(center.banners) { row($0) } }
+            } trailing: {
+                if !note.isEmpty { Text(note).font(.system(size: 10)).foregroundStyle(Theme.secondary) }
+                appsMenu
+                NotchIconButton(symbol: "checkmark.circle", size: 24, help: "Mark all read") { center.markAllRead() }
+                    .accessibilityLabel("Mark all notifications read")
+                NotchIconButton(symbol: "trash", size: 24, help: "Clear all") { center.clear(); appFilter = nil }
+                    .accessibilityLabel("Clear all notifications")
+            }
+            if visible.isEmpty {
+                VStack(spacing: 3) {
+                    Text(center.banners.isEmpty ? "No banners captured yet" : "No notifications from this app")
+                        .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                    Text(center.status).font(.system(size: 10)).foregroundStyle(Theme.tertiary)
+                    Text("Banners hidden by Do Not Disturb or Focus can’t be mirrored.")
+                        .font(.system(size: 10)).foregroundStyle(Theme.tertiary)
+                }
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(visible) { b in
+                            row(b)
+                            if b.id != visible.last?.id { Rectangle().fill(Theme.divider).frame(height: 0.5).padding(.leading, 38) }
+                        }
                     }
                 }
             }
         }
     }
 
-    private func row(_ b: HUDBanner) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Circle().fill(b.isRead ? Color.clear : Theme.accent).frame(width: 6, height: 6).padding(.top, 5)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(b.title).font(.system(size: 11, weight: .semibold)).lineLimit(1).help(b.title)
-                if !b.body.isEmpty { Text(b.body).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(2).help(b.body) }
-                Text(b.date, style: .time).font(.system(size: 9)).foregroundStyle(Theme.tertiary)
+    private var appsMenu: some View {
+        Menu {
+            Button("All apps") { appFilter = nil }
+            if !appNames.isEmpty { Divider() }
+            ForEach(appNames, id: \.self) { name in Button(name) { appFilter = name } }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "square.grid.2x2").font(.system(size: 9, weight: .bold))
+                Text(appFilter ?? "Apps").font(.system(size: 10, weight: .semibold)).lineLimit(1)
+                Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(appFilter == nil ? Theme.secondary : .black.opacity(0.6))
             }
-            Spacer(minLength: 4)
-            ForEach(b.actions.prefix(2)) { a in
-                Button { center.perform(a, on: b.id) { report($0) } } label: {
-                    Text(a.name).lineLimit(1).frame(maxWidth: 80)
-                }
-                .buttonStyle(.bordered).controlSize(.mini).help(a.name)
-            }
-            if b.element != nil {
-                NotchIconButton(symbol: "arrow.up.forward.app", size: 20, help: "Open (only while the banner is still on screen)") {
-                    center.open(b.id) { report($0) }
-                }
-                .accessibilityLabel("Open banner")
-            }
-            NotchIconButton(symbol: b.isRead ? "xmark" : "checkmark", size: 20, help: b.isRead ? "Dismiss" : "Mark read") {
-                if b.isRead { center.remove(b.id) } else { center.markRead(b.id) }
-            }
-            .accessibilityLabel(b.isRead ? "Dismiss notification" : "Mark notification read")
+            .foregroundStyle(appFilter == nil ? Color.white : Color.black)
+            .padding(.horizontal, 8).frame(height: 20)
+            .background(Capsule().fill(appFilter == nil ? Theme.card : Color.white))
         }
-        .padding(7)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .help("Filter by app")
+    }
+
+    private func row(_ b: HUDBanner) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            ZStack(alignment: .topLeading) {
+                HUDAppBadge(banner: b)
+                if !b.isRead { Circle().fill(Theme.blue).frame(width: 8, height: 8).overlay(Circle().stroke(Color.black, lineWidth: 1.5)) }
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                HStack {
+                    Text(b.appName ?? "Notification").font(.system(size: 9, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(b.date, style: .relative).font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1).environment(\.locale, BNFormat.locale)
+                }
+                Text(b.title).font(.system(size: 11, weight: .bold)).lineLimit(1).help(b.title)
+                if !b.body.isEmpty {
+                    Text(b.body).font(.system(size: 10.5)).foregroundStyle(Color.white.opacity(0.85)).lineLimit(2).help(b.body)
+                }
+            }
+            HStack(spacing: 4) {
+                NotchIconButton(symbol: "arrowshape.turn.up.left", size: 20, help: "Reply (opens the app)") { reply(b) }
+                NotchIconButton(symbol: "arrow.up.forward.app", size: 20, help: "Open") { open(b) }
+                NotchIconButton(symbol: "xmark", size: 20, help: "Dismiss") { center.remove(b.id) }
+                    .accessibilityLabel("Dismiss notification")
+            }
+            .padding(.top, 8)
+        }
+        .padding(.vertical, 6).padding(.horizontal, 4)
+        .contentShape(Rectangle())
+        .onTapGesture { center.markRead(b.id); selected = b.id }
+    }
+
+    // MARK: Detail
+
+    private func detail(_ b: HUDBanner) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                NotchChip("Back", symbol: "chevron.left") { selected = nil }
+                HUDAppBadge(banner: b, size: 24)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(b.title).font(.system(size: 12, weight: .bold)).lineLimit(1)
+                    Text(b.appName ?? "Notification").font(.system(size: 9)).foregroundStyle(Theme.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if !note.isEmpty { Text(note).font(.system(size: 10)).foregroundStyle(Theme.secondary) }
+                Text(b.date, style: .relative).font(.system(size: 9)).foregroundStyle(Theme.tertiary).environment(\.locale, BNFormat.locale)
+                NotchIconButton(symbol: "arrow.up.forward.app", size: 24, help: "Open") { open(b) }
+                NotchIconButton(symbol: "xmark", size: 24, help: "Dismiss") { center.remove(b.id); selected = nil }
+                    .accessibilityLabel("Dismiss notification")
+            }
+            .frame(height: 28)
+            Rectangle().fill(Theme.divider).frame(height: 0.5)
+            ScrollView {
+                Text(b.body.isEmpty ? "No message text." : b.body)
+                    .font(.system(size: 12)).foregroundStyle(b.body.isEmpty ? Theme.tertiary : .white)
+                    .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+            }
+            HStack(spacing: 6) {
+                NotchPillButton(title: "Reply in app", symbol: "arrowshape.turn.up.left") { reply(b) }
+                ForEach(b.actions.prefix(3)) { a in
+                    NotchPillButton(title: a.name, prominent: false) { center.perform(a, on: b.id) { report($0) } }
+                        .help(a.name)
+                }
+                Spacer()
+            }
+        }
+    }
+
+    // MARK: Actions
+
+    /// Public APIs can't post a reply into another app, so this brings the source app forward.
+    private func reply(_ b: HUDBanner) {
+        if let id = b.bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+            center.markRead(b.id)
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            center.open(b.id) { report($0) }
+        }
+    }
+
+    private func open(_ b: HUDBanner) {
+        if b.element != nil {
+            center.open(b.id) { ok in
+                if ok { report(true) } else { fallbackOpen(b) }
+            }
+        } else {
+            fallbackOpen(b)
+        }
+    }
+
+    private func fallbackOpen(_ b: HUDBanner) {
+        if let id = b.bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+            report(true)
+        } else {
+            report(false)
+        }
     }
 
     private func report(_ ok: Bool) {
