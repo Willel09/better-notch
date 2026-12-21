@@ -109,6 +109,8 @@ final class AIAgentsEngine: @unchecked Sendable {
     private var codexLimit: String?
     private var openCodeDays: [String: [String: AIUsage]] = [:]
     private var openCodeSessions: [AIActiveSession] = []
+    private var lastOpenCodeStamp = Date.distantPast
+    private var lastOpenCodeScan = Date.distantPast
     private var home: String { NSHomeDirectory() }
 
     func refresh(_ done: @escaping @Sendable (AISnapshot) -> Void) {
@@ -136,11 +138,12 @@ final class AIAgentsEngine: @unchecked Sendable {
 
     // MARK: file helpers
 
-    private func recentFiles(under root: String, match: (String) -> Bool) -> [(String, Date)] {
+    private func recentFiles(under root: String, maxDepth: Int = .max, match: (String) -> Bool) -> [(String, Date)] {
         guard let en = fm.enumerator(at: URL(fileURLWithPath: root), includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey], options: [.skipsHiddenFiles]) else { return [] }
         var out: [(String, Date)] = []
         let cutoff = Date().addingTimeInterval(-maxAge)
         for case let u as URL in en {
+            if en.level >= maxDepth { en.skipDescendants() }
             guard match(u.lastPathComponent) else { continue }
             guard let v = try? u.resourceValues(forKeys: [.contentModificationDateKey]), let m = v.contentModificationDate, m > cutoff else { continue }
             out.append((u.path, m))
@@ -183,12 +186,19 @@ final class AIAgentsEngine: @unchecked Sendable {
 
     // MARK: Claude Code
 
+    private static let assistantMarker = Data("\"type\":\"assistant\"".utf8)
+
     private func scanClaude() {
         let root = home + "/.claude/projects"
-        for (path, m) in recentFiles(under: root, match: { $0.hasSuffix(".jsonl") }) {
+        for (path, m) in recentFiles(under: root, maxDepth: 2, match: { $0.hasSuffix(".jsonl") }) {
             for line in newLines(path: path, mtime: m) {
+                // Fast path: only assistant lines carry usage. Skip huge user/tool lines (images, tool output)
+                // without JSON-parsing them; read cwd once per file.
+                let needCwd = files[path]?.cwd.isEmpty ?? true
+                let isAssistant = line.count < 400_000 && line.range(of: Self.assistantMarker) != nil
+                guard isAssistant || needCwd, line.count < 400_000 else { continue }
                 guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
-                if let cwd = o["cwd"] as? String { files[path]?.cwd = cwd }
+                if needCwd, let cwd = o["cwd"] as? String { files[path]?.cwd = cwd }
                 guard o["type"] as? String == "assistant", let msg = o["message"] as? [String: Any] else { continue }
                 let model = msg["model"] as? String ?? ""
                 if model.hasPrefix("<") { continue }
@@ -267,6 +277,17 @@ final class AIAgentsEngine: @unchecked Sendable {
     private func scanOpenCode() {
         let db = home + "/.local/share/opencode/opencode.db"
         guard fm.fileExists(atPath: db) else { return }
+        // The aggregate query is not cheap: only rerun when the database (or its WAL) changed,
+        // and at most every 15s while OpenCode is busy writing.
+        let stamp = [db, db + "-wal"].compactMap { (try? fm.attributesOfItem(atPath: $0)[.modificationDate]) as? Date }.max() ?? .distantPast
+        let now = Date()
+        if stamp == lastOpenCodeStamp || now.timeIntervalSince(lastOpenCodeScan) < 15 {
+            // still expire "active" sessions on time
+            openCodeSessions.removeAll { now.timeIntervalSince($0.modified) > 120 }
+            return
+        }
+        lastOpenCodeStamp = stamp
+        lastOpenCodeScan = now
         let since = Int((Date().timeIntervalSince1970 - maxAge) * 1000)
         let rows = sqlite(db, """
         select date(time_created/1000,'unixepoch','localtime'), coalesce(json_extract(data,'$.model.id'),''),
