@@ -1,14 +1,456 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
-// STUB — replace with the real implementation.
+fileprivate enum UtilitiesTab: String, CaseIterable, Identifiable {
+    case apps = "Quit Apps", ports = "Ports", uninstall = "Uninstaller", cleaner = "Cleaner"
+    var id: String { rawValue }
+}
+
+fileprivate enum UtilitiesConfirmation {
+    case stop(UtilitiesPort), trashApps, clean
+
+    var title: String {
+        switch self {
+        case .stop(let port): "Stop \(port.process) (PID \(port.pid))?"
+        case .trashApps: "Move the selected items to Trash?"
+        case .clean: "Move the contents of the selected folders to Trash?"
+        }
+    }
+
+    var button: String {
+        switch self {
+        case .stop: "Stop Process"
+        case .trashApps, .clean: "Move to Trash"
+        }
+    }
+}
+
 @MainActor
-final class UtilitiesModule: NotchModule, ObservableObject {
+final class UtilitiesModule: NotchModule, ObservableObject, NotchDropZoneProvider {
     let id = "utilities"
     let title = "App Tools"
     let symbol = "wrench.and.screwdriver.fill"
     let category = ModuleCategory.utilities
     let summary = "Uninstaller, cache cleaner, port manager and quit-all in one place."
     let hasNotchTab = true
+    let preferredHeight: CGFloat = 230
+    let permissions: [PermissionKind] = [.fullDiskAccess]
+    let dropZoneOrder = 50
 
-    func notchView() -> AnyView { AnyView(Text("App Tools coming soon").foregroundStyle(Theme.secondary)) }
+    @Published fileprivate var tab: UtilitiesTab = .apps {
+        didSet {
+            guard tab != oldValue else { return }
+            confirmation = nil
+            message = ""
+            refresh()
+        }
+    }
+    @Published fileprivate private(set) var running: [NSRunningApplication] = []
+    @Published fileprivate private(set) var ports: [UtilitiesPort] = []
+    @Published fileprivate private(set) var applications: [UtilitiesFile] = []
+    @Published fileprivate private(set) var leftovers: [UtilitiesFile] = []
+    @Published fileprivate private(set) var folders: [UtilitiesFile] = []
+    @Published fileprivate private(set) var chosenApp: URL?
+    @Published fileprivate var selectedLeftovers: Set<URL> = []
+    @Published fileprivate var selectedFolders: Set<URL> = []
+    @Published fileprivate var confirmation: UtilitiesConfirmation?
+    @Published fileprivate private(set) var message = ""
+    @Published fileprivate private(set) var scanning = false
+    @Published fileprivate private(set) var working = false
+
+    private var scan: Task<Void, Never>?
+    private var active = false
+
+    func start() { active = true }
+
+    func stop() {
+        active = false
+        scan?.cancel()
+        scan = nil
+        scanning = false
+        confirmation = nil
+    }
+
+    func notchView() -> AnyView { AnyView(UtilitiesNotchView(module: self)) }
+
+    func dropZoneView() -> AnyView {
+        AnyView(
+            Label("Review App for Uninstall", systemImage: "app.dashed")
+                .font(.system(size: 12, weight: .semibold))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radius))
+                .onDrop(of: [.fileURL], isTargeted: nil, perform: acceptDrop)
+        )
+    }
+
+    func quickActions() -> [QuickAction] {
+        [
+            QuickAction(id: "\(id).quitAll", title: "Quit All Apps", symbol: "power") { [weak self] in self?.quitAll(keepingFrontmost: false) },
+            QuickAction(id: "\(id).cleaner", title: "Open Cleaner", symbol: "sparkles") { [weak self] in
+                guard let self else { return }
+                self.tab = .cleaner
+                Notch.open(tab: self.id)
+            }
+        ]
+    }
+
+    fileprivate func refresh() {
+        guard active, !working else { return }
+        scan?.cancel()
+        switch tab {
+        case .apps:
+            refreshRunning()
+            scanning = false
+        case .ports:
+            performScan({ UtilitiesScans.ports() }) { module, result in
+                module.ports = result.rows
+                if let error = result.error { module.message = error }
+            }
+        case .uninstall:
+            if let chosenApp { scanApp(chosenApp) }
+            else { performScan({ UtilitiesScans.applications() }) { $0.applications = $1 } }
+        case .cleaner:
+            performScan({ UtilitiesScans.cleaner() }) { module, folders in
+                module.folders = folders
+                module.selectedFolders.formIntersection(folders.map(\.url))
+            }
+        }
+    }
+
+    private func performScan<Result: Sendable>(_ work: @escaping @Sendable () -> Result,
+                                               apply: @escaping @MainActor (UtilitiesModule, Result) -> Void) {
+        scan?.cancel()
+        scanning = true
+        scan = Task.detached(priority: .utility) { [weak self] in
+            let result = work()
+            guard !Task.isCancelled, let self else { return }
+            await MainActor.run {
+                guard self.active, !Task.isCancelled else { return }
+                self.scan = nil
+                self.scanning = false
+                apply(self, result)
+            }
+        }
+    }
+
+    fileprivate func refreshRunning() {
+        running = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && !$0.isTerminated && $0.processIdentifier != getpid()
+        }.sorted { ($0.localizedName ?? "").localizedStandardCompare($1.localizedName ?? "") == .orderedAscending }
+    }
+
+    fileprivate func quit(_ apps: [NSRunningApplication], force: Bool) {
+        let accepted = apps.filter { force ? $0.forceTerminate() : $0.terminate() }.count
+        message = apps.isEmpty ? "No apps to quit." : "\(force ? "Force quit" : "Quit") requested for \(accepted) of \(apps.count) apps."
+        refreshRunning()
+    }
+
+    fileprivate func quitAll(keepingFrontmost: Bool) {
+        refreshRunning()
+        let front = keepingFrontmost ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
+        if keepingFrontmost, front == nil || front == getpid() {
+            message = "Could not identify the frontmost app."
+            return
+        }
+        quit(running.filter { $0.processIdentifier != front }, force: NSEvent.modifierFlags.contains(.option))
+    }
+
+    fileprivate func canStop(_ port: UtilitiesPort) -> Bool {
+        port.started != nil && port.pid > 1 && port.pid != getpid()
+    }
+
+    fileprivate func chooseApp(_ url: URL?) {
+        guard active, !working else { return }
+        chosenApp = url?.standardizedFileURL
+        leftovers = []
+        selectedLeftovers = []
+        confirmation = nil
+        message = ""
+        if tab != .uninstall { tab = .uninstall }
+        else { refresh() }
+    }
+
+    private func scanApp(_ url: URL) {
+        performScan({ UtilitiesScans.uninstallItems(for: url) }) { module, items in
+            module.leftovers = items
+            module.selectedLeftovers.formIntersection(items.map(\.url))
+            if items.isEmpty { module.message = "This item is not a removable application bundle." }
+        }
+    }
+
+    fileprivate func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard active, !working, let provider = providers.first else { return false }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { [weak self] item, _ in
+            let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+            Task { @MainActor in
+                guard let self, self.active, !self.working else { return }
+                if let url { self.chooseApp(url) }
+                else {
+                    self.tab = .uninstall
+                    self.message = "Drop an application from Finder."
+                }
+                Notch.open(tab: self.id)
+            }
+        }
+        return true
+    }
+
+    fileprivate func confirm() {
+        guard let confirmation, !working else { return }
+        self.confirmation = nil
+        working = true
+        scan?.cancel()
+        scan = nil
+        scanning = false
+        switch confirmation {
+        case .stop(let port):
+            Task {
+                let result = await Task.detached(priority: .userInitiated) {
+                    guard UtilitiesScans.ports().rows.contains(port),
+                          UtilitiesPort.startTime(port.pid) == port.started else { return "The selected listener has changed." }
+                    return Darwin.kill(port.pid, SIGTERM) == 0 ? "Sent quit signal to \(port.process)." : "Could not stop \(port.process): \(String(cString: strerror(errno)))."
+                }.value
+                finish(result, from: .ports)
+            }
+        case .trashApps:
+            let files = leftovers.filter { selectedLeftovers.contains($0.url) }
+            let app = chosenApp
+            Task {
+                let eligible = await Task.detached(priority: .utility) {
+                    guard let app, UtilitiesScans.isRemovableApp(app) else { return [UtilitiesFile]() }
+                    return files.filter { item in
+                        item.url == app || UtilitiesScans.isDirectDirectory(item.url.deletingLastPathComponent())
+                    }
+                }.value
+                await recycle(eligible, from: .uninstall)
+            }
+        case .clean:
+            let roots = folders.filter { selectedFolders.contains($0.url) }
+            Task {
+                let contents = await Task.detached(priority: .utility) {
+                    roots.flatMap { root in
+                        UtilitiesScans.cleanableContents(root.url).map { url in
+                            UtilitiesFile(url: url, name: url.lastPathComponent, bytes: UtilitiesScans.size(url))
+                        }
+                    }
+                }.value
+                await recycle(contents, from: .cleaner)
+            }
+        }
+    }
+
+    private func recycle(_ files: [UtilitiesFile], from source: UtilitiesTab) async {
+        guard active, !files.isEmpty else { finish("No selected items could be moved.", from: source); return }
+        let (moved, error) = await withCheckedContinuation { continuation in
+            NSWorkspace.shared.recycle(files.map(\.url)) { moved, error in
+                continuation.resume(returning: (moved, error))
+            }
+        }
+        let movedPaths = Set(moved.keys.map { $0.standardizedFileURL.path })
+        let bytes = files.filter { movedPaths.contains($0.url.path) }.reduce(Int64(0)) { $0 + $1.bytes }
+        let report = "\(moved.count) of \(files.count) items moved to Trash · \(utilitiesBytes(bytes)) \(source == .cleaner ? "reclaimable" : "moved")"
+        if source == .uninstall {
+            selectedLeftovers.subtract(moved.keys)
+            if let chosenApp, movedPaths.contains(chosenApp.path) {
+                self.chosenApp = nil
+                leftovers = []
+                selectedLeftovers = []
+            }
+        }
+        finish(error.map { "\(report). \($0.localizedDescription)" } ?? report, from: source)
+    }
+
+    private func finish(_ result: String, from source: UtilitiesTab) {
+        working = false
+        guard active else { return }
+        if tab == source { message = result }
+        refresh()
+    }
+}
+
+private func utilitiesBytes(_ bytes: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+}
+
+private struct UtilitiesNotchView: View {
+    @ObservedObject var module: UtilitiesModule
+
+    var body: some View {
+        NotchCard {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Picker("App Tools", selection: $module.tab) {
+                        ForEach(UtilitiesTab.allCases) { tab in Text(tab.rawValue).tag(tab) }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    NotchIconButton(symbol: "arrow.clockwise", help: "Refresh") { module.refresh() }
+                        .accessibilityLabel("Refresh")
+                        .disabled(module.scanning || module.working)
+                }
+                if let confirmation = module.confirmation {
+                    VStack(spacing: 10) {
+                        Text(confirmation.title).fontWeight(.semibold)
+                        HStack {
+                            Button("Cancel") { module.confirmation = nil }
+                            Button(confirmation.button, role: .destructive) { module.confirm() }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    switch module.tab {
+                    case .apps: apps
+                    case .ports: ports
+                    case .uninstall: uninstall
+                    case .cleaner: cleaner
+                    }
+                }
+                if module.scanning || module.working || !module.message.isEmpty {
+                    Text(module.working ? "Working…" : module.scanning ? "Scanning…" : module.message)
+                        .foregroundStyle(Theme.secondary)
+                        .lineLimit(1)
+                        .help(module.message)
+                }
+            }
+            .font(.system(size: 11))
+            .controlSize(.small)
+        }
+        .onAppear { if !module.scanning { module.refresh() } }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
+            if module.tab == .apps { module.refreshRunning() }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+            if module.tab == .apps { module.refreshRunning() }
+        }
+    }
+
+    private var apps: some View {
+        VStack(spacing: 5) {
+            rows(module.running, id: \.processIdentifier, empty: "No other regular apps are running.") { app in
+                HStack {
+                    if let icon = app.icon { Image(nsImage: icon).resizable().frame(width: 19, height: 19) }
+                    Text(app.localizedName ?? "Process \(app.processIdentifier)").lineLimit(1)
+                    Spacer()
+                    Button("Quit") { module.quit([app], force: NSEvent.modifierFlags.contains(.option)) }
+                        .help("Hold Option to force quit.")
+                }
+            }
+            HStack {
+                Text("Hold ⌥ to force quit").foregroundStyle(Theme.secondary)
+                Spacer()
+                Button("Quit Others") { module.quitAll(keepingFrontmost: true) }
+                    .help("Quit all apps except the frontmost app.")
+                Button("Quit All") { module.quitAll(keepingFrontmost: false) }
+            }
+        }
+    }
+
+    private var ports: some View {
+        rows(module.ports, id: \.id, empty: "No TCP listeners found.") { port in
+            HStack {
+                Text(port.process).lineLimit(1)
+                Spacer()
+                Text("PID \(port.pid)").foregroundStyle(Theme.secondary).monospacedDigit()
+                Text(":\(port.port)").monospacedDigit().frame(width: 56, alignment: .trailing)
+                Button("Stop") { module.confirmation = .stop(port) }
+                    .disabled(!module.canStop(port) || module.working || module.scanning)
+                    .accessibilityLabel("Stop \(port.process) on port \(port.port)")
+            }
+        }
+    }
+
+    private var uninstall: some View {
+        VStack(spacing: 5) {
+            if module.chosenApp == nil {
+                Text("Drop an app here or choose one from /Applications.")
+                    .foregroundStyle(Theme.secondary)
+                rows(module.applications, id: \.id, empty: "No removable apps found.") { app in
+                    Button { module.chooseApp(app.url) } label: {
+                        HStack {
+                            Text(app.name).lineLimit(1)
+                            Spacer()
+                            Text(utilitiesBytes(app.bytes)).monospacedDigit().foregroundStyle(Theme.secondary)
+                            Image(systemName: "chevron.right").foregroundStyle(Theme.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(module.working)
+                }
+            } else {
+                HStack {
+                    Button("All Apps") { module.chooseApp(nil) }.disabled(module.working)
+                    Spacer()
+                    Text("Select the app and any related files to remove.").foregroundStyle(Theme.secondary)
+                }
+                fileRows(module.leftovers, selection: $module.selectedLeftovers, empty: "No removable items.")
+                HStack {
+                    SelectAllButton(label: "Select All", urls: module.leftovers.map(\.url), selection: $module.selectedLeftovers)
+                    Spacer()
+                    Button("Move to Trash…") { module.confirmation = .trashApps }
+                        .disabled(module.selectedLeftovers.isEmpty)
+                }
+                .disabled(module.scanning || module.working)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: nil, perform: module.acceptDrop)
+    }
+
+    private var cleaner: some View {
+        VStack(spacing: 5) {
+            fileRows(module.folders, selection: $module.selectedFolders, empty: "No cache folders found.")
+            HStack {
+                Text("Empty Trash to reclaim disk space.").foregroundStyle(Theme.secondary)
+                Spacer()
+                Button("Clean Selected…") { module.confirmation = .clean }
+                    .disabled(module.selectedFolders.isEmpty)
+            }
+            .disabled(module.scanning || module.working)
+        }
+    }
+
+    private func fileRows(_ items: [UtilitiesFile], selection: Binding<Set<URL>>, empty: String) -> some View {
+        rows(items, id: \.id, empty: empty) { file in
+            HStack {
+                Toggle(isOn: Binding(get: { selection.wrappedValue.contains(file.url) }, set: { selected in
+                    if selected { selection.wrappedValue.insert(file.url) }
+                    else { selection.wrappedValue.remove(file.url) }
+                })) {
+                    Text(file.name).lineLimit(1).truncationMode(.middle).help(file.url.path)
+                }
+                .toggleStyle(.checkbox)
+                .disabled(module.scanning || module.working)
+                Spacer()
+                Text(utilitiesBytes(file.bytes)).monospacedDigit().foregroundStyle(Theme.secondary)
+            }
+        }
+    }
+
+    private func rows<Item, ID: Hashable, Row: View>(_ items: [Item], id: KeyPath<Item, ID>, empty: String,
+                                                    @ViewBuilder row: @escaping (Item) -> Row) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 5) {
+                if items.isEmpty && !module.scanning { Text(empty).foregroundStyle(Theme.secondary) }
+                ForEach(items, id: id) { item in row(item).frame(minHeight: 20) }
+            }
+            .padding(.trailing, 10)
+        }
+        .frame(maxHeight: .infinity)
+    }
+}
+
+private struct SelectAllButton: View {
+    let label: String
+    let urls: [URL]
+    @Binding var selection: Set<URL>
+
+    var body: some View {
+        let allSelected = selection.count == urls.count
+        Button(allSelected ? "Clear Selection" : label) {
+            selection = allSelected ? [] : Set(urls)
+        }
+        .disabled(urls.isEmpty)
+    }
 }
