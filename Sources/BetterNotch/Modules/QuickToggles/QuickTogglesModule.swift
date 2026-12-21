@@ -407,19 +407,22 @@ private struct QuickToggleTile: View {
                         .font(.system(size: compact ? 11 : 12, weight: .semibold))
                         .frame(width: compact ? 22 : 26, height: compact ? 22 : 26)
                         .background(Circle().fill(on ? Color.black.opacity(0.16) : Color.white.opacity(0.08)))
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(kind.title)
-                            .font(.system(size: 11, weight: .semibold))
-                            .lineLimit(1)
-                        if !compact, let sub = subtitle {
-                            sub.font(.system(size: 9)).opacity(0.75).lineLimit(1)
+                    if !compact {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(kind.title)
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                            if let sub = subtitle {
+                                sub.font(.system(size: 9)).opacity(0.75).lineLimit(1)
+                            }
                         }
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, compact ? 0 : 9)
+                .padding(.vertical, compact ? 9 : 7)
+                .frame(maxWidth: .infinity, alignment: compact ? .center : .leading)
+                .help(kind.title)
                 .foregroundStyle(on ? Color.black : Color.white)
                 .background(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
