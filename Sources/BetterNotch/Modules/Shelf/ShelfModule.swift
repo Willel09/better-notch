@@ -1,14 +1,383 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+import QuickLookThumbnailing
 
-// STUB — replace with the real implementation.
+// MARK: - Model
+
+struct ShelfItem: Identifiable, Codable, Equatable {
+    enum Kind: String, Codable { case file, text, link }
+    var id = UUID()
+    var kind: Kind
+    var name: String
+    var bookmark: Data?      // files
+    var text: String?        // text + link payload
+    var added = Date()
+}
+
+// MARK: - Store
+
 @MainActor
-final class ShelfModule: NotchModule, ObservableObject {
+final class ShelfStore: ObservableObject {
+    static let shared = ShelfStore()
+    @Published private(set) var items: [ShelfItem] = []
+    private var urlCache: [UUID: URL] = [:]
+
+    private static var fileURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("BetterNotch", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("shelf.json")
+    }
+
+    private init() { load() }
+
+    func load() {
+        let url = Self.fileURL
+        if let data = try? Data(contentsOf: url), let decoded = try? JSONDecoder().decode([ShelfItem].self, from: data) {
+            items = decoded
+        }
+    }
+
+    private func save() {
+        let snapshot = items
+        let url = Self.fileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: url, options: .atomic) }
+        }
+    }
+
+    func url(for item: ShelfItem) -> URL? {
+        guard item.kind == .file, let data = item.bookmark else { return nil }
+        if let u = urlCache[item.id] { return u }
+        var stale = false
+        var resolved: URL?
+        if let u = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) {
+            resolved = u
+        } else if let u = try? URL(resolvingBookmarkData: data, options: [.withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) {
+            resolved = u
+        }
+        if let resolved {
+            urlCache[item.id] = resolved
+            if stale, let fresh = try? resolved.bookmarkData(), let i = items.firstIndex(where: { $0.id == item.id }) {
+                items[i].bookmark = fresh
+                items[i].name = resolved.lastPathComponent
+                save()
+            }
+        }
+        return resolved
+    }
+
+    func addFile(_ url: URL) {
+        let data = (try? url.bookmarkData(options: [.withSecurityScope])) ?? (try? url.bookmarkData())
+        guard let data else { return }
+        items.insert(ShelfItem(kind: .file, name: url.lastPathComponent, bookmark: data), at: 0)
+        save()
+    }
+
+    func addText(_ s: String) {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        items.insert(ShelfItem(kind: .text, name: String(t.prefix(40)), text: t), at: 0)
+        save()
+    }
+
+    func addLink(_ u: URL) {
+        items.insert(ShelfItem(kind: .link, name: u.host ?? u.absoluteString, text: u.absoluteString), at: 0)
+        save()
+    }
+
+    func remove(_ item: ShelfItem) {
+        items.removeAll { $0.id == item.id }
+        urlCache[item.id] = nil
+        save()
+    }
+
+    func clear() {
+        items.removeAll()
+        urlCache.removeAll()
+        save()
+    }
+
+    var fileURLs: [URL] { items.compactMap { url(for: $0) } }
+
+    /// Accepts dropped providers (files, links, text). Returns true if something was handled.
+    @discardableResult
+    func ingest(_ providers: [NSItemProvider]) -> Bool {
+        var handled = false
+        for p in providers {
+            if p.hasItemConformingToTypeIdentifier("public.file-url") {
+                handled = true
+                p.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, _ in
+                    var url: URL?
+                    if let d = item as? Data { url = URL(dataRepresentation: d, relativeTo: nil) }
+                    else if let u = item as? URL { url = u }
+                    guard let url else { return }
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self.addFile(url) } }
+                }
+            } else if p.hasItemConformingToTypeIdentifier("public.url") {
+                handled = true
+                p.loadItem(forTypeIdentifier: "public.url", options: nil) { item, _ in
+                    var url: URL?
+                    if let d = item as? Data { url = URL(dataRepresentation: d, relativeTo: nil) }
+                    else if let u = item as? URL { url = u }
+                    guard let url else { return }
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self.addLink(url) } }
+                }
+            } else if p.canLoadObject(ofClass: NSString.self) {
+                handled = true
+                _ = p.loadObject(ofClass: NSString.self) { obj, _ in
+                    guard let s = obj as? String else { return }
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            if let u = URL(string: s.trimmingCharacters(in: .whitespacesAndNewlines)), let sc = u.scheme, sc.hasPrefix("http") {
+                                self.addLink(u)
+                            } else { self.addText(s) }
+                        }
+                    }
+                }
+            }
+        }
+        return handled
+    }
+
+    // Actions
+
+    func quickLook(_ item: ShelfItem) {
+        guard let u = url(for: item) else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/qlmanage")
+            p.arguments = ["-p", u.path]
+            p.standardOutput = Pipe(); p.standardError = Pipe()
+            try? p.run()
+        }
+    }
+
+    func open(_ item: ShelfItem) {
+        switch item.kind {
+        case .file: if let u = url(for: item) { NSWorkspace.shared.open(u) }
+        case .link: if let s = item.text, let u = URL(string: s) { NSWorkspace.shared.open(u) }
+        case .text:
+            if let s = item.text { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string) }
+        }
+    }
+
+    func reveal(_ item: ShelfItem) {
+        if let u = url(for: item) { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+    }
+
+    func airDropAll() {
+        var objs: [Any] = fileURLs
+        for i in items where i.kind == .link { if let s = i.text, let u = URL(string: s) { objs.append(u) } }
+        for i in items where i.kind == .text { if let s = i.text { objs.append(s) } }
+        guard !objs.isEmpty else { return }
+        NSSharingService(named: .sendViaAirDrop)?.perform(withItems: objs)
+    }
+
+    func provider(for item: ShelfItem) -> NSItemProvider {
+        switch item.kind {
+        case .file:
+            if let u = url(for: item) { return NSItemProvider(contentsOf: u) ?? NSItemProvider(object: u as NSURL) }
+            return NSItemProvider()
+        case .link:
+            if let s = item.text, let u = URL(string: s) { return NSItemProvider(object: u as NSURL) }
+            return NSItemProvider()
+        case .text:
+            return NSItemProvider(object: (item.text ?? "") as NSString)
+        }
+    }
+}
+
+// MARK: - Module
+
+@MainActor
+final class ShelfModule: NotchModule, NotchDropZoneProvider, ObservableObject {
     let id = "shelf"
     let title = "Shelf"
     let symbol = "tray.full.fill"
     let category = ModuleCategory.files
     let summary = "Park files in the notch and drag them out later."
     let hasNotchTab = true
+    let dropZoneOrder = 0
+    var preferredHeight: CGFloat { 150 }
 
-    func notchView() -> AnyView { AnyView(Text("Shelf coming soon").foregroundStyle(Theme.secondary)) }
+    private let store = ShelfStore.shared
+
+    func start() { store.load() }
+
+    func notchView() -> AnyView { AnyView(ShelfTabView(store: store)) }
+    func dropZoneView() -> AnyView { AnyView(ShelfDropZone(store: store)) }
+
+    func widgetView() -> AnyView? { AnyView(ShelfWidget(store: store)) }
+
+    func settingsView() -> AnyView? { AnyView(ShelfSettings(store: store)) }
+
+    func quickActions() -> [QuickAction] {
+        [
+            QuickAction(id: "shelf.open", title: "Open Shelf", symbol: "tray.full", keywords: ["shelf", "files"]) { Notch.open(tab: "shelf") },
+            QuickAction(id: "shelf.clear", title: "Clear Shelf", symbol: "trash", keywords: ["shelf", "empty"]) { ShelfStore.shared.clear() },
+            QuickAction(id: "shelf.airdrop", title: "AirDrop Shelf", symbol: "airplayaudio", keywords: ["shelf", "share"]) { ShelfStore.shared.airDropAll() },
+        ]
+    }
+}
+
+// MARK: - Views
+
+private struct ShelfDropZone: View {
+    @ObservedObject var store: ShelfStore
+    @State private var targeted = false
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(systemName: targeted ? "tray.and.arrow.down.fill" : "tray.full.fill")
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(targeted ? Theme.accent : .white)
+            Text("Shelf").font(.system(size: 12, weight: .semibold))
+            Text(store.items.isEmpty ? "Drop to park" : "\(store.items.count) parked")
+                .font(.system(size: 10)).foregroundStyle(Theme.secondary)
+        }
+        .notchStyle()
+        .frame(width: 150, height: 130)
+        .background(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).fill(targeted ? Theme.cardHover : Theme.card))
+        .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
+            .strokeBorder(targeted ? Theme.accent : Theme.stroke, style: StrokeStyle(lineWidth: targeted ? 1.5 : 0.5, dash: targeted ? [] : [4, 3])))
+        .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $targeted) { providers in store.ingest(providers) }
+    }
+}
+
+private struct ShelfWidget: View {
+    @ObservedObject var store: ShelfStore
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Image(systemName: "tray.full.fill").foregroundStyle(Theme.accent)
+            Spacer()
+            Text("\(store.items.count)").font(.system(size: 22, weight: .bold, design: .rounded))
+            Text(store.items.count == 1 ? "item parked" : "items parked").font(.system(size: 10)).foregroundStyle(Theme.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(10)
+        .notchStyle()
+    }
+}
+
+private struct ShelfTabView: View {
+    @ObservedObject var store: ShelfStore
+    @State private var targeted = false
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                NotchLabel(text: "Shelf")
+                Text("\(store.items.count)").font(.system(size: 10)).foregroundStyle(Theme.tertiary)
+                Spacer()
+                if !store.items.isEmpty {
+                    NotchIconButton(symbol: "airplayaudio", size: 22, help: "AirDrop all") { store.airDropAll() }
+                    NotchIconButton(symbol: "xmark", size: 22, help: "Clear shelf") { store.clear() }
+                }
+            }
+            if store.items.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "tray.and.arrow.down").font(.system(size: 24)).foregroundStyle(Theme.tertiary)
+                    Text("Drag files, links or text to the notch to park them here")
+                        .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(store.items) { item in ShelfItemView(store: store, item: item) }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .frame(maxHeight: .infinity)
+            }
+        }
+        .padding(.horizontal, 4)
+        .notchStyle()
+        .background(RoundedRectangle(cornerRadius: Theme.radius).fill(targeted ? Theme.cardHover.opacity(0.5) : .clear))
+        .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $targeted) { store.ingest($0) }
+    }
+}
+
+private struct ShelfItemView: View {
+    @ObservedObject var store: ShelfStore
+    let item: ShelfItem
+    @State private var hover = false
+    @State private var thumb: NSImage?
+
+    var body: some View {
+        VStack(spacing: 4) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card)
+                content
+            }
+            .frame(width: 74, height: 74)
+            .overlay(alignment: .topTrailing) {
+                if hover {
+                    Button { store.remove(item) } label: {
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 15)).foregroundStyle(.white, Color.black.opacity(0.7))
+                    }
+                    .buttonStyle(.plain).padding(2)
+                }
+            }
+            Text(item.name).font(.system(size: 10)).lineLimit(1).truncationMode(.middle)
+                .foregroundStyle(Theme.secondary).frame(width: 74)
+        }
+        .onHover { hover = $0 }
+        .onTapGesture(count: 2) { store.open(item) }
+        .onDrag { store.provider(for: item) }
+        .contextMenu {
+            Button(item.kind == .text ? "Copy" : "Open") { store.open(item) }
+            if item.kind == .file {
+                Button("Quick Look") { store.quickLook(item) }
+                Button("Reveal in Finder") { store.reveal(item) }
+            }
+            Button("Remove") { store.remove(item) }
+        }
+        .task(id: item.id) { await loadThumb() }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch item.kind {
+        case .file:
+            if let thumb { Image(nsImage: thumb).resizable().scaledToFit().padding(5) }
+            else if let u = store.url(for: item) { Image(nsImage: NSWorkspace.shared.icon(forFile: u.path)).resizable().scaledToFit().padding(10) }
+            else { Image(systemName: "questionmark.folder").font(.system(size: 24)).foregroundStyle(Theme.tertiary) }
+        case .link:
+            VStack(spacing: 4) {
+                Image(systemName: "link").font(.system(size: 20)).foregroundStyle(Theme.accent)
+                Text(item.text ?? "").font(.system(size: 8)).lineLimit(2).foregroundStyle(Theme.secondary).padding(.horizontal, 4)
+            }
+        case .text:
+            Text(item.text ?? "").font(.system(size: 9)).lineLimit(5).foregroundStyle(.white.opacity(0.85))
+                .padding(6).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+
+    private func loadThumb() async {
+        guard item.kind == .file, let url = await MainActor.run(body: { store.url(for: item) }) else { return }
+        let req = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 74, height: 74),
+                                               scale: NSScreen.main?.backingScaleFactor ?? 2, representationTypes: .thumbnail)
+        if let rep = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: req) {
+            await MainActor.run { thumb = rep.nsImage }
+        }
+    }
+}
+
+private struct ShelfSettings: View {
+    @ObservedObject var store: ShelfStore
+    var body: some View {
+        Form {
+            Section("Shelf") {
+                LabeledContent("Parked items", value: "\(store.items.count)")
+                Button("Clear shelf", role: .destructive) { store.clear() }.disabled(store.items.isEmpty)
+                Button("AirDrop all") { store.airDropAll() }.disabled(store.items.isEmpty)
+            }
+            Section {
+                Text("Stored in ~/Library/Application Support/BetterNotch/shelf.json. Files are referenced, not copied.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
 }
