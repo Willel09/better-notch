@@ -37,6 +37,9 @@ enum ModuleList {
             HomebrewModule(),
             TodayModule(),
             DisplaysModule(),
+            UpdatesModule(),
+            RadialModule(),
+            CleaningModule(),
         ]
     }
 }
