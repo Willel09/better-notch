@@ -113,6 +113,7 @@ struct GeneralSettings: View {
                     .onChange(of: accent) { s.accentHex = NSColor(accent).hexString }
                 Toggle("Live activities beside the notch", isOn: $s.showLiveActivities)
                 Toggle("Haptic feedback on open", isOn: $s.haptics)
+                Toggle("Hide when an app is fullscreen", isOn: $s.hideInFullscreen)
             }
             .formStyle(.grouped)
             HStack {

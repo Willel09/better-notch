@@ -25,6 +25,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ModuleRegistry.shared.startEnabled()
         rebuildWindows()
         statusBar = StatusBarController()
+        FullscreenWatcher.shared.onChange = { [weak self] in
+            guard let self else { return }
+            for c in self.controllers { c.setHidden(FullscreenWatcher.shared.isFullscreen(c.vm.screen)) }
+        }
 
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.rebuildWindows() }

@@ -107,7 +107,10 @@ final class ModuleRegistry: ObservableObject {
         if let saved = UserDefaults.standard.array(forKey: enabledKey) as? [String] {
             enabledIDs = Set(saved)
         } else {
-            enabledIDs = Set(all.filter { $0.defaultEnabled }.map { $0.id })
+            // First launch: a calm starter set. Everything else is one toggle away in Features.
+            let starter: Set<String> = ["dashboard", "media", "calendar", "weather", "shelf", "dropactions", "hud", "battery",
+                                        "clipboard", "toggles", "timer", "system", "mixer"]
+            enabledIDs = Set(all.filter { starter.contains($0.id) && $0.defaultEnabled }.map { $0.id })
         }
         let savedOrder = UserDefaults.standard.array(forKey: orderKey) as? [String] ?? []
         let ids = all.map { $0.id }

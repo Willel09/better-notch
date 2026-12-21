@@ -62,6 +62,15 @@ final class NotchWindowController {
         panel.setFrame(CGRect(x: f.midX - c.width / 2, y: f.maxY - c.height, width: c.width, height: c.height), display: true)
     }
 
+    private(set) var hidden = false
+
+    func setHidden(_ h: Bool) {
+        guard h != hidden else { return }
+        hidden = h
+        if h { vm.collapse(); panel.ignoresMouseEvents = true }
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.2; panel.animator().alphaValue = h ? 0 : 1 }
+    }
+
     func close() {
         monitors.forEach { NSEvent.removeMonitor($0) }
         monitors.removeAll()
@@ -107,6 +116,7 @@ final class NotchWindowController {
     }
 
     private func track(_ p: CGPoint) {
+        if hidden { return }
         let inside = vm.islandRect.contains(p)
         panel.ignoresMouseEvents = !inside
         vm.hovering = inside
