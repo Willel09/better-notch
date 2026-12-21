@@ -30,6 +30,13 @@ enum ModuleList {
             CaptureModule(),
             CameraModule(),
             MixerModule(),
+            QuitGuardModule(),
+            MouseModule(),
+            SwitcherModule(),
+            SnippetsModule(),
+            HomebrewModule(),
+            TodayModule(),
+            DisplaysModule(),
         ]
     }
 }
