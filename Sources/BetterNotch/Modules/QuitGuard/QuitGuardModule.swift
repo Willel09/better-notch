@@ -49,7 +49,9 @@ final class QuitGuardModule: NotchModule, ObservableObject {
     private var holdStart: Date?
     private var holdKey: Int64 = -1
     private var completedKey: Int64 = -1
-    private var lastPress: [Int64: Date] = [:]
+    private var lastPress: [Int64: (date: Date, pid: pid_t)] = [:]
+    private var holdPID: pid_t = -1
+    private var activationObserver: NSObjectProtocol?
     private var hideWork: DispatchWorkItem?
 
     // MARK: prefs (read live from UserDefaults)
@@ -65,6 +67,17 @@ final class QuitGuardModule: NotchModule, ObservableObject {
     // MARK: lifecycle
 
     func start() {
+        if activationObserver == nil {
+            activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.cancelHold()
+                    self.lastPress.removeAll()
+                    self.hideOverlay()
+                }
+            }
+        }
         installTap()
         if tap == nil {
             retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -79,6 +92,7 @@ final class QuitGuardModule: NotchModule, ObservableObject {
 
     func stop() {
         retryTimer?.invalidate(); retryTimer = nil
+        if let o = activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); activationObserver = nil }
         removeTap()
         cancelHold()
         lastPress.removeAll()
@@ -142,53 +156,76 @@ final class QuitGuardModule: NotchModule, ObservableObject {
         guard isProtected(InputAppList.frontmostID()) else { return false }
         if isRepeat { return mode == "hold" }
 
-        let verb = key == 12 ? "quit" : "close window in"
-        let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? "this app"
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else { return false }
+        let pid = frontApp.processIdentifier
+        let app = frontApp.localizedName ?? "this app"
         let keyName = key == 12 ? "⌘Q" : "⌘W"
 
         if mode == "double" {
             let now = Date()
-            if let last = lastPress[key], now.timeIntervalSince(last) <= 1.0 {
+            if let last = lastPress[key], last.pid == pid, now.timeIntervalSince(last.date) <= 1.0 {
                 lastPress[key] = nil
-                hideOverlay()
-                perform(key: CGKeyCode(key), flags: f)
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.hideOverlay()
+                        self?.perform(key: CGKeyCode(key), flags: f, pid: pid)
+                    }
+                }
                 return true
             }
-            lastPress[key] = now
-            progress.label = key == 12 ? "Press \(keyName) again to quit \(app)" : "Press \(keyName) again to close in \(app)"
-            showOverlay(bar: false)
-            scheduleHide(after: 1.0)
+            lastPress[key] = (now, pid)
+            let label = key == 12 ? "Press \(keyName) again to quit \(app)" : "Press \(keyName) again to close in \(app)"
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.lastPress[key]?.pid == pid else { return }
+                    self.progress.label = label
+                    self.showOverlay(bar: false)
+                    self.scheduleHide(after: 1.0)
+                }
+            }
             return true
         }
 
         // hold mode
-        _ = verb
         cancelHold()
         holdKey = key
+        holdPID = pid
         holdStart = Date()
         progress.value = 0
-        progress.label = key == 12 ? "Hold \(keyName) to quit \(app)" : "Hold \(keyName) to close window in \(app)"
-        showOverlay(bar: true)
+        let label = key == 12 ? "Hold \(keyName) to quit \(app)" : "Hold \(keyName) to close window in \(app)"
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.holdKey == key, self.holdPID == pid else { return }
+                self.progress.label = label
+                self.showOverlay(bar: true)
+            }
+        }
         let flags = f
         let dur = max(0.2, holdDuration)
         holdTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] t in
             Task { @MainActor in
                 guard let self, let start = self.holdStart else { return }
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier != self.holdPID {
+                    self.cancelHold()
+                    return
+                }
                 let p = Date().timeIntervalSince(start) / dur
                 self.progress.value = min(p, 1)
                 if p >= 1 {
                     let k = self.holdKey
+                    let pid = self.holdPID
                     self.cancelHold(keepCompleted: true)
                     self.completedKey = k
                     self.hideOverlay()
-                    self.perform(key: CGKeyCode(k), flags: flags)
+                    self.perform(key: CGKeyCode(k), flags: flags, pid: pid)
                 }
             }
         }
         return true
     }
 
-    private func perform(key: CGKeyCode, flags: CGEventFlags) {
+    private func perform(key: CGKeyCode, flags: CGEventFlags, pid: pid_t) {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
         for down in [true, false] {
             guard let e = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down) else { continue }
             e.flags = flags
@@ -200,6 +237,7 @@ final class QuitGuardModule: NotchModule, ObservableObject {
     private func cancelHold(keepCompleted: Bool = false) {
         holdTimer?.invalidate(); holdTimer = nil
         holdStart = nil
+        holdPID = -1
         if holdKey >= 0 {
             holdKey = -1
             if !keepCompleted { hideOverlay() }

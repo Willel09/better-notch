@@ -35,6 +35,7 @@ final class SnippetExpander {
         tap = nil
         source = nil
         buffer = ""
+        SnippetPaster.cancel()
     }
 
     private func installTapIfPossible() {
@@ -105,10 +106,18 @@ final class SnippetExpander {
             .max(by: { $0.trigger.count < $1.trigger.count }) else { return }
 
         buffer = ""
-        guard !owner.isFrontmostExcluded() else { return }
-        let clipboard = NSPasteboard.general.string(forType: .string) ?? ""
-        let rendered = SnippetTemplate.render(match.text, clipboard: clipboard)
-        SnippetPaster.type(rendered.text, cursorTail: rendered.cursorTail, deleting: match.trigger.count)
+        // Keep the tap callback cheap: clipboard reads and rendering happen on the next main-queue turn.
+        let template = match.text
+        let count = match.trigger.count
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let owner = self.owner, self.tap != nil else { return }
+                guard !owner.isFrontmostExcluded() else { return }
+                let clipboard = NSPasteboard.general.string(forType: .string) ?? ""
+                let rendered = SnippetTemplate.render(template, clipboard: clipboard)
+                SnippetPaster.type(rendered.text, cursorTail: rendered.cursorTail, deleting: count)
+            }
+        }
     }
 
     private static func characters(of event: CGEvent) -> String {
@@ -132,16 +141,30 @@ private func snippetEventTapCallback(proxy: CGEventTapProxy, type: CGEventType, 
 }
 
 /// Replaces typed text by pasting: backspaces, then ⌘V, then the clipboard is put back.
+/// Every posted batch re-checks that the target app is still frontmost, and `cancel()` aborts pending steps.
 @MainActor
 enum SnippetPaster {
+    private static var generation = 0
+
+    /// Aborts any pending sequence (used by stop()).
+    static func cancel() { generation &+= 1 }
+
     /// Deletes `deleting` characters before the caret, pastes `text`, then moves the caret left `cursorTail` times.
     static func type(_ text: String, cursorTail: Int, deleting: Int) {
         guard Permissions.isGranted(.accessibility) else { return }
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        generation &+= 1
+        let token = generation
+        func valid() -> Bool {
+            token == generation && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        }
+        guard valid() else { return }
         for _ in 0..<max(0, deleting) {
             postKey(CGKeyCode(kVK_Delete))
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             MainActor.assumeIsolated {
+                guard valid() else { return }
                 let pasteboard = NSPasteboard.general
                 let previous = snapshot(pasteboard)
                 pasteboard.clearContents()
@@ -154,11 +177,12 @@ enum SnippetPaster {
                 if cursorTail > 0 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                         MainActor.assumeIsolated {
+                            guard valid() else { return }
                             for _ in 0..<cursorTail { postKey(CGKeyCode(kVK_LeftArrow)) }
                         }
                     }
                 }
-                // Restore only if nothing else was copied in the meantime.
+                // Always restore our own clipboard write, even when the sequence was cancelled.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                     MainActor.assumeIsolated {
                         if pasteboard.changeCount == written { restore(previous, to: pasteboard) }
