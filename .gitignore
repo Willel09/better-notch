@@ -1,0 +1,4 @@
+.build/
+build/
+Tools/notchctl
+.DS_Store
