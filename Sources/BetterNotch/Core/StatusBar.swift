@@ -25,6 +25,7 @@ final class StatusBarController: NSObject {
         if NSApp.currentEvent?.type == .rightMouseUp {
             let m = NSMenu()
             m.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",").target = self
+            m.addItem(withTitle: "Welcome Tour…", action: #selector(openOnboarding), keyEquivalent: "").target = self
             m.addItem(.separator())
             m.addItem(withTitle: "Quit Better Notch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
             item.menu = m
@@ -39,6 +40,7 @@ final class StatusBarController: NSObject {
     }
 
     @objc private func openSettings() { SettingsWindow.show(module: nil) }
+    @objc private func openOnboarding() { OnboardingWindow.show() }
 }
 
 struct MenuBarPanel: View {

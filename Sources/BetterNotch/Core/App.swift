@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case "collapse": Notch.collapse()
                 case "enable": ModuleRegistry.shared.setEnabled(arg, true)
                 case "disable": ModuleRegistry.shared.setEnabled(arg, false)
+                case "onboarding": OnboardingWindow.show()
                 case "settings": SettingsWindow.show(module: arg.isEmpty ? nil : arg)
                 default: break
                 }
@@ -57,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if !UserDefaults.standard.bool(forKey: "core.onboarded") {
             UserDefaults.standard.set(true, forKey: "core.onboarded")
-            SettingsWindow.show(module: nil)
+            OnboardingWindow.show()
         }
     }
 
