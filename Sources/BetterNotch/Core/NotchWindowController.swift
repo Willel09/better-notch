@@ -39,22 +39,31 @@ final class NotchWindowController {
         panel.orderFrontRegardless()
         installMonitors()
 
-        NotificationCenter.default.addObserver(forName: .notchOpenTab, object: nil, queue: .main) { [weak self] n in
+        observers.append(NotificationCenter.default.addObserver(forName: .notchOpenTab, object: nil, queue: .main) { [weak self] n in
             MainActor.assumeIsolated {
-                guard let self, let id = n.object as? String, self.isPrimary else { return }
+                guard let self, let id = n.object as? String, self.isPrimary, !self.hidden else { return }
+                self.cancelPendingWork()
                 self.vm.select(id)
                 if self.vm.state != .expanded { self.vm.state = .collapsed; self.vm.expand() }
                 self.vm.pinned = true
                 self.panel.ignoresMouseEvents = false
             }
-        }
-        NotificationCenter.default.addObserver(forName: .notchCollapse, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.vm.collapse() }
-        }
+        })
+        observers.append(NotificationCenter.default.addObserver(forName: .notchCollapse, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cancelPendingWork(); self?.vm.collapse() }
+        })
     }
 
-    /// The screen that receives "open tab" requests (built-in or main).
-    var isPrimary: Bool { vm.screen == NotchApp.primaryScreen() }
+    private var observers: [NSObjectProtocol] = []
+
+    /// The controller that receives "open tab" requests (built-in screen if shown, else the first).
+    static weak var primary: NotchWindowController?
+    var isPrimary: Bool { Self.primary === self }
+
+    private func cancelPendingWork() {
+        hoverWork?.cancel(); hoverWork = nil
+        leaveWork?.cancel(); leaveWork = nil
+    }
 
     func layout() {
         let f = vm.screen.frame
@@ -67,13 +76,17 @@ final class NotchWindowController {
     func setHidden(_ h: Bool) {
         guard h != hidden else { return }
         hidden = h
+        cancelPendingWork()
         if h { vm.collapse(); panel.ignoresMouseEvents = true }
         NSAnimationContext.runAnimationGroup { $0.duration = 0.2; panel.animator().alphaValue = h ? 0 : 1 }
     }
 
     func close() {
+        cancelPendingWork()
         monitors.forEach { NSEvent.removeMonitor($0) }
         monitors.removeAll()
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers.removeAll()
         panel.orderOut(nil)
     }
 
@@ -100,13 +113,13 @@ final class NotchWindowController {
             mouseIsDown = false
             if vm.state == .dropping {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                    guard let self, !self.mouseIsDown, !self.vm.islandRect.contains(NSEvent.mouseLocation) else { return }
+                    guard let self, self.vm.state == .dropping, !self.mouseIsDown, !self.vm.islandRect.contains(NSEvent.mouseLocation) else { return }
                     self.vm.collapse()
                 }
             }
         case .leftMouseDragged:
             let draggingContent = NSPasteboard(name: .drag).changeCount != dragChangeCount
-            if draggingContent {
+            if draggingContent, !hidden, vm.state != .overlay {
                 let zone = CGRect(x: vm.screen.frame.midX - 260, y: vm.screen.frame.maxY - 110, width: 520, height: 111)
                 if zone.contains(p) { vm.beginDrop() }
             }
@@ -129,7 +142,7 @@ final class NotchWindowController {
                     let w = DispatchWorkItem { [weak self] in
                         guard let self else { return }
                         self.hoverWork = nil
-                        if self.vm.islandRect.contains(NSEvent.mouseLocation) { self.vm.expand(); self.panel.ignoresMouseEvents = false }
+                        if !self.hidden, self.vm.state == .collapsed, self.vm.islandRect.contains(NSEvent.mouseLocation) { self.vm.expand(); self.panel.ignoresMouseEvents = false }
                     }
                     hoverWork = w
                     DispatchQueue.main.asyncAfter(deadline: .now() + AppSettings.shared.hoverDelay, execute: w)
@@ -145,7 +158,7 @@ final class NotchWindowController {
                 let w = DispatchWorkItem { [weak self] in
                     guard let self else { return }
                     self.leaveWork = nil
-                    if !self.vm.islandRect.contains(NSEvent.mouseLocation), !self.modalUIActive { self.vm.collapse(); self.panel.ignoresMouseEvents = true }
+                    if !self.vm.pinned, !self.vm.islandRect.contains(NSEvent.mouseLocation), !self.modalUIActive { self.vm.collapse(); self.panel.ignoresMouseEvents = true }
                 }
                 leaveWork = w
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: w)

@@ -43,8 +43,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated {
                 guard let cmd = n.object as? String else { return }
                 let parts = cmd.split(separator: ":", maxSplits: 1).map(String.init)
+                guard let command = parts.first else { return }
                 let arg = parts.count > 1 ? parts[1] : ""
-                switch parts[0] {
+                switch command {
                 case "open": ModuleRegistry.shared.setEnabled(arg, true); Notch.open(tab: arg)
                 case "collapse": Notch.collapse()
                 case "enable": ModuleRegistry.shared.setEnabled(arg, true)
@@ -70,9 +71,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let screens: [NSScreen]
         switch AppSettings.shared.displayMode {
         case .all: screens = NSScreen.screens
-        case .main: screens = [NSScreen.main ?? NSScreen.screens[0]]
+        case .main: screens = [NSScreen.main ?? NSScreen.screens.first].compactMap { $0 }
         case .builtIn: screens = [NotchApp.primaryScreen()].compactMap { $0 }
         }
         controllers = screens.map { NotchWindowController(screen: $0) }
+        for c in controllers { c.setHidden(FullscreenWatcher.shared.isFullscreen(c.vm.screen)) }
+        let primary = NotchApp.primaryScreen()
+        NotchWindowController.primary = controllers.first { $0.vm.screen == primary } ?? controllers.first
     }
 }

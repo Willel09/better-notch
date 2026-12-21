@@ -115,6 +115,7 @@ struct ShortcutRecorder: View {
             if current != nil { Button { set(nil) } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.borderless) }
         }
         .onAppear { current = Shortcut.load(key, default: defaultShortcut) }
+        .onDisappear { if recording { stop() } }
     }
 
     private func start() {

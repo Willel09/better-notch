@@ -28,6 +28,7 @@ final class NotchViewModel: ObservableObject {
     let hasPhysicalNotch: Bool
 
     private var bag = Set<AnyCancellable>()
+    private var stateBeforeOverlay: NotchState = .collapsed
 
     init(screen: NSScreen) {
         self.screen = screen
@@ -45,7 +46,12 @@ final class NotchViewModel: ObservableObject {
         NotchOverlay.shared.$item.sink { [weak self] item in
             guard let self else { return }
             withAnimation(.notchSpring) {
-                if item != nil { self.state = .overlay } else if self.state == .overlay { self.state = .collapsed }
+                if item != nil {
+                    if self.state != .overlay { self.stateBeforeOverlay = self.state == .expanded && self.pinned ? .expanded : .collapsed }
+                    self.state = .overlay
+                } else if self.state == .overlay {
+                    self.state = self.stateBeforeOverlay
+                }
             }
         }.store(in: &bag)
     }

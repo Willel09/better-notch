@@ -11,7 +11,7 @@ enum Shell {
         if let env { p.environment = ProcessInfo.processInfo.environment.merging(env) { $1 } }
         let pipe = Pipe()
         p.standardOutput = pipe
-        p.standardError = Pipe()
+        p.standardError = FileHandle.nullDevice // an undrained pipe can deadlock chatty tools
         do { try p.run() } catch { return ("", -1) }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
