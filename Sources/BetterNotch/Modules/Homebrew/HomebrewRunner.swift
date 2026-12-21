@@ -56,6 +56,7 @@ final class BrewRunner: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: [Job] = []
     private var active = false
+    private var cancelled = false
     private var process: Process?
 
     func enqueue(_ job: Job) {
@@ -70,6 +71,7 @@ final class BrewRunner: @unchecked Sendable {
         lock.lock()
         let dropped = pending
         pending.removeAll()
+        cancelled = true
         let running = process
         lock.unlock()
         post {
@@ -85,6 +87,7 @@ final class BrewRunner: @unchecked Sendable {
             return
         }
         active = true
+        cancelled = false
         let job = pending.removeFirst()
         lock.unlock()
         DispatchQueue.global(qos: .utility).async { [self] in
@@ -96,6 +99,10 @@ final class BrewRunner: @unchecked Sendable {
         post { job.onLine(job.label) }
         var outputs: [Output] = []
         for step in job.steps {
+            guard !lock.withLock({ cancelled }) else {
+                outputs.append(Output(status: -2, text: "Cancelled"))
+                break
+            }
             guard let path = BrewCLI.path else {
                 outputs.append(Output(status: -1, text: "Homebrew is not installed"))
                 break
@@ -122,12 +129,17 @@ final class BrewRunner: @unchecked Sendable {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
+        lock.lock()
+        guard !cancelled else {
+            lock.unlock()
+            return Output(status: -2, text: "Cancelled")
+        }
         do {
             try process.run()
         } catch {
+            lock.unlock()
             return Output(status: -1, text: error.localizedDescription)
         }
-        lock.lock()
         self.process = process
         lock.unlock()
 

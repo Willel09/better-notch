@@ -22,28 +22,48 @@ final class ShelfStore: ObservableObject {
     static let shared = ShelfStore()
     @Published private(set) var items: [ShelfItem] = []
     private var urlCache: [UUID: URL] = [:]
+    private let storageQueue = DispatchQueue(label: "bn.shelf.storage", qos: .utility)
+    private var editsDuringLoad: [(inout [ShelfItem]) -> Void]?
 
-    private static var fileURL: URL {
+    nonisolated private static var fileURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("BetterNotch", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("shelf.json")
     }
 
-    private init() { load() }
+    private init() {}
 
     func load() {
-        let url = Self.fileURL
-        if let data = try? Data(contentsOf: url), let decoded = try? JSONDecoder().decode([ShelfItem].self, from: data) {
-            items = decoded
+        guard editsDuringLoad == nil else { return }
+        editsDuringLoad = []
+        storageQueue.async {
+            let decoded = (try? Data(contentsOf: Self.fileURL))
+                .flatMap { try? JSONDecoder().decode([ShelfItem].self, from: $0) }
+            DispatchQueue.main.async {
+                var loaded = decoded ?? self.items
+                let edits = self.editsDuringLoad ?? []
+                self.editsDuringLoad = nil
+                for edit in edits { edit(&loaded) }
+                self.items = loaded
+                if !edits.isEmpty { self.save() }
+            }
         }
+    }
+
+    private func edit(_ change: @escaping (inout [ShelfItem]) -> Void) {
+        if editsDuringLoad != nil {
+            editsDuringLoad?.append(change)
+            return
+        }
+        change(&items)
+        save()
     }
 
     private func save() {
         let snapshot = items
-        let url = Self.fileURL
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: url, options: .atomic) }
+        storageQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: Self.fileURL, options: .atomic) }
         }
     }
 
@@ -59,10 +79,12 @@ final class ShelfStore: ObservableObject {
         }
         if let resolved {
             urlCache[item.id] = resolved
-            if stale, let fresh = try? resolved.bookmarkData(), let i = items.firstIndex(where: { $0.id == item.id }) {
-                items[i].bookmark = fresh
-                items[i].name = resolved.lastPathComponent
-                save()
+            if stale, let fresh = try? resolved.bookmarkData() {
+                edit { items in
+                    guard let i = items.firstIndex(where: { $0.id == item.id }) else { return }
+                    items[i].bookmark = fresh
+                    items[i].name = resolved.lastPathComponent
+                }
             }
         }
         return resolved
@@ -71,32 +93,30 @@ final class ShelfStore: ObservableObject {
     func addFile(_ url: URL) {
         let data = (try? url.bookmarkData(options: [.withSecurityScope])) ?? (try? url.bookmarkData())
         guard let data else { return }
-        items.insert(ShelfItem(kind: .file, name: url.lastPathComponent, bookmark: data), at: 0)
-        save()
+        let item = ShelfItem(kind: .file, name: url.lastPathComponent, bookmark: data)
+        edit { $0.insert(item, at: 0) }
     }
 
     func addText(_ s: String) {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        items.insert(ShelfItem(kind: .text, name: String(t.prefix(40)), text: t), at: 0)
-        save()
+        let item = ShelfItem(kind: .text, name: String(t.prefix(40)), text: t)
+        edit { $0.insert(item, at: 0) }
     }
 
     func addLink(_ u: URL) {
-        items.insert(ShelfItem(kind: .link, name: u.host ?? u.absoluteString, text: u.absoluteString), at: 0)
-        save()
+        let item = ShelfItem(kind: .link, name: u.host ?? u.absoluteString, text: u.absoluteString)
+        edit { $0.insert(item, at: 0) }
     }
 
     func remove(_ item: ShelfItem) {
-        items.removeAll { $0.id == item.id }
         urlCache[item.id] = nil
-        save()
+        edit { $0.removeAll { $0.id == item.id } }
     }
 
     func clear() {
-        items.removeAll()
         urlCache.removeAll()
-        save()
+        edit { $0.removeAll() }
     }
 
     var fileURLs: [URL] { items.compactMap { url(for: $0) } }
@@ -149,7 +169,8 @@ final class ShelfStore: ObservableObject {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/qlmanage")
             p.arguments = ["-p", u.path]
-            p.standardOutput = Pipe(); p.standardError = Pipe()
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
             try? p.run()
         }
     }

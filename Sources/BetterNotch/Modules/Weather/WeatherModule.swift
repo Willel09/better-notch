@@ -28,7 +28,7 @@ final class WeatherModule: NotchModule, ObservableObject {
         refresh()
         timer?.invalidate()
         let t = Timer(timeInterval: 15 * 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            MainActor.assumeIsolated { self?.refresh() }
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
@@ -39,6 +39,8 @@ final class WeatherModule: NotchModule, ObservableObject {
         timer = nil
         loadTask?.cancel()
         loadTask = nil
+        locator.cancel()
+        isLoading = false
     }
 
     /// Called after the user changes the city, location or units.
@@ -46,11 +48,12 @@ final class WeatherModule: NotchModule, ObservableObject {
 
     func refresh() {
         loadTask?.cancel()
+        locator.cancel()
         generation += 1
         let gen = generation
         isLoading = true
         loadTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             let prefs = WeatherPrefs.current
             var latitude = prefs.lat
             var longitude = prefs.lon
@@ -67,6 +70,7 @@ final class WeatherModule: NotchModule, ObservableObject {
                 }
             }
 
+            guard !Task.isCancelled else { return }
             do {
                 let snap = try await WeatherAPI.forecast(latitude: latitude, longitude: longitude, placeName: place)
                 guard !Task.isCancelled else { return }
@@ -128,22 +132,22 @@ enum WeatherPrefs {
 /// One-shot location lookup. Resolves to nil on denial, error or after a timeout.
 @MainActor
 final class WeatherLocator: NSObject, CLLocationManagerDelegate {
-    private let manager = CLLocationManager()
+    // Each lookup owns its manager, so late delegate callbacks identify their original request.
+    private var manager: CLLocationManager?
     private var continuation: CheckedContinuation<CLLocationCoordinate2D?, Never>?
     private var timeoutTask: Task<Void, Never>?
 
-    override init() {
-        super.init()
-        manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyKilometer
-    }
-
     func currentCoordinate() async -> CLLocationCoordinate2D? {
-        finish(nil)
+        cancel()
         return await withCheckedContinuation { cont in
+            let manager = CLLocationManager()
+            self.manager = manager
             continuation = cont
+            manager.delegate = self
+            manager.desiredAccuracy = kCLLocationAccuracyKilometer
             timeoutTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 12_000_000_000)
+                guard !Task.isCancelled, self.manager === manager else { return }
                 self.finish(nil)
             }
             switch manager.authorizationStatus {
@@ -154,9 +158,14 @@ final class WeatherLocator: NSObject, CLLocationManagerDelegate {
         }
     }
 
+    func cancel() { finish(nil) }
+
     private func finish(_ coordinate: CLLocationCoordinate2D?) {
         timeoutTask?.cancel()
         timeoutTask = nil
+        manager?.delegate = nil
+        manager?.stopUpdatingLocation()
+        manager = nil
         let cont = continuation
         continuation = nil
         cont?.resume(returning: coordinate)
@@ -164,18 +173,24 @@ final class WeatherLocator: NSObject, CLLocationManagerDelegate {
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         let coordinate = locations.last?.coordinate
-        Task { @MainActor in self.finish(coordinate) }
+        Task { @MainActor in
+            guard self.manager === manager else { return }
+            self.finish(coordinate)
+        }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        Task { @MainActor in self.finish(nil) }
+        Task { @MainActor in
+            guard self.manager === manager else { return }
+            self.finish(nil)
+        }
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         Task { @MainActor in
-            guard self.continuation != nil else { return }
-            switch self.manager.authorizationStatus {
-            case .authorized, .authorizedAlways: self.manager.requestLocation()
+            guard self.manager === manager else { return }
+            switch manager.authorizationStatus {
+            case .authorized, .authorizedAlways: manager.requestLocation()
             case .denied, .restricted: self.finish(nil)
             default: break
             }

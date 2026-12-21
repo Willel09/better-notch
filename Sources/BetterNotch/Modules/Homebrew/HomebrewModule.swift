@@ -77,6 +77,7 @@ final class HomebrewModule: NotchModule, ObservableObject {
                 self.status = self.failureMessage(outputs)
                 return
             }
+            let generation = self.generation
             Task.detached(priority: .utility) {
                 let installed = BrewParse.installed(
                     formulaNames: BrewParse.names(outputs[0].text),
@@ -84,7 +85,7 @@ final class HomebrewModule: NotchModule, ObservableObject {
                     infoJSON: outputs[2].text)
                 let outdated = BrewParse.outdated(outputs[3].text)
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.generation == generation else { return }
                     self.installed = installed
                     self.outdated = outdated
                     self.status = outdated.isEmpty
@@ -161,10 +162,11 @@ final class HomebrewModule: NotchModule, ObservableObject {
         enqueue("Searching “\(term)”…", [BrewRunner.Step(args: ["search", term])]) { [weak self] outputs in
             guard let self, self.searchTerm == term else { return }
             let text = outputs.first?.text ?? ""
+            let generation = self.generation
             Task.detached(priority: .utility) {
                 let found = BrewParse.search(text)
                 await MainActor.run { [weak self] in
-                    guard let self, self.searchTerm == term else { return }
+                    guard let self, self.generation == generation, self.searchTerm == term else { return }
                     self.results = found
                     self.searching = false
                     self.status = found.isEmpty ? "No results for “\(term)”" : "\(found.count) results"

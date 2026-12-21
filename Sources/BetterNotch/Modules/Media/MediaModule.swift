@@ -41,6 +41,7 @@ final class MediaModule: NotchModule, ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var distObservers: [NSObjectProtocol] = []
     private var busy = false
+    private var generation = 0
     private var lastActive: MediaPlayerKind?
     private let queue = DispatchQueue(label: "betternotch.media.applescript")
     private var lyricsTask: Task<Void, Never>?
@@ -62,22 +63,31 @@ final class MediaModule: NotchModule, ObservableObject {
 
     // MARK: Lifecycle
     func start() {
+        let generation = self.generation
         let ws = NSWorkspace.shared.notificationCenter
         for n in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             observers.append(ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.evaluateRunning() }
+                MainActor.assumeIsolated {
+                    guard let self, self.generation == generation else { return }
+                    self.evaluateRunning()
+                }
             })
         }
         let dc = DistributedNotificationCenter.default()
         for n in ["com.spotify.client.PlaybackStateChanged", "com.apple.Music.playerInfo"] {
             distObservers.append(dc.addObserver(forName: NSNotification.Name(n), object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.poll() }
+                MainActor.assumeIsolated {
+                    guard let self, self.generation == generation else { return }
+                    self.poll()
+                }
             })
         }
         evaluateRunning()
     }
 
     func stop() {
+        generation += 1
+        busy = false
         timer?.invalidate(); timer = nil
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         observers = []
@@ -93,8 +103,12 @@ final class MediaModule: NotchModule, ObservableObject {
         let any = MediaPlayerKind.allCases.contains { AppleScript.isRunning($0.bundleID) }
         if any {
             if timer == nil {
+                let generation = self.generation
                 timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.poll() }
+                    MainActor.assumeIsolated {
+                        guard let self, self.generation == generation else { return }
+                        self.poll()
+                    }
                 }
             }
             poll()
@@ -127,12 +141,13 @@ final class MediaModule: NotchModule, ObservableObject {
         let kinds = MediaPlayerKind.allCases.filter { AppleScript.isRunning($0.bundleID) }
         guard !kinds.isEmpty else { evaluateRunning(); return }
         busy = true
+        let generation = self.generation
         queue.async { [weak self] in
             var infos: [Info] = []
             for k in kinds { if let i = MediaModule.query(k) { infos.append(i) } }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self else { return }
+                    guard let self, self.generation == generation else { return }
                     self.busy = false
                     self.apply(infos)
                 }
@@ -230,12 +245,9 @@ final class MediaModule: NotchModule, ObservableObject {
             } else if i.kind == .music {
                 image = await Task.detached { MediaModule.musicArtwork() }.value
             }
-            guard !Task.isCancelled, let image else { return }
-            await MainActor.run {
-                guard let self, self.trackKey == key else { return }
-                self.artwork = image
-                self.updateActivity()
-            }
+            guard !Task.isCancelled, let image, let self, self.trackKey == key else { return }
+            self.artwork = image
+            self.updateActivity()
         }
     }
 
@@ -274,12 +286,9 @@ final class MediaModule: NotchModule, ObservableObject {
         lyricsStatus = "Looking for lyrics…"
         lyricsTask = Task { [weak self] in
             let synced = await MediaLyricsStore.fetch(title: i.title, artist: i.artist, album: i.album, duration: i.duration)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard let self, self.trackKey == key else { return }
-                self.lyrics = synced.map(MediaLyricsStore.parse) ?? []
-                self.lyricsStatus = self.lyrics.isEmpty ? "No synced lyrics" : ""
-            }
+            guard !Task.isCancelled, let self, self.trackKey == key else { return }
+            self.lyrics = synced.map(MediaLyricsStore.parse) ?? []
+            self.lyricsStatus = self.lyrics.isEmpty ? "No synced lyrics" : ""
         }
     }
 
@@ -298,9 +307,15 @@ final class MediaModule: NotchModule, ObservableObject {
           tell application id "\(p.bundleID)" to \(body)
         end if
         """
+        let generation = self.generation
         queue.async { [weak self] in
             _ = AppleScript.run(src)
-            if refresh { DispatchQueue.main.async { MainActor.assumeIsolated { self?.poll() } } }
+            if refresh {
+                DispatchQueue.main.async {
+                    guard let self, self.generation == generation else { return }
+                    self.poll()
+                }
+            }
         }
     }
 
