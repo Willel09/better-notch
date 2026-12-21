@@ -75,6 +75,10 @@ final class TasksModule: NotchModule, ObservableObject {
             return ($0.dueDate ?? .distantFuture) < ($1.dueDate ?? .distantFuture)
         }
     }
+    /// Read-only view for other modules (Today, Command Bar).
+    struct PublicTask: Identifiable { let id: String; let title: String; let due: Date?; let completed: Bool }
+    var publicTasks: [PublicTask] { items.map { PublicTask(id: $0.id, title: $0.title, due: $0.dueDate, completed: $0.completed) } }
+
     fileprivate var trash: [TasksItem] {
         let now = Date()
         return saved.filter { Self.isInTrash($0, now: now) }

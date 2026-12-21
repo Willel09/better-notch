@@ -59,8 +59,21 @@ final class TodayModule: NotchModule, ObservableObject {
     private var reminderFetch: Any?
     private var generation = 0
 
+    /// Tasks module items due today (skips ones already shown as reminders).
+    fileprivate var tasks: [TodayEntry] {
+        guard let t = ModuleRegistry.shared.module("tasks") as? TasksModule, ModuleRegistry.shared.isEnabled("tasks") else { return [] }
+        let cal = Calendar.current
+        let reminderIDs = Set(reminders.map(\.id))
+        return t.publicTasks.compactMap { task in
+            guard let due = task.due, cal.isDate(due, inSameDayAs: now), !reminderIDs.contains("reminder:\(task.id)") else { return nil }
+            let comps = cal.dateComponents([.hour, .minute], from: due)
+            return TodayEntry(id: "task:\(task.id)", title: task.title, date: due, allDay: comps.hour == 0 && comps.minute == 0,
+                              kind: .reminder, completed: task.completed)
+        }
+    }
+
     fileprivate var timeline: [TodayEntry] {
-        var entries = events + reminders
+        var entries = events + reminders + tasks
         let marker = TodayEntry(id: "now", title: "Now", date: now, allDay: false, kind: .now)
         entries.append(marker)
         if showBedtime {
@@ -70,7 +83,7 @@ final class TodayModule: NotchModule, ObservableObject {
     }
 
     fileprivate var upcoming: [TodayEntry] {
-        Array(ordered((events + reminders).filter { !$0.isPast(at: now) }).prefix(2))
+        Array(ordered((events + reminders + tasks).filter { !$0.isPast(at: now) }).prefix(2))
     }
 
     fileprivate var freeTime: String {
