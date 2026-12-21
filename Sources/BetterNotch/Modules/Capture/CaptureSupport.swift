@@ -51,10 +51,13 @@ enum CaptureStore {
         let folders = [screenshotFolder, recordingFolder].filter { seen.insert($0.path).inserted }
         var items: [(URL, Date)] = []
         for folder in folders {
+            let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
             let urls = (try? FileManager.default.contentsOfDirectory(
-                at: folder, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles])) ?? []
+                at: folder, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])) ?? []
             for u in urls where imageExtensions.contains(u.pathExtension.lowercased()) || videoExtensions.contains(u.pathExtension.lowercased()) {
-                let d = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                guard let values = try? u.resourceValues(forKeys: keys),
+                      values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                let d = values.contentModificationDate ?? .distantPast
                 items.append((u, d))
             }
         }
@@ -64,9 +67,10 @@ enum CaptureStore {
     static func isVideo(_ url: URL) -> Bool { videoExtensions.contains(url.pathExtension.lowercased()) }
     static func isImage(_ url: URL) -> Bool { imageExtensions.contains(url.pathExtension.lowercased()) }
 
-    static func copyImageToPasteboard(_ image: NSImage) {
+    @discardableResult
+    static func copyImageToPasteboard(_ image: NSImage) -> Bool {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.writeObjects([image])
+        return NSPasteboard.general.writeObjects([image])
     }
 
     static func pngData(_ image: NSImage) -> Data? {
@@ -87,7 +91,6 @@ final class CaptureRegionSelector {
     static func cancel() { current?.finish(nil) }
     private var windows: [NSWindow] = []
     private var completion: ((CGRect?) -> Void)?
-    private var previousPolicy: NSApplication.ActivationPolicy?
 
     static func select(_ done: @escaping (CGRect?) -> Void) {
         current?.finish(nil)
@@ -98,7 +101,9 @@ final class CaptureRegionSelector {
     }
 
     private func show() {
-        for screen in NSScreen.screens {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { finish(nil); return }
+        for screen in screens {
             let w = CapSelectionWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
             w.level = .screenSaver
             w.isOpaque = false
@@ -115,12 +120,10 @@ final class CaptureRegionSelector {
             windows.append(w)
         }
         NSApp.activate(ignoringOtherApps: true)
-        NSCursor.crosshair.push()
     }
 
     private func finish(_ rect: CGRect?) {
         guard completion != nil else { return }
-        NSCursor.pop()
         windows.forEach { $0.orderOut(nil) }
         windows.removeAll()
         let done = completion
@@ -156,12 +159,12 @@ private final class CapSelectionView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        current = convert(event.locationInWindow, from: nil)
+        current = clampedPoint(event)
         needsDisplay = true
     }
 
     override func mouseUp(with event: NSEvent) {
-        current = convert(event.locationInWindow, from: nil)
+        current = clampedPoint(event)
         guard let sel = selection, sel.width > 8, sel.height > 8, let window else { onFinish?(nil); return }
         let screenRect = window.convertToScreen(convert(sel, to: nil))
         onFinish?(screenRect)
@@ -169,6 +172,12 @@ private final class CapSelectionView: NSView {
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { onFinish?(nil) } else { super.keyDown(with: event) }
+    }
+
+    private func clampedPoint(_ event: NSEvent) -> NSPoint {
+        let point = convert(event.locationInWindow, from: nil)
+        return NSPoint(x: min(max(point.x, bounds.minX), bounds.maxX),
+                       y: min(max(point.y, bounds.minY), bounds.maxY))
     }
 
     override func draw(_ dirtyRect: NSRect) {

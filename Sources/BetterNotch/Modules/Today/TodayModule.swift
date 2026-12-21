@@ -124,7 +124,7 @@ final class TodayModule: NotchModule, ObservableObject {
             Task { @MainActor in self?.refresh() }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in self?.tick() }
         }
         refresh()
     }
@@ -141,14 +141,18 @@ final class TodayModule: NotchModule, ObservableObject {
         reminders = []
     }
 
-    fileprivate func request(_ kind: PermissionKind) {
-        let completion: @Sendable (Bool, Error?) -> Void = { [weak self] _, _ in
-            Task { @MainActor in self?.refresh() }
-        }
-        switch kind {
-        case .calendars: Permissions.eventStore.requestFullAccessToEvents(completion: completion)
-        case .reminders: Permissions.eventStore.requestFullAccessToReminders(completion: completion)
-        default: break
+    fileprivate func accessChanged() { refresh() }
+
+    /// Cheap minute tick: moves the "now" marker; refetches only when the day or permissions changed.
+    private func tick() {
+        guard timer != nil else { return }
+        let cal = Calendar.autoupdatingCurrent
+        let dayChanged = day.map { !cal.isDate($0.start, inSameDayAs: Date()) } ?? true
+        if dayChanged || hasCalendarAccess != Permissions.isGranted(.calendars)
+            || hasReminderAccess != Permissions.isGranted(.reminders) {
+            refresh()
+        } else {
+            now = Date()
         }
     }
 
@@ -186,7 +190,7 @@ final class TodayModule: NotchModule, ObservableObject {
             eventFetch = Task { [weak self] in
                 let worker = Task.detached(priority: .utility) {
                     let predicate = store.predicateForEvents(withStart: today.start, end: today.end, calendars: nil)
-                    return store.events(matching: predicate).compactMap(Self.eventEntry)
+                    return store.events(matching: predicate).compactMap { Self.eventEntry($0, on: today) }
                 }
                 let entries = await withTaskCancellationHandler {
                     await worker.value
@@ -200,12 +204,23 @@ final class TodayModule: NotchModule, ObservableObject {
             events = []
         }
         if showReminders, hasReminderAccess {
-            reminderFetch = store.fetchReminders(matching: store.predicateForReminders(in: nil)) { [weak self] items in
-                let entries = items?.compactMap { Self.reminderEntry($0, on: today, calendar: calendar) } ?? []
+            // Bounded queries (due today / completed today) instead of loading every reminder.
+            let open = store.predicateForIncompleteReminders(withDueDateStarting: today.start, ending: today.end, calendars: nil)
+            let done = store.predicateForCompletedReminders(withCompletionDateStarting: today.start, ending: today.end, calendars: nil)
+            reminderFetch = store.fetchReminders(matching: open) { [weak self] items in
+                let first = items?.compactMap { Self.reminderEntry($0, on: today, calendar: calendar) } ?? []
                 Task { @MainActor in
                     guard let self, self.generation == generation else { return }
-                    self.reminderFetch = nil
-                    self.reminders = entries
+                    self.reminders = first
+                    self.reminderFetch = store.fetchReminders(matching: done) { [weak self] items in
+                        let second = items?.compactMap { Self.reminderEntry($0, on: today, calendar: calendar) } ?? []
+                        Task { @MainActor in
+                            guard let self, self.generation == generation else { return }
+                            self.reminderFetch = nil
+                            let known = Set(first.map(\.id))
+                            self.reminders = first + second.filter { !known.contains($0.id) }
+                        }
+                    }
                 }
             }
         } else {
@@ -213,10 +228,13 @@ final class TodayModule: NotchModule, ObservableObject {
         }
     }
 
-    private nonisolated static func eventEntry(_ event: EKEvent) -> TodayEntry? {
+    private nonisolated static func eventEntry(_ event: EKEvent, on day: DateInterval) -> TodayEntry? {
         guard !Task.isCancelled, event.status != .canceled, let start = event.startDate else { return nil }
+        if event.attendees?.contains(where: { $0.isCurrentUser && $0.participantStatus == .declined }) == true { return nil }
+        // A timed event that began before today continues into it: show it from the start of the day.
+        let shown = max(start, day.start)
         return TodayEntry(id: "event:\(event.eventIdentifier ?? event.calendarItemIdentifier):\(start.timeIntervalSinceReferenceDate)",
-                          title: event.title ?? "Untitled Event", date: start, allDay: event.isAllDay,
+                          title: event.title ?? "Untitled Event", date: shown, allDay: event.isAllDay,
                           kind: .event, end: event.endDate, busy: event.availability != .free)
     }
 
@@ -240,14 +258,18 @@ private struct TodaySettings: View {
 
     var body: some View {
         Form {
-            Section("Sources") {
+            Section {
                 if !module.hasCalendarAccess {
-                    Button("Grant Calendar access") { module.request(.calendars) }
+                    EventKitAccessView(type: .event, compact: true) { module.accessChanged() }
                 }
                 Toggle("Include reminders", isOn: $module.showReminders)
                 if module.showReminders, !module.hasReminderAccess {
-                    Button("Grant Reminders access") { module.request(.reminders) }
+                    EventKitAccessView(type: .reminder, compact: true) { module.accessChanged() }
                 }
+            } header: {
+                Text("Sources")
+            } footer: {
+                Text("Today combines your calendar events, reminders due today and tasks from the Tasks module. Declined events are hidden.")
             }
             Section("Timeline") {
                 Toggle("Show bedtime", isOn: $module.showBedtime)
@@ -264,7 +286,8 @@ private struct TodayNotchView: View {
     @ObservedObject var module: TodayModule
 
     var body: some View {
-        HStack(spacing: 10) {
+        let timeline = module.timeline
+        return HStack(spacing: 10) {
             NotchCard {
                 VStack(alignment: .leading, spacing: 5) {
                     NotchLabel(text: module.now.formatted(.dateTime.weekday(.wide)))
@@ -274,7 +297,7 @@ private struct TodayNotchView: View {
                     Group {
                         Label(module.hasCalendarAccess ? "\(module.events.count) events" : "Events unavailable", systemImage: "calendar")
                         if module.showReminders {
-                            Label(module.hasReminderAccess ? "\(module.reminders.count) reminders" : "Reminders unavailable", systemImage: "list.bullet")
+                            Label(module.hasReminderAccess ? "\(module.reminders.filter { !$0.completed }.count) reminders" : "Reminders unavailable", systemImage: "list.bullet")
                         }
                         if ModuleRegistry.shared.isEnabled("tasks") {
                             Label("\(module.tasks.filter { !$0.completed }.count) tasks left", systemImage: "checkmark.circle")
@@ -284,15 +307,19 @@ private struct TodayNotchView: View {
                     Spacer(minLength: 3)
                     Text(module.freeTime).fontWeight(.semibold).foregroundStyle(Theme.accent).lineLimit(1)
                     if !module.hasCalendarAccess {
-                        Button("Grant Calendar access") { module.request(.calendars) }
-                            .controlSize(.small)
+                        Button(EventKitAccess.state(.event) == .notDetermined ? "Grant Calendar access" : "Open Settings") {
+                            if EventKitAccess.state(.event) == .notDetermined {
+                                EventKitAccess.request(.event) { module.accessChanged() }
+                            } else { EventKitAccess.openSettings(.event) }
+                        }
+                        .controlSize(.small)
                     }
                 }
                 .foregroundStyle(Theme.secondary)
             }
             .frame(width: 162)
             NotchCard {
-                if module.timeline.count <= 1, module.hasCalendarAccess {
+                if timeline.count <= 1, module.hasCalendarAccess {
                     VStack(spacing: 6) {
                         Image(systemName: "sun.horizon").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
                         Text("Your day is clear").font(.system(size: 12, weight: .semibold))
@@ -301,11 +328,14 @@ private struct TodayNotchView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ScrollView(showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(module.timeline) { entry in row(entry) }
+                    ScrollViewReader { proxy in
+                        ScrollView(showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(timeline) { entry in row(entry).id(entry.id) }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onAppear { proxy.scrollTo("now", anchor: .center) }
                     }
                 }
             }
@@ -327,6 +357,7 @@ private struct TodayNotchView: View {
                 .accessibilityHidden(true)
             Text(entry.title).lineLimit(1).strikethrough(entry.completed)
                 .font(.system(size: 12, weight: entry.kind == .now ? .semibold : .regular))
+                .help(entry.title)
             if entry.kind == .now {
                 Rectangle().fill(Theme.accent.opacity(0.7)).frame(height: 1).accessibilityHidden(true)
             }
@@ -357,7 +388,7 @@ private struct TodayWidget: View {
             }
             ForEach(module.upcoming) { entry in
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(entry.title).fontWeight(.medium).lineLimit(1)
+                    Text(entry.title).fontWeight(.medium).lineLimit(1).help(entry.title)
                     Text(entry.allDay ? "All day" : entry.date.formatted(date: .omitted, time: .shortened))
                         .font(.system(size: 10)).foregroundStyle(Theme.accent)
                 }

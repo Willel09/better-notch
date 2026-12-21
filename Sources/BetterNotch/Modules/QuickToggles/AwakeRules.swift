@@ -4,9 +4,9 @@ import IOKit.ps
 /// Separate assertion so an expiring manual timer cannot cancel an active rule.
 @MainActor
 final class AwakeRules: ObservableObject {
-    @AppStorage(prefKey("toggles", "onPower")) var onPower = false { didSet { configure() } }
-    @AppStorage(prefKey("toggles", "external")) var external = false { didSet { configure() } }
-    @AppStorage(prefKey("toggles", "awakeApps")) private var apps = "" { didSet { configure() } }
+    @AppStorage(prefKey("toggles", "onPower")) var onPower = false { didSet { objectWillChange.send(); configure() } }
+    @AppStorage(prefKey("toggles", "external")) var external = false { didSet { objectWillChange.send(); configure() } }
+    @AppStorage(prefKey("toggles", "awakeApps")) private var apps = "" { didSet { objectWillChange.send(); configure() } }
     @Published private(set) var reason: String?
     private var running = false
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []

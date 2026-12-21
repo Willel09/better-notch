@@ -26,7 +26,8 @@ enum OnboardingWindow {
         w.isReleasedWhenClosed = false
         let delegate = OnboardingCloseDelegate()
         w.delegate = delegate
-        w.contentView = NSHostingView(rootView: OnboardingFlow(close: { [weak w] in w?.close() }))
+        w.contentView = NSHostingView(rootView: OnboardingFlow(rerun: UserDefaults.standard.bool(forKey: "core.onboarded"),
+                                                               close: { [weak w] in w?.close() }))
         w.center()
         closeDelegate = delegate
         window = w
@@ -35,6 +36,9 @@ enum OnboardingWindow {
     }
 
     fileprivate static func releaseWindow() {
+        // Marked done only once the tour was actually seen through or closed, not when it was shown
+        // (quitting mid-tour shows it again next launch).
+        UserDefaults.standard.set(true, forKey: "core.onboarded")
         window = nil
         closeDelegate = nil
     }
@@ -50,17 +54,16 @@ private final class OnboardingCloseDelegate: NSObject, NSWindowDelegate {
 
 // MARK: - Presets
 
-private let onboardingEssentialIDs = ["dashboard", "media", "calendar", "weather", "shelf", "dropactions", "hud", "battery",
-                                      "clipboard", "toggles", "timer", "system", "mixer"]
-private let onboardingDeveloperExtraIDs = ["aiagents", "codehosting", "commandbar", "scratchpad", "utilities", "homebrew", "snippets"]
-
 private enum OnboardingPreset: String, CaseIterable, Identifiable {
-    case essentials, developer, everything
+    case current, essentials, developer, everything
 
     var id: String { rawValue }
 
+    static func choices(rerun: Bool) -> [OnboardingPreset] { rerun ? allCases : [.essentials, .developer, .everything] }
+
     var title: String {
         switch self {
+        case .current: return "Keep current"
         case .essentials: return "Essentials"
         case .developer: return "Developer"
         case .everything: return "Everything"
@@ -69,14 +72,16 @@ private enum OnboardingPreset: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
+        case .current: return "Leave your installed features exactly as they are."
         case .essentials: return "Media, calendar, weather and the everyday basics."
         case .developer: return "Essentials plus AI agents, code hosting and a command bar."
-        case .everything: return "Every module Better Notch ships with."
+        case .everything: return "Every module, except the camera mirror."
         }
     }
 
     var symbol: String {
         switch self {
+        case .current: return "checkmark.seal"
         case .essentials: return "square.grid.2x2"
         case .developer: return "hammer"
         case .everything: return "sparkles"
@@ -86,9 +91,10 @@ private enum OnboardingPreset: String, CaseIterable, Identifiable {
     @MainActor
     var moduleIDs: [String] {
         switch self {
-        case .essentials: return onboardingEssentialIDs
-        case .developer: return onboardingEssentialIDs + onboardingDeveloperExtraIDs
-        case .everything: return ModuleRegistry.shared.all.map { $0.id }.filter { $0 != "camera" }
+        case .current: return ModuleRegistry.shared.all.map(\.id).filter { ModuleRegistry.shared.isEnabled($0) }
+        case .essentials: return ModulePresets.essentials
+        case .developer: return ModulePresets.developer
+        case .everything: return ModulePresets.everything
         }
     }
 
@@ -99,11 +105,19 @@ private enum OnboardingPreset: String, CaseIterable, Identifiable {
 // MARK: - Flow
 
 private struct OnboardingFlow: View {
+    let rerun: Bool
     let close: () -> Void
 
     @ObservedObject private var registry = ModuleRegistry.shared
     @State private var step = 0
-    @State private var preset: OnboardingPreset = .essentials
+    @State private var preset: OnboardingPreset
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(rerun: Bool, close: @escaping () -> Void) {
+        self.rerun = rerun
+        self.close = close
+        _preset = State(initialValue: rerun ? .current : .essentials)
+    }
 
     private let stepCount = 4
 
@@ -112,7 +126,7 @@ private struct OnboardingFlow: View {
             ZStack {
                 switch step {
                 case 0: OnboardingWelcomeStep()
-                case 1: OnboardingPresetStep(selection: $preset)
+                case 1: OnboardingPresetStep(selection: $preset, choices: OnboardingPreset.choices(rerun: rerun))
                 case 2: OnboardingPermissionsStep()
                 default: OnboardingDoneStep(close: close)
                 }
@@ -145,7 +159,7 @@ private struct OnboardingFlow: View {
                     Capsule()
                         .fill(i == step ? Theme.accent : Color.secondary.opacity(0.3))
                         .frame(width: i == step ? 18 : 6, height: 6)
-                        .animation(.easeInOut(duration: 0.2), value: step)
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: step)
                 }
             }
             .accessibilityLabel("Step \(step + 1) of \(stepCount)")
@@ -171,14 +185,12 @@ private struct OnboardingFlow: View {
 
     private func go(to target: Int) {
         guard (0..<stepCount).contains(target) else { return }
-        withAnimation(.easeInOut(duration: 0.2)) { step = target }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { step = target }
     }
 
     private func applyPreset(_ preset: OnboardingPreset) {
-        let ids = Set(preset.moduleIDs)
-        for module in registry.all {
-            registry.setEnabled(module.id, ids.contains(module.id))
-        }
+        guard preset != .current else { return }
+        registry.apply(preset: preset.moduleIDs)
     }
 }
 
@@ -257,6 +269,7 @@ private struct OnboardingBenefit: View {
 
 private struct OnboardingPresetStep: View {
     @Binding var selection: OnboardingPreset
+    let choices: [OnboardingPreset]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -267,7 +280,7 @@ private struct OnboardingPresetStep: View {
             }
 
             HStack(spacing: 12) {
-                ForEach(OnboardingPreset.allCases) { preset in
+                ForEach(choices) { preset in
                     OnboardingPresetCard(preset: preset, isSelected: preset == selection) {
                         selection = preset
                     }
@@ -345,7 +358,7 @@ private struct OnboardingPermissionsStep: View {
     @State private var granted: [PermissionKind: Bool] = [:]
     @State private var needed: [(kind: PermissionKind, users: [String])] = []
 
-    private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    private let ticker = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -377,6 +390,7 @@ private struct OnboardingPermissionsStep: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear(perform: refresh)
         .onReceive(ticker) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .permissionsChanged)) { _ in refresh() }
     }
 
     private func refresh() {
@@ -453,13 +467,18 @@ private struct OnboardingDoneStep: View {
     let close: () -> Void
 
     @ObservedObject private var settings = AppSettings.shared
+    private var hasNotch: Bool { NSScreen.screens.contains { $0.safeAreaInsets.top > 0 } }
 
     var body: some View {
         VStack(spacing: 20) {
             VStack(spacing: 6) {
-                Text("Hover the notch to open it")
+                Text(settings.openTrigger == .hover ? "Hover the notch to open it" : "Click the notch to open it")
                     .font(.title2.bold())
-                Text("Move your pointer to the notch, or click it if you prefer.")
+                Text(hasNotch ? "It lives around your Mac's camera, at the top center of the screen."
+                              : "Your Mac has no notch, so Better Notch draws one at the top center of the screen.")
+                    .foregroundStyle(.secondary)
+                Text("The menu bar icon has quick actions and Settings.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             }
 
@@ -486,7 +505,7 @@ private struct OnboardingDoneStep: View {
 
             Button {
                 close()
-                Notch.open(tab: "dashboard")
+                Notch.open(tab: AppSettings.shared.lastTab)
             } label: {
                 Text("Finish")
                     .frame(minWidth: 120)
@@ -501,6 +520,7 @@ private struct OnboardingDoneStep: View {
 
 private struct OnboardingNotchIllustration: View {
     @State private var pulse = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
@@ -516,7 +536,9 @@ private struct OnboardingNotchIllustration: View {
                 .opacity(pulse ? 0.35 : 1)
                 .offset(x: 72)
         }
+        .accessibilityHidden(true)
         .onAppear {
+            guard !reduceMotion else { return }
             withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) {
                 pulse = true
             }

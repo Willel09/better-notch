@@ -1,6 +1,5 @@
 import AppKit
 import ImageIO
-import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -49,12 +48,14 @@ struct MediaImageJob: Sendable {
 }
 
 enum MediaImageError: LocalizedError {
-    case unreadable, unsupported(String), writeFailed, pdfUnreadable([String])
+    case unreadable, unsupported(String), writeFailed, pdfUnreadable([String]), tooLarge, invalidLogo
     var errorDescription: String? {
         switch self {
         case .unreadable: "Could not read the image."
         case .unsupported(let f): "This Mac cannot write \(f)."
         case .writeFailed: "Could not write the output file."
+        case .tooLarge: "The image exceeds the 40-megapixel output limit. Choose a smaller size."
+        case .invalidLogo: "Could not read the watermark logo."
         case .pdfUnreadable(let names):
             names.isEmpty ? "No pages to add." : "No PDF created. Unreadable: \(names.prefix(5).joined(separator: ", "))\(names.count > 5 ? " and \(names.count - 5) more" : "")."
         }
@@ -70,12 +71,18 @@ enum MediaImageEngine {
         let w = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0, h = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
         guard w > 0, h > 0 else { throw MediaImageError.unreadable }
 
-        var maxPixel = max(w, h)
+        let longest = max(w, h)
+        var maxPixel = longest
         switch job.resize {
         case .none: break
         case .longSide: maxPixel = max(16, min(job.longSide, 20000))
-        case .percent: maxPixel = max(16, Int(Double(max(w, h)) * Double(max(1, job.percent)) / 100))
+        case .percent:
+            let scaled = Double(longest) * Double(min(400, max(5, job.percent))) / 100
+            guard scaled <= 40_000_000 else { throw MediaImageError.tooLarge }
+            maxPixel = max(1, Int(scaled.rounded()))
         }
+        let ratio = Double(maxPixel) / Double(longest)
+        guard Double(w) * ratio * Double(h) * ratio <= 40_000_000, maxPixel <= 20_000 else { throw MediaImageError.tooLarge }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,   // bakes in EXIF orientation
@@ -83,16 +90,18 @@ enum MediaImageEngine {
         ]
         guard var image = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { throw MediaImageError.unreadable }
 
-        let hasWatermark = !job.watermarkText.trimmingCharacters(in: .whitespaces).isEmpty || job.watermarkImage != nil
-        if hasWatermark || (job.format == .jpeg && image.alphaInfo != .none && image.alphaInfo != .noneSkipLast && image.alphaInfo != .noneSkipFirst) {
-            image = composite(image, job: job, flattenWhite: job.format == .jpeg) ?? image
+        let hasWatermark = !job.watermarkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || job.watermarkImage != nil
+        let hasAlpha = image.alphaInfo != .none && image.alphaInfo != .noneSkipLast && image.alphaInfo != .noneSkipFirst
+        let imageSide = max(image.width, image.height)
+        if hasWatermark || (job.format == .jpeg && hasAlpha) || imageSide != maxPixel {
+            image = try composite(image, job: job, flattenWhite: job.format == .jpeg, scale: Double(maxPixel) / Double(imageSide))
         }
 
         let folder = job.outputFolder ?? url.deletingLastPathComponent().appendingPathComponent("Converted", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         guard !job.suffix.contains("/") else { throw MediaImageError.writeFailed }
         let name = url.deletingPathExtension().lastPathComponent + job.suffix
-        let out = CaptureStore.unique(folder.appendingPathComponent(name).appendingPathExtension(job.format.ext))
+        let out = folder.appendingPathComponent(name).appendingPathExtension(job.format.ext)
 
         let work = try MediaVideoModel.makeWorkDir()
         defer { try? FileManager.default.removeItem(at: work) }
@@ -119,11 +128,12 @@ enum MediaImageEngine {
         return try MediaVideoModel.moveWithoutOverwriting(temp, to: out)
     }
 
-    private static func composite(_ image: CGImage, job: MediaImageJob, flattenWhite: Bool) -> CGImage? {
-        let w = image.width, h = image.height
+    private static func composite(_ image: CGImage, job: MediaImageJob, flattenWhite: Bool, scale: Double) throws -> CGImage {
+        let w = max(1, Int((Double(image.width) * scale).rounded()))
+        let h = max(1, Int((Double(image.height) * scale).rounded()))
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw MediaImageError.writeFailed }
         let full = CGRect(x: 0, y: 0, width: w, height: h)
         if flattenWhite { ctx.setFillColor(NSColor.white.cgColor); ctx.fill(full) }
         ctx.draw(image, in: full)
@@ -131,12 +141,13 @@ enum MediaImageEngine {
         let gc = NSGraphicsContext(cgContext: ctx, flipped: false)
         let previous = NSGraphicsContext.current
         NSGraphicsContext.current = gc
+        defer { NSGraphicsContext.current = previous }
         let shorter = CGFloat(min(w, h))
         let margin = shorter * 0.03
 
         // Resolve watermark as an NSImage so text and logo share placement code.
         var mark: NSImage?
-        let text = job.watermarkText.trimmingCharacters(in: .whitespaces)
+        let text = job.watermarkText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.isEmpty {
             let font = NSFont.systemFont(ofSize: max(10, shorter * job.watermarkScale), weight: .semibold)
             let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.5)
@@ -148,14 +159,21 @@ enum MediaImageEngine {
                 (text as NSString).draw(at: NSPoint(x: font.pointSize * 0.2, y: font.pointSize * 0.2), withAttributes: attrs)
                 return true
             }
-        } else if let logo = job.watermarkImage, let img = NSImage(contentsOf: logo) {
+        } else if let logo = job.watermarkImage {
+            guard let source = CGImageSourceCreateWithURL(logo as CFURL, nil),
+                  let bitmap = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 4096
+                  ] as CFDictionary) else { throw MediaImageError.invalidLogo }
+            let img = NSImage(cgImage: bitmap, size: NSSize(width: bitmap.width, height: bitmap.height))
             let targetH = shorter * max(0.04, job.watermarkScale * 2)
             let ratio = img.size.width / max(1, img.size.height)
             mark = img
             mark?.size = NSSize(width: targetH * ratio, height: targetH)
         }
         if let mark {
-            let s = mark.size
+            let factor = min(1, (CGFloat(w) - margin * 2) / mark.size.width, (CGFloat(h) - margin * 2) / mark.size.height)
+            let s = NSSize(width: mark.size.width * factor, height: mark.size.height * factor)
             func draw(at p: NSPoint) { mark.draw(in: NSRect(origin: p, size: s), from: .zero, operation: .sourceOver, fraction: job.opacity) }
             switch job.position {
             case .bottomRight: draw(at: NSPoint(x: CGFloat(w) - s.width - margin, y: margin))
@@ -167,7 +185,7 @@ enum MediaImageEngine {
                 ctx.saveGState()
                 ctx.translateBy(x: CGFloat(w) / 2, y: CGFloat(h) / 2)
                 ctx.rotate(by: .pi / 8)
-                let stepX = s.width * 1.9, stepY = s.height * 3.2
+                let stepX = max(s.width * 1.9, reachStep(w, h)), stepY = max(s.height * 3.2, reachStep(w, h))
                 let reach = hypot(CGFloat(w), CGFloat(h)) / 2
                 var row = 0
                 var y = -reach
@@ -179,26 +197,46 @@ enum MediaImageEngine {
                 ctx.restoreGState()
             }
         }
-        NSGraphicsContext.current = previous
-        return ctx.makeImage()
+        guard let output = ctx.makeImage() else { throw MediaImageError.writeFailed }
+        return output
     }
+
+    private static func reachStep(_ width: Int, _ height: Int) -> CGFloat { hypot(CGFloat(width), CGFloat(height)) / 80 }
 
     /// Combines images (in order) into one PDF, one page per image.
     static func makePDF(from urls: [URL], to folder: URL) throws -> URL {
-        let doc = PDFDocument()
-        var failed: [String] = []
-        for u in urls {
-            try Task.checkCancellation()
-            guard let img = NSImage(contentsOf: u), let page = PDFPage(image: img) else { failed.append(u.lastPathComponent); continue }
-            doc.insert(page, at: doc.pageCount)
-        }
-        guard failed.isEmpty, doc.pageCount > 0 else { throw MediaImageError.pdfUnreadable(failed) }
+        guard !urls.isEmpty else { throw MediaImageError.pdfUnreadable([]) }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let out = CaptureStore.newURL(prefix: "Images", ext: "pdf", in: folder)
         let work = try MediaVideoModel.makeWorkDir()
         defer { try? FileManager.default.removeItem(at: work) }
         let temp = work.appendingPathComponent("images.pdf")
-        guard doc.write(to: temp) else { throw MediaImageError.writeFailed }
+        guard let pdf = CGContext(temp as CFURL, mediaBox: nil, nil) else { throw MediaImageError.writeFailed }
+        var failed: [String] = []
+        do {
+            for url in urls {
+                try Task.checkCancellation()
+                let wrotePage = autoreleasepool {
+                    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                            kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                            kCGImageSourceThumbnailMaxPixelSize: 6144
+                          ] as CFDictionary) else { return false }
+                    var box = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+                    let mediaBox = withUnsafeBytes(of: &box) { Data($0) }
+                    pdf.beginPDFPage([kCGPDFContextMediaBox: mediaBox] as CFDictionary)
+                    pdf.draw(image, in: box)
+                    pdf.endPDFPage()
+                    return true
+                }
+                if !wrotePage { failed.append(url.lastPathComponent) }
+            }
+        } catch {
+            pdf.closePDF()
+            throw error
+        }
+        pdf.closePDF()
+        guard failed.isEmpty else { throw MediaImageError.pdfUnreadable(failed) }
         try Task.checkCancellation()
         return try MediaVideoModel.moveWithoutOverwriting(temp, to: out)
     }
@@ -223,20 +261,63 @@ final class MediaImageModel: ObservableObject {
     @Published var results: [MediaResultRow] = []
     @Published var running = false
     @Published var progress = 0.0
+    @Published var status = ""
     private var task: Task<Void, Never>?
+    private var importTask: Task<Void, Never>?
 
-    func cancel() { task?.cancel(); task = nil; running = false }
+    func cancel() {
+        guard running else { return }
+        task?.cancel()
+        task = nil
+        running = false
+        status = "Canceled. Completed files were kept."
+    }
+
+    func shutdown() {
+        cancel()
+        importTask?.cancel()
+        importTask = nil
+    }
 
     func add(_ urls: [URL]) {
-        for u in urls {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue {
-                let inner = (try? FileManager.default.contentsOfDirectory(at: u, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-                add(inner.filter { !$0.hasDirectoryPath })
-            } else if let t = UTType(filenameExtension: u.pathExtension.lowercased()), t.conforms(to: .image), !files.contains(u) {
-                files.append(u)
+        guard !running else { status = "Finish or cancel the current batch before adding images."; return }
+        let previous = importTask
+        importTask = Task {
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            let found = await Task.detached(priority: .utility) { Self.imageFiles(in: urls) }.value
+            guard !Task.isCancelled, !running else { return }
+            var seen = Set(files)
+            files.append(contentsOf: found.0.filter { seen.insert($0).inserted })
+            status = found.1
+        }
+    }
+
+    nonisolated private static func imageFiles(in urls: [URL]) -> ([URL], String) {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey]
+        var files: [URL] = []
+        var skipped = 0
+        func isImage(_ url: URL) -> Bool {
+            (try? url.resourceValues(forKeys: keys).isRegularFile) == true &&
+                UTType(filenameExtension: url.pathExtension.lowercased())?.conforms(to: .image) == true
+        }
+        for url in urls where url.isFileURL {
+            let url = url.standardizedFileURL
+            if (try? url.resourceValues(forKeys: keys).isDirectory) == true {
+                if let contents = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys),
+                                                                               options: [.skipsHiddenFiles]) {
+                    files += contents.filter(isImage).sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                } else {
+                    skipped += 1
+                }
+            } else if isImage(url) {
+                files.append(url)
+            } else {
+                skipped += 1
             }
         }
+        if skipped > 0 { return (files, "Skipped \(skipped) unsupported or unreadable item(s).") }
+        return (files, files.isEmpty ? "No images found. Folders are scanned one level deep." : "")
     }
 
     func chooseFiles() {
@@ -261,10 +342,9 @@ final class MediaImageModel: ObservableObject {
 
     func run() {
         guard !running, !files.isEmpty else { return }
-        running = true; progress = 0; results = []
+        running = true; progress = 0; results = []; status = ""
         let jobCopy = job, list = files
         task = Task {
-            var rows: [MediaResultRow] = []
             for (i, f) in list.enumerated() {
                 if Task.isCancelled { return }
                 let worker = Task.detached(priority: .userInitiated) { () -> MediaResultRow in
@@ -283,8 +363,7 @@ final class MediaImageModel: ObservableObject {
                 }
                 let row = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
                 guard !Task.isCancelled else { return }
-                rows.append(row)
-                results = rows
+                results.append(row)
                 progress = Double(i + 1) / Double(list.count)
             }
             running = false
@@ -294,7 +373,7 @@ final class MediaImageModel: ObservableObject {
 
     func makePDF() {
         guard !running, !files.isEmpty else { return }
-        running = true
+        running = true; progress = 0; results = []; status = ""
         let list = files
         let folder = job.outputFolder ?? (list.first?.deletingLastPathComponent().appendingPathComponent("Converted", isDirectory: true) ?? CaptureStore.screenshotFolder)
         task = Task {
@@ -309,6 +388,7 @@ final class MediaImageModel: ObservableObject {
             let row = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             if Task.isCancelled { return }
             results = [row]
+            progress = 1
             running = false
             task = nil
         }
@@ -327,18 +407,21 @@ struct MediaImageToolsView: View {
                 HStack {
                     Text("\(model.files.count) image\(model.files.count == 1 ? "" : "s")").font(.headline)
                     Spacer()
-                    Button("Add…") { model.chooseFiles() }
-                    Button("Clear") { model.files = []; model.results = [] }.disabled(model.files.isEmpty)
+                    Button("Add…") { model.chooseFiles() }.disabled(model.running)
+                    Button("Clear List") { model.files = []; model.results = []; model.status = "" }
+                        .disabled(model.files.isEmpty || model.running)
                 }
                 ZStack {
                     List {
                         ForEach(model.files, id: \.self) { f in
                             HStack {
                                 Image(systemName: "photo")
-                                Text(f.lastPathComponent).lineLimit(1)
+                                Text(f.lastPathComponent).lineLimit(1).help(f.path)
                                 Spacer()
                                 Button { model.files.removeAll { $0 == f } } label: { Image(systemName: "xmark.circle.fill") }
                                     .buttonStyle(.plain).foregroundStyle(.secondary)
+                                    .accessibilityLabel("Remove \(f.lastPathComponent)").help("Remove from list")
+                                    .disabled(model.running)
                             }
                         }
                         if !model.results.isEmpty {
@@ -347,7 +430,10 @@ struct MediaImageToolsView: View {
                                     HStack {
                                         Image(systemName: r.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                             .foregroundStyle(r.ok ? .green : .orange)
-                                        VStack(alignment: .leading) { Text(r.name).lineLimit(1); Text(r.detail).font(.caption).foregroundStyle(.secondary) }
+                                        VStack(alignment: .leading) {
+                                            Text(r.name).lineLimit(1).help(r.name)
+                                            Text(r.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(r.detail)
+                                        }
                                         Spacer()
                                         if let u = r.url { Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([u]) } .controlSize(.small) }
                                     }
@@ -360,15 +446,15 @@ struct MediaImageToolsView: View {
                     }
                 }
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(targeted ? Theme.accent : .clear, lineWidth: 2))
-                .onDrop(of: [.fileURL], isTargeted: $targeted) { providers in
-                    for p in providers {
-                        _ = p.loadObject(ofClass: URL.self) { url, _ in
-                            if let url { Task { @MainActor in model.add([url]) } }
-                        }
-                    }
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard !model.running, urls.contains(where: \.isFileURL) else { return false }
+                    model.add(urls)
                     return true
+                } isTargeted: { targeted = $0 }
+                if model.running {
+                    HStack { ProgressView(value: model.progress); Button("Cancel") { model.cancel() } }
                 }
-                if model.running { ProgressView(value: model.progress) }
+                if !model.status.isEmpty { Text(model.status).font(.caption).lineLimit(2).help(model.status) }
             }
             .frame(minWidth: 280)
 
@@ -376,7 +462,7 @@ struct MediaImageToolsView: View {
                 Section("Output") {
                     Picker("Format", selection: $model.job.format) { ForEach(MediaImageFormat.allCases) { Text($0.rawValue).tag($0) } }
                     if model.job.format.isLossy {
-                        LabeledContent("Quality") { Slider(value: $model.job.quality, in: 0.1...1) }
+                        Slider(value: $model.job.quality, in: 0.1...1) { Text("Quality") }
                     }
                     Picker("Resize", selection: $model.job.resize) { ForEach(MediaResizeMode.allCases) { Text($0.rawValue).tag($0) } }
                     if model.job.resize == .longSide { Stepper("Longest side: \(model.job.longSide) px", value: $model.job.longSide, in: 64...16000, step: 64) }
@@ -385,7 +471,8 @@ struct MediaImageToolsView: View {
                     TextField("File name suffix", text: $model.job.suffix, prompt: Text("e.g. -small"))
                     LabeledContent("Save to") {
                         HStack {
-                            Text(model.job.outputFolder?.lastPathComponent ?? "“Converted” next to originals").foregroundStyle(.secondary).lineLimit(1)
+                            Text(model.job.outputFolder?.lastPathComponent ?? "“Converted” next to originals")
+                                .foregroundStyle(.secondary).lineLimit(1).help(model.job.outputFolder?.path ?? "Converted folder beside each source")
                             Button("Choose…") { model.chooseOutput() }
                             if model.job.outputFolder != nil { Button("Reset") { model.job.outputFolder = nil } }
                         }
@@ -395,14 +482,16 @@ struct MediaImageToolsView: View {
                     TextField("Text", text: $model.job.watermarkText, prompt: Text("© Your name"))
                     LabeledContent("Logo image") {
                         HStack {
-                            Text(model.job.watermarkImage?.lastPathComponent ?? "None").foregroundStyle(.secondary).lineLimit(1)
+                            Text(model.job.watermarkImage?.lastPathComponent ?? "None")
+                                .foregroundStyle(.secondary).lineLimit(1).help(model.job.watermarkImage?.path ?? "No logo")
                             Button("Choose…") { model.chooseLogo() }
                             if model.job.watermarkImage != nil { Button("Remove") { model.job.watermarkImage = nil } }
                         }
                     }
                     Picker("Position", selection: $model.job.position) { ForEach(MediaWatermarkPosition.allCases) { Text($0.rawValue).tag($0) } }
-                    LabeledContent("Opacity") { Slider(value: $model.job.opacity, in: 0.1...1) }
-                    LabeledContent("Size") { Slider(value: $model.job.watermarkScale, in: 0.02...0.15) }
+                    Slider(value: $model.job.opacity, in: 0.1...1) { Text("Opacity") }
+                    Slider(value: $model.job.watermarkScale, in: 0.02...0.15) { Text("Size") }
+                    Text("Text takes precedence over a logo.").font(.caption).foregroundStyle(.secondary)
                 }
                 Section {
                     HStack {
@@ -411,6 +500,8 @@ struct MediaImageToolsView: View {
                         Button("Combine into PDF") { model.makePDF() }.disabled(model.files.isEmpty || model.running)
                     }
                     Text("Originals are never changed; results go to a new file.").font(.caption).foregroundStyle(.secondary)
+                    Text("Conversion uses the first frame of animated images. PDF uses original images in list order, scaled to at most 6,144 px per side.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             .formStyle(.grouped)

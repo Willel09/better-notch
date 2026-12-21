@@ -2,6 +2,20 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Small modal confirmation for destructive actions.
+@MainActor
+enum DashConfirm {
+    static func ask(_ message: String, detail: String, button: String) -> Bool {
+        let a = NSAlert()
+        a.messageText = message
+        a.informativeText = detail
+        a.alertStyle = .warning
+        a.addButton(withTitle: button)
+        a.addButton(withTitle: "Cancel")
+        return a.runModal() == .alertFirstButtonReturn
+    }
+}
+
 // MARK: - Notch tab
 
 struct DashboardView: View {
@@ -78,6 +92,7 @@ private struct DashHeaderBar: View {
                     Image(systemName: "bolt.fill").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary)
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("Run a shortcut")
                 .help("Run a shortcut")
             }
             if module.isManual {
@@ -118,6 +133,7 @@ private struct DashWeatherGlance: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Weather \(s.place), open forecast")
             .help("\(s.place): \(WeatherCondition.text(for: s.now.code))")
         }
     }
@@ -145,6 +161,7 @@ private struct DashProfileBar: View {
                 Image(systemName: "clock.arrow.2.circlepath").font(.system(size: 10, weight: .semibold)).foregroundStyle(module.isManual ? Theme.accent : Theme.tertiary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Automatic profile switching")
             .help(module.isManual ? "Go back to automatic switching" : "Switching automatically (\(module.activeReason))")
             NotchIconButton(symbol: "xmark", size: 20, help: "Close") { close() }
         }
@@ -164,7 +181,11 @@ private struct DashProfileBar: View {
                 Button("Two rows") { if let i = module.profiles.firstIndex(where: { $0.id == p.id }) { module.profiles[i].rows = 2 } }
             }
             Divider()
-            Button("Delete", role: .destructive) { module.deleteProfile(p.id) }.disabled(module.profiles.count < 2)
+            Button("Delete", role: .destructive) {
+                if DashConfirm.ask("Delete profile \u{201C}\(p.name)\u{201D}?", detail: "Its schedules and Focus rules are removed too.", button: "Delete") {
+                    module.deleteProfile(p.id)
+                }
+            }.disabled(module.profiles.count < 2)
         }
     }
 }
@@ -501,6 +522,7 @@ private struct DashLaunchButton: View {
     let size: CGFloat
     let layout: Layout
     @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button { open() } label: {
@@ -529,8 +551,9 @@ private struct DashLaunchButton: View {
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .help(item.exists ? item.displayName : "\(item.displayName) (missing)")
-        .scaleEffect(hover && layout != .row ? 1.06 : 1)
-        .animation(.easeOut(duration: 0.12), value: hover)
+        .scaleEffect(hover && layout != .row && !reduceMotion ? 1.06 : 1)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hover)
+        .accessibilityLabel(item.displayName)
         .contextMenu {
             Button("Open") { open() }
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)]) }
@@ -539,7 +562,11 @@ private struct DashLaunchButton: View {
             if item.customIcon != nil {
                 Button("Reset icon") { module.updateLauncher(setID) { s in s.items.indices.filter { s.items[$0].id == item.id }.forEach { s.items[$0].customIcon = nil } }; MXIconCache.invalidate() }
             }
-            Button("Remove from launcher", role: .destructive) { module.updateLauncher(setID) { $0.items.removeAll { $0.id == item.id } } }
+            Button("Remove from launcher", role: .destructive) {
+                if DashConfirm.ask("Remove \u{201C}\(item.displayName)\u{201D} from this launcher?", detail: "The file itself is not touched.", button: "Remove") {
+                    module.updateLauncher(setID) { $0.items.removeAll { $0.id == item.id } }
+                }
+            }
         }
     }
 
@@ -551,6 +578,7 @@ private struct DashLaunchButton: View {
     }
 
     private func open() {
+        guard item.exists else { NSSound.beep(); return }
         let url = URL(fileURLWithPath: item.path)
         if item.path.hasSuffix(".app") {
             NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
@@ -649,6 +677,7 @@ private struct DashShortcutTile: View {
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .help("Run \u{201C}\(name)\u{201D}")
+        .accessibilityLabel("Run shortcut \(name)")
         .contextMenu {
             Button("Run") { shortcuts.run(name) }
             Button("Edit in Shortcuts") { shortcuts.openEditor(name) }
@@ -673,6 +702,8 @@ private struct DashShortcutRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
+        .help("Run \u{201C}\(name)\u{201D}")
+        .accessibilityLabel("Run shortcut \(name)")
     }
 }
 
@@ -699,6 +730,7 @@ private struct DashQuoteContent: View {
                     Image(systemName: "arrow.forward.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Next quote")
                 .help("Next quote")
             }
         }

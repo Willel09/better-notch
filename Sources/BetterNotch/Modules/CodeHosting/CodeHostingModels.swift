@@ -141,7 +141,7 @@ enum CHURL {
     }
 
     static func matches(_ s: String, _ pattern: String) -> Bool {
-        s.range(of: pattern, options: .regularExpression) != nil
+        s.range(of: pattern, options: .regularExpression) == s.startIndex..<s.endIndex
     }
     static func isRepo(_ s: String) -> Bool { matches(s, #"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"#) && !s.split(separator: "/").contains { $0 == "." || $0 == ".." } }
     static func isGitLabPath(_ s: String) -> Bool { matches(s, #"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$"#) && !s.split(separator: "/").contains { $0 == "." || $0 == ".." } }
@@ -189,6 +189,13 @@ enum CHKeychain {
         return raw.isEmpty ? .none : .value(Stored(secret: raw, origin: nil))
     }
 
+    static func presence(_ p: CHProvider) -> Result<Bool, CHError> {
+        let status = SecItemCopyMatching(base(p) as CFDictionary, nil)
+        if status == errSecItemNotFound { return .success(false) }
+        if status == errSecSuccess { return .success(true) }
+        return .failure(CHError(message: "couldn't check the saved token: \(describe(status))."))
+    }
+
     /// Updates in place (never delete-then-add, so a failed write keeps the old secret).
     @discardableResult
     static func write(_ p: CHProvider, _ value: Stored) -> OSStatus {
@@ -215,7 +222,7 @@ enum CHKeychain {
 }
 
 /// Non-secret settings, read straight from defaults so background fetches can use a copy.
-struct CHConfig: Sendable {
+struct CHConfig: Equatable, Sendable {
     var includeMine: Bool
     var repoFilter: [String]
     var gitlabURL: String
@@ -301,7 +308,7 @@ struct CHConfig: Sendable {
     }
 
     func passesFilter(_ repo: String) -> Bool {
-        repoFilter.isEmpty || repoFilter.contains { repo.lowercased().hasPrefix($0.lowercased()) || repo.lowercased() == $0.lowercased() }
+        repoFilter.isEmpty || repoFilter.contains { repo.lowercased().hasPrefix($0.lowercased()) }
     }
 }
 

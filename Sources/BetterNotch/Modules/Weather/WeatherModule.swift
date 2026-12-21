@@ -10,7 +10,7 @@ final class WeatherModule: NotchModule, ObservableObject {
     let category = ModuleCategory.productivity
     let summary = "Live forecast from Open-Meteo. No API key needed."
     let hasNotchTab = true
-    var preferredHeight: CGFloat { UserDefaults.standard.bool(forKey: WeatherPrefs.key("compact")) ? 124 : 226 }
+    var preferredHeight: CGFloat { UserDefaults.standard.bool(forKey: WeatherPrefs.key("compact")) ? 124 : 200 }
     let permissions: [PermissionKind] = [.location]
 
     @Published private(set) var snapshot: WeatherSnapshot?
@@ -18,11 +18,22 @@ final class WeatherModule: NotchModule, ObservableObject {
     @Published private(set) var errorText: String?
     /// Shown when the current location was requested but could not be used.
     @Published private(set) var note: String?
+    /// True when the last refresh failed but an older forecast is still on screen.
+    @Published private(set) var refreshFailed = false
 
     private let locator = WeatherLocator()
     private var timer: Timer?
     private var loadTask: Task<Void, Never>?
     private var generation = 0
+    private var lastLocationName: String?
+
+    /// Reverse-geocodes to the nearest city name; nil when offline or unknown.
+    private static func cityName(for c: CLLocationCoordinate2D) async -> String? {
+        let geocoder = CLGeocoder()
+        let marks = try? await geocoder.reverseGeocodeLocation(CLLocation(latitude: c.latitude, longitude: c.longitude))
+        let m = marks?.first
+        return m?.locality ?? m?.subAdministrativeArea ?? m?.administrativeArea ?? m?.name
+    }
 
     func start() {
         refresh()
@@ -70,6 +81,7 @@ final class WeatherModule: NotchModule, ObservableObject {
         isLoading = true
         loadTask = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
+            if self.snapshot == nil { self.errorText = nil }
             let prefs = WeatherPrefs.current
             var latitude = prefs.lat
             var longitude = prefs.lon
@@ -80,7 +92,8 @@ final class WeatherModule: NotchModule, ObservableObject {
                 if let coord = await self.locator.currentCoordinate() {
                     latitude = coord.latitude
                     longitude = coord.longitude
-                    place = "My location"
+                    place = await Self.cityName(for: coord) ?? self.lastLocationName ?? "My location"
+                    self.lastLocationName = place == "My location" ? self.lastLocationName : place
                 } else {
                     newNote = "Location unavailable, showing \(prefs.cityName)."
                 }
@@ -92,11 +105,14 @@ final class WeatherModule: NotchModule, ObservableObject {
                 guard !Task.isCancelled else { return }
                 self.snapshot = snap
                 self.errorText = nil
+                self.refreshFailed = false
                 self.updateLiveActivity()
             } catch {
                 guard !Task.isCancelled else { return }
                 if self.snapshot == nil {
                     self.errorText = "Couldn't load the forecast. Check your connection."
+                } else {
+                    self.refreshFailed = true
                 }
             }
             self.note = newNote
@@ -153,6 +169,7 @@ final class WeatherLocator: NSObject, CLLocationManagerDelegate {
     private var manager: CLLocationManager?
     private var continuation: CheckedContinuation<CLLocationCoordinate2D?, Never>?
     private var timeoutTask: Task<Void, Never>?
+    private var requested = false
 
     func currentCoordinate() async -> CLLocationCoordinate2D? {
         cancel()
@@ -169,7 +186,7 @@ final class WeatherLocator: NSObject, CLLocationManagerDelegate {
             }
             switch manager.authorizationStatus {
             case .notDetermined: manager.requestWhenInUseAuthorization()
-            case .authorized, .authorizedAlways: manager.requestLocation()
+            case .authorized, .authorizedAlways: requested = true; manager.requestLocation()
             default: finish(nil)
             }
         }
@@ -183,6 +200,7 @@ final class WeatherLocator: NSObject, CLLocationManagerDelegate {
         manager?.delegate = nil
         manager?.stopUpdatingLocation()
         manager = nil
+        requested = false
         let cont = continuation
         continuation = nil
         cont?.resume(returning: coordinate)
@@ -207,7 +225,8 @@ final class WeatherLocator: NSObject, CLLocationManagerDelegate {
         Task { @MainActor in
             guard self.manager === manager else { return }
             switch manager.authorizationStatus {
-            case .authorized, .authorizedAlways: manager.requestLocation()
+            case .authorized, .authorizedAlways:
+                if !self.requested { self.requested = true; manager.requestLocation() }
             case .denied, .restricted: self.finish(nil)
             default: break
             }

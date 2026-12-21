@@ -316,11 +316,19 @@ struct HUDNotificationsView: View {
                     Spacer()
                     if !note.isEmpty { Text(note).font(.system(size: 10)).foregroundStyle(Theme.secondary) }
                     NotchIconButton(symbol: "checkmark.circle", size: 22, help: "Mark all read") { center.markAllRead() }
+                        .accessibilityLabel("Mark all notifications read")
                     NotchIconButton(symbol: "trash", size: 22, help: "Clear all") { center.clear() }
+                        .accessibilityLabel("Clear all notifications")
                 }
                 if center.banners.isEmpty {
-                    Text("No banners captured yet").font(.system(size: 11)).foregroundStyle(Theme.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    VStack(spacing: 3) {
+                        Text("No banners captured yet").font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                        Text(center.status).font(.system(size: 10)).foregroundStyle(Theme.tertiary)
+                        Text("Banners hidden by Do Not Disturb or Focus can’t be mirrored.")
+                            .font(.system(size: 10)).foregroundStyle(Theme.tertiary)
+                    }
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
                         VStack(spacing: 4) { ForEach(center.banners) { row($0) } }
@@ -334,23 +342,27 @@ struct HUDNotificationsView: View {
         HStack(alignment: .top, spacing: 8) {
             Circle().fill(b.isRead ? Color.clear : Theme.accent).frame(width: 6, height: 6).padding(.top, 5)
             VStack(alignment: .leading, spacing: 1) {
-                Text(b.title).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                if !b.body.isEmpty { Text(b.body).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(2) }
+                Text(b.title).font(.system(size: 11, weight: .semibold)).lineLimit(1).help(b.title)
+                if !b.body.isEmpty { Text(b.body).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(2).help(b.body) }
                 Text(b.date, style: .time).font(.system(size: 9)).foregroundStyle(Theme.tertiary)
             }
             Spacer(minLength: 4)
             ForEach(b.actions.prefix(2)) { a in
-                Button(a.name) { center.perform(a, on: b.id) { report($0) } }
-                    .buttonStyle(.bordered).controlSize(.mini)
+                Button { center.perform(a, on: b.id) { report($0) } } label: {
+                    Text(a.name).lineLimit(1).frame(maxWidth: 80)
+                }
+                .buttonStyle(.bordered).controlSize(.mini).help(a.name)
             }
             if b.element != nil {
                 NotchIconButton(symbol: "arrow.up.forward.app", size: 20, help: "Open (only while the banner is still on screen)") {
                     center.open(b.id) { report($0) }
                 }
+                .accessibilityLabel("Open banner")
             }
             NotchIconButton(symbol: b.isRead ? "xmark" : "checkmark", size: 20, help: b.isRead ? "Dismiss" : "Mark read") {
                 if b.isRead { center.remove(b.id) } else { center.markRead(b.id) }
             }
+            .accessibilityLabel(b.isRead ? "Dismiss notification" : "Mark notification read")
         }
         .padding(7)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))

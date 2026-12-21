@@ -6,13 +6,14 @@ struct UtilitiesPort: Hashable, Identifiable, Sendable {
     let pid: pid_t
     let port: UInt16
     let started: UInt64?
+    let uid: uid_t?
     var id: String { "\(pid):\(port)" }
 
-    static func startTime(_ pid: pid_t) -> UInt64? {
+    static func identity(_ pid: pid_t) -> (start: UInt64, uid: uid_t)? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-        return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+        return (info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec, info.pbi_uid)
     }
 }
 
@@ -20,7 +21,31 @@ struct UtilitiesFile: Identifiable, Sendable {
     let url: URL
     let name: String
     let bytes: Int64
+    let identity: UtilitiesFileIdentity?
     var id: URL { url }
+
+    init(url: URL, name: String, bytes: Int64, identity: UtilitiesFileIdentity? = nil) {
+        self.url = url
+        self.name = name
+        self.bytes = bytes
+        self.identity = identity
+    }
+}
+
+struct UtilitiesFileIdentity: Equatable, Sendable {
+    private let device: Int32
+    private let inode: UInt64
+    private let seconds: Int
+    private let nanoseconds: Int
+
+    init?(_ url: URL) {
+        var metadata = stat()
+        guard lstat(url.path, &metadata) == 0 else { return nil }
+        device = metadata.st_dev
+        inode = metadata.st_ino
+        seconds = metadata.st_ctimespec.tv_sec
+        nanoseconds = metadata.st_ctimespec.tv_nsec
+    }
 }
 
 enum UtilitiesScans {
@@ -37,21 +62,21 @@ enum UtilitiesScans {
         let result = Shell.run("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"])
         var pid: pid_t = 0
         var process = ""
-        var started: UInt64?
+        var identity: (start: UInt64, uid: uid_t)?
         var rows: [String: UtilitiesPort] = [:]
         for field in result.out.split(whereSeparator: \.isNewline) {
             let value = field.dropFirst()
             switch field.first {
             case "p":
                 pid = pid_t(value) ?? 0
-                started = pid > 1 ? UtilitiesPort.startTime(pid) : nil
+                identity = pid > 1 ? UtilitiesPort.identity(pid) : nil
                 process = ""
             case "c":
                 process = String(value)
             case "n":
                 guard pid > 0, !process.isEmpty, let suffix = value.split(separator: ":").last,
                       let port = UInt16(suffix) else { continue }
-                let row = UtilitiesPort(process: process, pid: pid, port: port, started: started)
+                let row = UtilitiesPort(process: process, pid: pid, port: port, started: identity?.start, uid: identity?.uid)
                 rows[row.id] = row
             default:
                 break
@@ -61,19 +86,22 @@ enum UtilitiesScans {
         return (rows.values.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }, error)
     }
 
-    static func applications() -> [UtilitiesFile] {
+    static func applications() -> (apps: [UtilitiesFile], unavailable: Bool) {
         guard let entries = try? fm.contentsOfDirectory(at: URL(fileURLWithPath: "/Applications", isDirectory: true),
-                                                       includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return [] }
+                                                       includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+            return ([], true)
+        }
         var apps: [URL] = []
         for entry in entries {
+            if Task.isCancelled { break }
             if entry.pathExtension.lowercased() == "app" { apps.append(entry); continue }
             if (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
                let children = try? fm.contentsOfDirectory(at: entry, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
                 apps.append(contentsOf: children)
             }
         }
-        return apps.filter(isRemovableApp).map { file($0, name: appName($0)) }
-            .sorted { ($0.bytes, $0.name) > ($1.bytes, $1.name) }
+        let files = apps.lazy.filter { !Task.isCancelled && isRemovableApp($0) }.map { file($0, name: appName($0)) }
+        return (files.sorted { ($0.bytes, $0.name) > ($1.bytes, $1.name) }, false)
     }
 
     static func uninstallItems(for url: URL) -> [UtilitiesFile] {
@@ -107,30 +135,29 @@ enum UtilitiesScans {
     }
 
     static func cleaner() -> [UtilitiesFile] {
-        var directories: [(String, URL)] = [
+        let directories: [(String, URL)] = [
             ("Application caches", library.appendingPathComponent("Caches")),
             ("Application logs", library.appendingPathComponent("Logs")),
             ("Xcode DerivedData", library.appendingPathComponent("Developer/Xcode/DerivedData")),
-            ("npm cache", home.appendingPathComponent(".npm/_cacache"))
+            ("npm cache", home.appendingPathComponent(".npm/_cacache")),
+            ("Homebrew cache", library.appendingPathComponent("Caches/Homebrew"))
         ]
-        let searchPath = ProcessInfo.processInfo.environment["PATH"]?.split(separator: ":").map(String.init) ?? []
-        let brew = (["/opt/homebrew/bin", "/usr/local/bin"] + searchPath)
-            .map { "\($0)/brew" }.first { $0.hasPrefix("/") && fm.isExecutableFile(atPath: $0) }
-        if !Task.isCancelled, let brew {
-            let result = Shell.run(brew, ["--cache"])
-            if result.status == 0, result.out.hasPrefix("/") {
-                let url = URL(fileURLWithPath: result.out).standardizedFileURL
-                // A custom brew cache may point at unrelated user data; only offer the standard cache tree.
-                let cache = library.appendingPathComponent("Caches/Homebrew").path
-                if url.path == cache || url.path.hasPrefix(cache + "/") {
-                    directories.append(("Homebrew cache", url))
-                }
-            }
-        }
-        return directories.map { name, url in
+        return directories.compactMap { name, url in
+            guard !Task.isCancelled, isDirectDirectory(url),
+                  let identity = UtilitiesFileIdentity(url) else { return nil }
             var bytes: Int64 = 0
             for entry in cleanableContents(url) { bytes += size(entry) }
-            return UtilitiesFile(url: url, name: name, bytes: bytes)
+            return UtilitiesFile(url: url, name: name, bytes: bytes, identity: identity)
+        }
+    }
+
+    static func cleanerReview(_ roots: [UtilitiesFile]) -> [UtilitiesFile] {
+        roots.flatMap { root in
+            cleanableContents(root.url).compactMap { url in
+                guard !Task.isCancelled else { return nil }
+                let entry = file(url, name: url.lastPathComponent)
+                return entry.identity == nil ? nil : entry
+            }
         }
     }
 
@@ -184,6 +211,6 @@ enum UtilitiesScans {
     }
 
     private static func file(_ url: URL, name: String) -> UtilitiesFile {
-        UtilitiesFile(url: url, name: name, bytes: size(url))
+        UtilitiesFile(url: url, name: name, bytes: size(url), identity: UtilitiesFileIdentity(url))
     }
 }

@@ -11,6 +11,11 @@ enum BrewCLI {
         var env = ProcessInfo.processInfo.environment
         env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
         env["HOMEBREW_NO_ENV_HINTS"] = "1"
+        env["HOMEBREW_NO_INSTALL_CLEANUP"] = "1"
+        env["HOMEBREW_NO_INSTALL_UPGRADE"] = "1"
+        env["HOMEBREW_NO_AUTOREMOVE"] = "1"
+        env["HOMEBREW_NO_INSECURE_REDIRECT"] = "1"
+        env["HOMEBREW_NO_COLOR"] = "1"
         // An app launched from Finder has a minimal PATH; brew needs git and friends on it.
         env["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
         return env
@@ -39,11 +44,14 @@ final class BrewRunner: @unchecked Sendable {
         let args: [String]
         /// When true, the last line of output is streamed to `onLine`.
         var echo = false
+        var executable: String? = nil
     }
 
     struct Output {
         let status: Int32
         let text: String
+        var standardError = ""
+        var failureDetail: String? { BrewParse.lastLine(standardError) ?? BrewParse.lastLine(text) }
     }
 
     struct Job {
@@ -54,6 +62,8 @@ final class BrewRunner: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    // Both module surfaces use Homebrew; serialize their jobs.
+    private static let jobs = DispatchQueue(label: "betternotch.homebrew.jobs", qos: .utility)
     private var pending: [Job] = []
     private var active = false
     private var cancelled = false
@@ -64,6 +74,32 @@ final class BrewRunner: @unchecked Sendable {
         pending.append(job)
         lock.unlock()
         pump()
+    }
+
+    static func read(executable: String? = nil, args: [String]) async -> Output {
+        let reader = BrewRunner()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                reader.enqueue(Job(label: "", steps: [Step(args: args, executable: executable)],
+                                   onLine: { _ in },
+                                   onDone: { continuation.resume(returning: $0.first ?? Output(status: -1, text: "")) }),
+                               cancelled: Task.isCancelled)
+            }
+        } onCancel: {
+            reader.cancelAll()
+        }
+    }
+
+    private func enqueue(_ job: Job, cancelled: Bool) {
+        lock.lock()
+        if cancelled || self.cancelled {
+            lock.unlock()
+            post { job.onDone([Output(status: -2, text: "Cancelled")]) }
+        } else {
+            pending.append(job)
+            lock.unlock()
+            pump()
+        }
     }
 
     /// Drops queued jobs (their `onDone` gets status -2) and stops the running one.
@@ -77,7 +113,9 @@ final class BrewRunner: @unchecked Sendable {
         post {
             for job in dropped { job.onDone([Output(status: -2, text: "Cancelled")]) }
         }
-        if let running, running.isRunning { running.terminate() }
+        if let running {
+            DispatchQueue.global(qos: .utility).async { if running.isRunning { running.terminate() } }
+        }
     }
 
     private func pump() {
@@ -90,7 +128,7 @@ final class BrewRunner: @unchecked Sendable {
         cancelled = false
         let job = pending.removeFirst()
         lock.unlock()
-        DispatchQueue.global(qos: .utility).async { [self] in
+        Self.jobs.async { [self] in
             execute(job)
         }
     }
@@ -103,7 +141,7 @@ final class BrewRunner: @unchecked Sendable {
                 outputs.append(Output(status: -2, text: "Cancelled"))
                 break
             }
-            guard let path = BrewCLI.path else {
+            guard let path = step.executable ?? BrewCLI.path else {
                 outputs.append(Output(status: -1, text: "Homebrew is not installed"))
                 break
             }
@@ -127,38 +165,64 @@ final class BrewRunner: @unchecked Sendable {
         process.environment = BrewCLI.environment
         process.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
+        let errors = Pipe()
         process.standardOutput = pipe
-        process.standardError = pipe
-        lock.lock()
-        guard !cancelled else {
-            lock.unlock()
+        process.standardError = errors
+        guard !lock.withLock({ cancelled }) else {
             return Output(status: -2, text: "Cancelled")
         }
         do {
             try process.run()
         } catch {
-            lock.unlock()
             return Output(status: -1, text: error.localizedDescription)
         }
-        self.process = process
-        lock.unlock()
+        let cancelledAtLaunch = lock.withLock {
+            self.process = process
+            return cancelled
+        }
+        if cancelledAtLaunch, process.isRunning { process.terminate() }
 
+        // Keep warnings separate from JSON and drain both pipes before waiting for brew.
+        let stderr = BrewErrorCapture()
+        DispatchQueue.global(qos: .utility).async {
+            let handle = errors.fileHandleForReading
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                stderr.tail = Data((stderr.tail + chunk).suffix(32 << 10))
+            }
+            stderr.finished.signal()
+        }
         let handle = pipe.fileHandleForReading
+        let maxOutput = step.echo ? 64 << 10 : 24 << 20
         var data = Data()
+        var exceededLimit = false
+        var lastUpdate = -Double.infinity
         while true {
             let chunk = handle.availableData
             if chunk.isEmpty { break }
-            data.append(chunk)
-            if step.echo, let line = BrewParse.lastLine(String(decoding: chunk, as: UTF8.self)) {
-                onLine(line)
+            if step.echo {
+                data = Data((data + chunk).suffix(maxOutput))
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastUpdate >= 0.2, let line = BrewParse.lastLine(String(decoding: chunk, as: UTF8.self)) {
+                    lastUpdate = now
+                    onLine(String(line.prefix(500)))
+                }
+            } else if data.count + chunk.count <= maxOutput, !exceededLimit {
+                data.append(chunk)
+            } else {
+                exceededLimit = true
             }
         }
+        stderr.finished.wait()
         process.waitUntilExit()
 
         lock.lock()
         self.process = nil
         lock.unlock()
-        return Output(status: process.terminationStatus, text: String(decoding: data, as: UTF8.self))
+        if exceededLimit { return Output(status: -1, text: "Homebrew returned too much output.") }
+        return Output(status: process.terminationStatus, text: String(decoding: data, as: UTF8.self),
+                      standardError: String(decoding: stderr.tail, as: UTF8.self))
     }
 
     private func post(_ block: @escaping @MainActor () -> Void) {
@@ -168,8 +232,18 @@ final class BrewRunner: @unchecked Sendable {
     }
 }
 
+private final class BrewErrorCapture: @unchecked Sendable {
+    let finished = DispatchSemaphore(value: 0)
+    var tail = Data()
+}
+
 /// Parsers for brew's text and JSON output. Pure functions, safe to call off the main actor.
 enum BrewParse {
+    static func isPackageName(_ name: String) -> Bool {
+        let pattern = #/^(?:[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\/)?[A-Za-z0-9][A-Za-z0-9@+_.-]*$/#
+        return name.wholeMatch(of: pattern) != nil
+    }
+
     static func lastLine(_ text: String) -> String? {
         text.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -177,33 +251,31 @@ enum BrewParse {
     }
 
     static func names(_ output: String) -> [String] {
-        output.split(whereSeparator: \.isNewline)
+        Set(output.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+            .filter(isPackageName)).sorted()
     }
 
     private static func object(_ text: String) -> [String: Any]? {
         (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
     }
 
-    private static func dictionaries(_ value: Any?) -> [[String: Any]] {
-        value as? [[String: Any]] ?? []
-    }
-
     /// Names from `brew list --formula` / `--cask`, enriched with versions and descriptions from `brew info --json=v2 --installed`.
-    static func installed(formulaNames: [String], caskNames: [String], infoJSON: String) -> [BrewPackage] {
+    static func installed(formulaNames: [String], caskNames: [String], infoJSON: String) -> [BrewPackage]? {
+        guard let root = object(infoJSON), let formulae = root["formulae"] as? [[String: Any]],
+              let caskEntries = root["casks"] as? [[String: Any]] else { return nil }
         var formulaInfo: [String: (version: String?, desc: String?)] = [:]
         var caskInfo: [String: (version: String?, desc: String?)] = [:]
-        if let root = object(infoJSON) {
-            for formula in dictionaries(root["formulae"]) {
-                guard let name = formula["name"] as? String else { continue }
-                let version = (formula["installed"] as? [[String: Any]])?.compactMap { $0["version"] as? String }.last
-                formulaInfo[name] = (version, formula["desc"] as? String)
-            }
-            for cask in dictionaries(root["casks"]) {
-                guard let token = cask["token"] as? String else { continue }
-                caskInfo[token] = (cask["installed"] as? String, cask["desc"] as? String)
-            }
+        for formula in formulae {
+            guard let name = formula["name"] as? String else { continue }
+            let version = (formula["installed"] as? [[String: Any]])?.compactMap { $0["version"] as? String }.last
+            formulaInfo[name] = (version, formula["desc"] as? String)
+            if let full = formula["full_name"] as? String { formulaInfo[full] = formulaInfo[name] }
+        }
+        for cask in caskEntries {
+            guard let token = cask["token"] as? String else { continue }
+            caskInfo[token] = (cask["installed"] as? String, cask["desc"] as? String)
+            if let full = cask["full_token"] as? String { caskInfo[full] = caskInfo[token] }
         }
         let formulas = formulaNames.map { name in
             BrewPackage(kind: .formula, name: name, installedVersion: formulaInfo[name]?.version,
@@ -217,17 +289,21 @@ enum BrewParse {
     }
 
     /// From `brew outdated --json=v2`.
-    static func outdated(_ json: String) -> [BrewPackage] {
-        guard let root = object(json) else { return [] }
+    static func outdated(_ json: String) -> [BrewPackage]? {
+        guard let root = object(json), let formulae = root["formulae"] as? [[String: Any]],
+              let casks = root["casks"] as? [[String: Any]] else { return nil }
         var list: [BrewPackage] = []
-        for formula in dictionaries(root["formulae"]) {
-            guard let name = formula["name"] as? String else { continue }
+        var seen = Set<String>()
+        for formula in formulae {
+            guard let name = formula["name"] as? String, isPackageName(name),
+                  seen.insert("formula:" + name).inserted else { continue }
             let installed = (formula["installed_versions"] as? [String])?.joined(separator: ", ")
             list.append(BrewPackage(kind: .formula, name: name, installedVersion: installed,
                                     latestVersion: formula["current_version"] as? String, desc: nil))
         }
-        for cask in dictionaries(root["casks"]) {
-            guard let name = (cask["token"] as? String) ?? (cask["name"] as? String) else { continue }
+        for cask in casks {
+            guard let name = (cask["token"] as? String) ?? (cask["name"] as? String),
+                  isPackageName(name), seen.insert("cask:" + name).inserted else { continue }
             let installed = (cask["installed_versions"] as? String)
                 ?? (cask["installed_versions"] as? [String])?.joined(separator: ", ")
             list.append(BrewPackage(kind: .cask, name: name, installedVersion: installed,
@@ -241,6 +317,7 @@ enum BrewParse {
         var kind: BrewPackage.Kind?
         var formulas: [BrewPackage] = []
         var casks: [BrewPackage] = []
+        var seen = Set<String>()
         for raw in output.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("==>") {
@@ -250,14 +327,16 @@ enum BrewParse {
             }
             guard let kind, !line.isEmpty else { continue }
             // Accept plain names only; skip sentences such as "If you meant …" and error lines.
-            let tokens = line.split(separator: " ")
-            guard let name = tokens.first,
-                  tokens.count == 1 || tokens.dropFirst().allSatisfy({ $0 == "✔" }) else { continue }
-            let package = BrewPackage(kind: kind, name: String(name), installedVersion: nil, latestVersion: nil, desc: nil)
-            if kind == .cask {
-                if casks.count < limitPerKind { casks.append(package) }
-            } else if formulas.count < limitPerKind {
-                formulas.append(package)
+            let tokens = line.split(whereSeparator: \.isWhitespace).filter { $0 != "✔" && $0 != "✔︎" }
+            guard !tokens.isEmpty, tokens.allSatisfy({ isPackageName(String($0)) }) else { continue }
+            for name in tokens {
+                let package = BrewPackage(kind: kind, name: String(name), installedVersion: nil, latestVersion: nil, desc: nil)
+                guard seen.insert(package.id).inserted else { continue }
+                if kind == .cask {
+                    if casks.count < limitPerKind { casks.append(package) }
+                } else if formulas.count < limitPerKind {
+                    formulas.append(package)
+                }
             }
         }
         return formulas + casks

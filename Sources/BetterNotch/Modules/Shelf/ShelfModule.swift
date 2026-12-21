@@ -21,6 +21,9 @@ struct ShelfItem: Identifiable, Codable, Equatable {
 final class ShelfStore: ObservableObject {
     static let shared = ShelfStore()
     @Published private(set) var items: [ShelfItem] = []
+    /// Items removed most recently (for Undo). The shelf only holds references, so this never touches files.
+    @Published private(set) var lastRemoved: [ShelfItem] = []
+    @Published private(set) var saveError: String?
     private var urlCache: [UUID: URL] = [:]
     private let storageQueue = DispatchQueue(label: "bn.shelf.storage", qos: .utility)
     private var editsDuringLoad: [(inout [ShelfItem]) -> Void]?
@@ -38,10 +41,20 @@ final class ShelfStore: ObservableObject {
         guard editsDuringLoad == nil else { return }
         editsDuringLoad = []
         storageQueue.async {
-            let decoded = (try? Data(contentsOf: Self.fileURL))
-                .flatMap { try? JSONDecoder().decode([ShelfItem].self, from: $0) }
+            var decoded: [ShelfItem]?
+            if let data = try? Data(contentsOf: Self.fileURL) {
+                decoded = try? JSONDecoder().decode([ShelfItem].self, from: data)
+                if decoded == nil {
+                    // Unreadable file: keep a copy instead of silently overwriting it on the next save.
+                    let backup = Self.fileURL.deletingLastPathComponent().appendingPathComponent("shelf.corrupt.json")
+                    try? FileManager.default.removeItem(at: backup)
+                    try? FileManager.default.copyItem(at: Self.fileURL, to: backup)
+                }
+            } else {
+                decoded = []
+            }
             DispatchQueue.main.async {
-                var loaded = decoded ?? self.items
+                var loaded = decoded ?? []
                 let edits = self.editsDuringLoad ?? []
                 self.editsDuringLoad = nil
                 for edit in edits { edit(&loaded) }
@@ -63,18 +76,24 @@ final class ShelfStore: ObservableObject {
     private func save() {
         let snapshot = items
         storageQueue.async {
-            if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: Self.fileURL, options: .atomic) }
+            var failure: String?
+            do { try JSONEncoder().encode(snapshot).write(to: Self.fileURL, options: .atomic) }
+            catch { failure = "Couldn’t save the shelf: \(error.localizedDescription)" }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.saveError = failure } }
         }
     }
 
     func url(for item: ShelfItem) -> URL? {
         guard item.kind == .file, let data = item.bookmark else { return nil }
-        if let u = urlCache[item.id] { return u }
+        if let u = urlCache[item.id] {
+            if FileManager.default.fileExists(atPath: u.path) { return u }
+            urlCache[item.id] = nil   // moved or deleted since it was resolved
+        }
         var stale = false
         var resolved: URL?
-        if let u = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) {
+        if let u = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale) {
             resolved = u
-        } else if let u = try? URL(resolvingBookmarkData: data, options: [.withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) {
+        } else if let u = try? URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale) {
             resolved = u
         }
         if let resolved {
@@ -94,7 +113,21 @@ final class ShelfStore: ObservableObject {
         let data = (try? url.bookmarkData(options: [.withSecurityScope])) ?? (try? url.bookmarkData())
         guard let data else { return }
         let item = ShelfItem(kind: .file, name: url.lastPathComponent, bookmark: data)
-        edit { $0.insert(item, at: 0) }
+        let path = url.standardizedFileURL.path
+        edit { items in
+            // Don't park the same file twice: move it to the front instead.
+            if let existing = items.firstIndex(where: { other in
+                guard other.kind == .file, let b = other.bookmark else { return false }
+                var stale = false
+                return (try? URL(resolvingBookmarkData: b, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale))?
+                    .standardizedFileURL.path == path
+            }) {
+                let e = items.remove(at: existing)
+                items.insert(e, at: 0)
+            } else {
+                items.insert(item, at: 0)
+            }
+        }
     }
 
     func addText(_ s: String) {
@@ -111,12 +144,40 @@ final class ShelfStore: ObservableObject {
 
     func remove(_ item: ShelfItem) {
         urlCache[item.id] = nil
+        lastRemoved = [item]
         edit { $0.removeAll { $0.id == item.id } }
     }
 
     func clear() {
+        guard !items.isEmpty else { return }
         urlCache.removeAll()
+        lastRemoved = items
         edit { $0.removeAll() }
+    }
+
+    func undoRemove() {
+        let back = lastRemoved
+        guard !back.isEmpty else { return }
+        lastRemoved = []
+        edit { items in
+            for item in back.reversed() where !items.contains(where: { $0.id == item.id }) { items.insert(item, at: 0) }
+        }
+    }
+
+    /// Parks whatever is on the clipboard (files, link or text).
+    @discardableResult
+    func addFromPasteboard() -> Bool {
+        let pb = NSPasteboard.general
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
+            urls.forEach(addFile)
+            return true
+        }
+        if let s = pb.string(forType: .string), !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let u = URL(string: t), let sc = u.scheme, sc.hasPrefix("http"), !t.contains(" ") { addLink(u) } else { addText(t) }
+            return true
+        }
+        return false
     }
 
     var fileURLs: [URL] { items.compactMap { url(for: $0) } }
@@ -164,7 +225,7 @@ final class ShelfStore: ObservableObject {
     // Actions
 
     func quickLook(_ item: ShelfItem) {
-        guard let u = url(for: item) else { return }
+        guard item.kind == .file, let u = url(for: item) else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/qlmanage")
@@ -192,8 +253,11 @@ final class ShelfStore: ObservableObject {
         var objs: [Any] = fileURLs
         for i in items where i.kind == .link { if let s = i.text, let u = URL(string: s) { objs.append(u) } }
         for i in items where i.kind == .text { if let s = i.text { objs.append(s) } }
-        guard !objs.isEmpty else { return }
-        NSSharingService(named: .sendViaAirDrop)?.perform(withItems: objs)
+        guard !objs.isEmpty, let service = NSSharingService(named: .sendViaAirDrop), service.canPerform(withItems: objs) else {
+            NSSound.beep()
+            return
+        }
+        service.perform(withItems: objs)
     }
 
     func provider(for item: ShelfItem) -> NSItemProvider {
@@ -242,7 +306,8 @@ final class ShelfModule: NotchModule, NotchDropZoneProvider, ObservableObject {
     func quickActions() -> [QuickAction] {
         [
             QuickAction(id: "shelf.open", title: "Open Shelf", symbol: "tray.full", keywords: ["shelf", "files"]) { Notch.open(tab: "shelf") },
-            QuickAction(id: "shelf.clear", title: "Clear Shelf", symbol: "trash", keywords: ["shelf", "empty"]) { ShelfStore.shared.clear() },
+            QuickAction(id: "shelf.paste", title: "Add clipboard to Shelf", symbol: "doc.on.clipboard", keywords: ["shelf", "paste"]) { ShelfStore.shared.addFromPasteboard() },
+            QuickAction(id: "shelf.clear", title: "Clear Shelf (list only)", symbol: "trash", keywords: ["shelf", "empty"]) { ShelfStore.shared.clear() },
             QuickAction(id: "shelf.airdrop", title: "AirDrop Shelf", symbol: "airplayaudio", keywords: ["shelf", "share"]) { ShelfStore.shared.airDropAll() },
         ]
     }
@@ -286,6 +351,10 @@ private struct ShelfWidget: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(10)
         .notchStyle()
+        .contentShape(Rectangle())
+        .onDrop(of: [.fileURL, .url, .plainText], isTargeted: nil) { store.ingest($0) }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Shelf, \(store.items.count) items parked")
     }
 }
 
@@ -303,10 +372,20 @@ private struct ShelfTabView: View {
                         .padding(.horizontal, 6).padding(.vertical, 1)
                         .background(Capsule().fill(Theme.card)).foregroundStyle(Theme.secondary)
                 }
+                if let error = store.saveError {
+                    Text(error).font(.system(size: 10)).foregroundStyle(.orange).lineLimit(1).help(error)
+                }
                 Spacer()
+                if !store.lastRemoved.isEmpty {
+                    Button("Undo remove") { store.undoRemove() }.controlSize(.small)
+                }
+                NotchIconButton(symbol: "doc.on.clipboard", size: 22, help: "Add clipboard to shelf") { store.addFromPasteboard() }
+                    .accessibilityLabel("Add clipboard to shelf")
                 if !store.items.isEmpty {
                     NotchIconButton(symbol: "airplayaudio", size: 22, help: "AirDrop all") { store.airDropAll() }
-                    NotchIconButton(symbol: "xmark", size: 22, help: "Clear shelf") { store.clear() }
+                        .accessibilityLabel("AirDrop all shelf items")
+                    NotchIconButton(symbol: "xmark", size: 22, help: "Remove all from shelf (files stay where they are)") { store.clear() }
+                        .accessibilityLabel("Remove all items from shelf")
                 }
             }
             if showDownloads {
@@ -325,7 +404,7 @@ private struct ShelfTabView: View {
                     .strokeBorder(targeted ? Theme.accent : Theme.stroke, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    LazyHStack(spacing: 8) {
                         ForEach(store.items) { item in ShelfItemView(store: store, item: item) }
                     }
                     .padding(.vertical, 2)
@@ -359,12 +438,17 @@ private struct ShelfItemView: View {
                         Image(systemName: "xmark.circle.fill").font(.system(size: 15)).foregroundStyle(.white, Color.black.opacity(0.7))
                     }
                     .buttonStyle(.plain).padding(2)
+                    .accessibilityLabel("Remove \(item.name) from shelf")
                 }
             }
             Text(item.name).font(.system(size: 10)).lineLimit(1).truncationMode(.middle)
                 .foregroundStyle(hover ? .white : Theme.secondary).frame(width: 74)
         }
         .onHover { hover = $0 }
+        .help(item.kind == .text ? (item.text ?? item.name) : (item.kind == .link ? (item.text ?? item.name) : item.name))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(item.name)
+        .accessibilityHint(item.kind == .text ? "Double-click to copy" : "Double-click to open. Drag to move out.")
         .onTapGesture(count: 2) { store.open(item) }
         .onDrag { store.provider(for: item) }
         .contextMenu {
@@ -373,7 +457,7 @@ private struct ShelfItemView: View {
                 Button("Quick Look") { store.quickLook(item) }
                 Button("Reveal in Finder") { store.reveal(item) }
             }
-            Button("Remove") { store.remove(item) }
+            Button("Remove from Shelf") { store.remove(item) }
         }
         .task(id: item.id) { await loadThumb() }
     }
@@ -414,7 +498,8 @@ private struct ShelfSettings: View {
         Form {
             Section("Shelf") {
                 LabeledContent("Parked items", value: "\(store.items.count)")
-                Button("Clear shelf", role: .destructive) { store.clear() }.disabled(store.items.isEmpty)
+                Button("Remove all items", role: .destructive) { store.clear() }.disabled(store.items.isEmpty)
+                if !store.lastRemoved.isEmpty { Button("Undo last removal") { store.undoRemove() } }
                 Button("AirDrop all") { store.airDropAll() }.disabled(store.items.isEmpty)
             }
             Section("Downloads") {
@@ -426,7 +511,7 @@ private struct ShelfSettings: View {
                 }
             }
             Section {
-                Text("Stored in ~/Library/Application Support/BetterNotch/shelf.json. Files are referenced, not copied.")
+                Text("Removing an item only removes it from the shelf; your files are never moved, copied or deleted. Stored in ~/Library/Application Support/BetterNotch/shelf.json. Files are referenced, not copied.")
                     .font(.footnote).foregroundStyle(.secondary)
                 Text("Off by default. When on, the Downloads folder is watched for file events (no polling) and only while this module is enabled. Downloads are listed in memory and cleared when turned off. Nothing is read until you allow access.")
                     .font(.footnote).foregroundStyle(.secondary)

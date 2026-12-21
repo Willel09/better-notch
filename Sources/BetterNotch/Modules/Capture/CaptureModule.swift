@@ -71,7 +71,8 @@ private enum CaptureColorFormat: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     func string(for color: NSColor) -> String {
-        let red = Double(color.redComponent), green = Double(color.greenComponent), blue = Double(color.blueComponent)
+        func channel(_ value: CGFloat) -> Double { Double(min(1, max(0, value))) }
+        let red = channel(color.redComponent), green = channel(color.greenComponent), blue = channel(color.blueComponent)
         let r = Int((red * 255).rounded()), g = Int((green * 255).rounded()), b = Int((blue * 255).rounded())
         let locale = Locale(identifier: "en_US_POSIX")
         switch self {
@@ -133,7 +134,9 @@ final class CaptureModule: NotchModule, ObservableObject {
 
     func start() {
         active = true
-        colors = Array(savedColors.split(separator: ",").map(String.init).prefix(8))
+        var seen = Set<String>()
+        colors = Array(savedColors.split(separator: ",").map(String.init)
+            .filter { NSColor(hex: $0) != nil && seen.insert($0).inserted }.prefix(8))
         CaptureAction.allCases.forEach(register)
     }
 
@@ -163,20 +166,29 @@ final class CaptureModule: NotchModule, ObservableObject {
 
     func quickActions() -> [QuickAction] {
         var list = CaptureAction.allCases.map { action in
-            QuickAction(id: "\(id).\(action.rawValue)", title: action.title, symbol: action.symbol,
-                        keywords: ["capture", "screenshot", "record", "pin", "annotate"]) { [weak self] in
+            let recording = action == .record
+            return QuickAction(id: "\(id).\(action.rawValue)", title: recording ? "Start / Stop Recording" : action.title,
+                        symbol: action.symbol, keywords: ["capture", "screenshot", "record", "pin", "annotate"],
+                        isOn: recording ? { CaptureRecorder.shared.isRecording } : nil) { [weak self] in
                 self?.run(action)
             }
         }
-        list.append(QuickAction(id: "\(id).closePins", title: "Close All Pins", symbol: "pin.slash", keywords: ["unpin"]) {
-            CapturePinManager.closeAll()
+        list.append(QuickAction(id: "\(id).closePins", title: "Close All Pins", symbol: "pin.slash", keywords: ["unpin"]) { [weak self] in
+            guard self?.active == true else { return }
+            self?.closePins()
+        })
+        list.append(QuickAction(id: "\(id).restorePins", title: "Restore Pin Interaction", symbol: "cursorarrow.click") { [weak self] in
+            guard self?.active == true else { return }
+            CapturePinManager.restoreInteraction()
         })
         list.append(QuickAction(id: "\(id).batchImages", title: "Convert / Watermark Images", symbol: "photo.stack",
-                                keywords: ["batch", "resize", "heic", "jpeg", "png", "pdf"]) {
+                                 keywords: ["batch", "resize", "heic", "jpeg", "png", "pdf"]) { [weak self] in
+            guard self?.active == true else { return }
             MediaToolsHub.open(tab: .images)
         })
         list.append(QuickAction(id: "\(id).video", title: "Trim / Compress Video, Make GIF", symbol: "film",
-                                keywords: ["trim", "compress", "gif", "mp4"]) {
+                                 keywords: ["trim", "compress", "gif", "mp4"]) { [weak self] in
+            guard self?.active == true else { return }
             MediaToolsHub.open(tab: .video)
         })
         return list
@@ -211,7 +223,7 @@ final class CaptureModule: NotchModule, ObservableObject {
             return
         default: break
         }
-        guard !busy else { return }
+        guard !busy, !CaptureRecorder.shared.busy else { return }
         qrURL = nil
         if action.needsScreen, !Permissions.isGranted(.screenRecording) {
             feedback("Access needed", detail: "Grant Screen Recording access, then try again.", symbol: "lock.shield")
@@ -238,6 +250,7 @@ final class CaptureModule: NotchModule, ObservableObject {
     // MARK: Recording
 
     fileprivate func toggleRecording() {
+        guard active, !busy else { return }
         let recorder = CaptureRecorder.shared
         if recorder.busy { recorder.stop(); return }
         guard Permissions.isGranted(.screenRecording) else {
@@ -247,14 +260,15 @@ final class CaptureModule: NotchModule, ObservableObject {
         }
         status = "Recording starts…"
         recorder.start(target: recordTarget, microphone: recordMic, systemAudio: recordSystemAudio,
-                       showClicks: recordClicks, delay: recordTarget == .area ? 0 : max(0, recordDelay)) { [weak self] url, message in
+                        showClicks: recordClicks, delay: recordTarget == .area ? 0 : min(10, max(0, recordDelay))) { [weak self] url, message in
             guard let self else { return }
-            if let url {
+            if let url, message == nil {
                 self.feedback("Recording saved", detail: "Saved \(url.lastPathComponent)", symbol: "record.circle")
                 NSWorkspace.shared.activateFileViewerSelecting([url])
                 if self.openAfterRecord { MediaToolsHub.open(tab: .video, video: url) }
             } else {
                 self.feedback("Recording", detail: message ?? "Recording ended.", symbol: "record.circle")
+                if let url { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             }
         }
     }
@@ -288,7 +302,6 @@ final class CaptureModule: NotchModule, ObservableObject {
     }
 
     private func captureScreen(_ action: CaptureAction, token: UUID) {
-        let pasteboardCount = NSPasteboard.general.changeCount
         let command = CaptureCommand()
         self.command = command
         let saveFolder = CaptureStore.screenshotFolder
@@ -305,11 +318,16 @@ final class CaptureModule: NotchModule, ObservableObject {
             switch result {
             case .canceled:
                 self.status = "Capture canceled."
-            case .screenshot:
-                if NSPasteboard.general.changeCount != pasteboardCount, NSPasteboard.general.canReadObject(forClasses: [NSImage.self], options: nil) {
+            case .clipboard(let data, let url):
+                if let image = NSImage(data: data), CaptureStore.copyImageToPasteboard(image) {
+                    if let url {
+                        self.feedback("Saved & copied", detail: "Saved \(url.lastPathComponent) and copied it.", symbol: action.symbol)
+                        return
+                    }
                     self.feedback("Copied image", detail: "Screenshot copied to the clipboard.", symbol: action.symbol)
                 } else {
-                    self.status = "No screenshot copied."
+                    self.feedback("Copy failed", detail: url.map { "Saved \($0.lastPathComponent), but could not copy the screenshot." }
+                                  ?? "Could not copy the screenshot.", symbol: action.symbol)
                 }
             case .file(let url):
                 switch action {
@@ -319,13 +337,10 @@ final class CaptureModule: NotchModule, ObservableObject {
                 case .file:
                     self.feedback("Saved", detail: "Saved \(url.lastPathComponent)", symbol: action.symbol)
                     NSWorkspace.shared.activateFileViewerSelecting([url])
-                default:
-                    if let image = NSImage(contentsOf: url) { CaptureStore.copyImageToPasteboard(image) }
-                    self.feedback("Saved & copied", detail: "Saved \(url.lastPathComponent) and copied it.", symbol: action.symbol)
+                default: break
                 }
             case .imageData(let data):
-                if let image = NSImage(data: data) {
-                    CapturePinManager.pin(image: image)
+                if let image = NSImage(data: data), CapturePinManager.pin(image: image) {
                     self.feedback("Pinned", detail: "Pinned. Drag to move, scroll to resize, right-click for more.", symbol: action.symbol)
                 } else {
                     self.status = "Could not read the capture."
@@ -367,10 +382,20 @@ final class CaptureModule: NotchModule, ObservableObject {
         p.canChooseFiles = false; p.canChooseDirectories = true; p.canCreateDirectories = true
         if p.runModal() == .OK, let url = p.url { folder = url.path }
     }
+
+    fileprivate func closePins() {
+        guard CapturePinManager.count > 0 else { return }
+        let alert = NSAlert()
+        alert.messageText = "Close all pins?"
+        alert.informativeText = "Clipboard or screen pins that you haven’t saved will be discarded."
+        alert.addButton(withTitle: "Close All Pins").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn { CapturePinManager.closeAll() }
+    }
 }
 
 private enum CaptureResult: Sendable {
-    case canceled, screenshot, text(String), message(String, String), file(URL), imageData(Data)
+    case canceled, clipboard(Data, URL?), text(String), message(String, String), file(URL), imageData(Data)
 }
 
 private final class CaptureCommand: @unchecked Sendable {
@@ -379,6 +404,10 @@ private final class CaptureCommand: @unchecked Sendable {
     private var canceled = false
 
     func cancel() {
+        DispatchQueue.global(qos: .userInitiated).async { self.cancelProcess() }
+    }
+
+    private func cancelProcess() {
         lock.withLock {
             canceled = true
             if let process, process.isRunning { process.terminate() }
@@ -387,9 +416,7 @@ private final class CaptureCommand: @unchecked Sendable {
 
     func capture(_ action: CaptureAction, saveFolder: URL, saveToFile: Bool) -> CaptureResult {
         switch action {
-        case .screenshot where !saveToFile:
-            return run(["-i", "-c"]) ?? .screenshot
-        case .screenshot, .file, .annotate:
+        case .screenshot, .file, .annotate, .pin:
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -397,19 +424,13 @@ private final class CaptureCommand: @unchecked Sendable {
                 let image = directory.appendingPathComponent("capture.png")
                 if let failure = run(["-i", "-x", image.path]) { return failure }
                 guard !Task.isCancelled, FileManager.default.fileExists(atPath: image.path) else { return .canceled }
-                let url = CaptureStore.newURL(prefix: "Screenshot", ext: "png", in: saveFolder)
-                try FileManager.default.copyItem(at: image, to: url)
+                if action == .pin { return .imageData(try Data(contentsOf: image)) }
+                let clipboard = action == .screenshot ? try Data(contentsOf: image) : nil
+                if let clipboard, !saveToFile { return .clipboard(clipboard, nil) }
+                let output = CaptureStore.newURL(prefix: "Screenshot", ext: "png", in: saveFolder)
+                let url = try MediaVideoModel.moveWithoutOverwriting(image, to: output)
+                if let clipboard { return .clipboard(clipboard, url) }
                 return .file(url)
-            } catch { return .message("Capture failed", error.localizedDescription) }
-        case .pin:
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("BetterNotch-\(UUID().uuidString)")
-            do {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-                defer { try? FileManager.default.removeItem(at: directory) }
-                let image = directory.appendingPathComponent("pin.png")
-                if let failure = run(["-i", "-x", image.path]) { return failure }
-                guard !Task.isCancelled, let data = try? Data(contentsOf: image) else { return .canceled }
-                return .imageData(data)
             } catch {
                 return .message("Capture failed", error.localizedDescription)
             }
@@ -467,6 +488,7 @@ private final class CaptureCommand: @unchecked Sendable {
             }
             if wasCanceled { return .canceled }
             if process.terminationStatus != 0 {
+                if PermissionsCheck.screenCaptureGranted { return .canceled }
                 return .message("Capture failed", "macOS did not complete the capture. Check Screen Recording access and try again.")
             }
             return nil
@@ -476,11 +498,16 @@ private final class CaptureCommand: @unchecked Sendable {
     }
 }
 
+private enum PermissionsCheck {
+    static var screenCaptureGranted: Bool { CGPreflightScreenCaptureAccess() }
+}
+
 // MARK: - Views
 
 private struct CaptureNotchView: View {
     @ObservedObject var module: CaptureModule
     @ObservedObject private var recorder = CaptureRecorder.shared
+    @State private var hasScreenAccess = CGPreflightScreenCaptureAccess()
 
     var body: some View {
         NotchCard {
@@ -489,31 +516,34 @@ private struct CaptureNotchView: View {
                     ForEach([CaptureAction.color, .text, .qr, .screenshot]) { action in
                         Button { module.run(action) } label: {
                             Label(action.title, systemImage: action.symbol)
+                                .lineLimit(1)
                                 .frame(maxWidth: .infinity, minHeight: 22)
                         }
                         .buttonStyle(.bordered)
-                        .disabled(module.busy)
+                        .disabled(module.busy || recorder.busy)
+                        .help(action.title)
                     }
                 }
                 HStack(spacing: 8) {
                     Button { module.toggleRecording() } label: {
-                        Label(recorder.isRecording ? "Stop \(CaptureRecorder.format(recorder.elapsed))"
+                        Label(recorder.finishing ? "Finalizing…" : recorder.isRecording ? "Stop \(CaptureRecorder.format(recorder.elapsed))"
                               : recorder.countdown > 0 ? "Cancel (\(recorder.countdown))" : recorder.busy ? "Cancel" : "Record Screen",
                               systemImage: recorder.busy ? "stop.circle.fill" : "record.circle")
                             .foregroundStyle(recorder.busy ? .red : .white)
                             .frame(maxWidth: .infinity, minHeight: 22)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.bordered).disabled(module.busy || recorder.finishing)
                     Button { module.run(.annotate) } label: {
                         Label("Annotate", systemImage: CaptureAction.annotate.symbol).frame(maxWidth: .infinity, minHeight: 22)
                     }
-                    .buttonStyle(.bordered).disabled(module.busy)
+                    .buttonStyle(.bordered).disabled(module.busy || recorder.busy)
                     Menu {
-                        Button("Pin Screen Area") { module.run(.pin) }
+                        Button("Pin Screen Area") { module.run(.pin) }.disabled(module.busy || recorder.busy)
                         Button("Pin Clipboard Image") { module.run(.pinClipboard) }
                         Button("Annotate Clipboard Image") { module.run(.annotateClipboard) }
-                        Button("Screenshot to File") { module.run(.file) }
-                        if CapturePinManager.count > 0 { Button("Close All Pins") { CapturePinManager.closeAll() } }
+                        Button("Screenshot to File") { module.run(.file) }.disabled(module.busy || recorder.busy)
+                        Button("Restore Pin Interaction") { CapturePinManager.restoreInteraction() }
+                        Button("Close All Pins…") { module.closePins() }
                     } label: {
                         Label("Pin & More", systemImage: "pin").frame(maxWidth: .infinity, minHeight: 22)
                     }
@@ -538,6 +568,10 @@ private struct CaptureNotchView: View {
                         .help("Copy \(hex) as \(module.format.rawValue)")
                     }
                     Spacer()
+                    if !hasScreenAccess {
+                        Button("Screen Access…") { Permissions.request(.screenRecording) }
+                            .buttonStyle(.borderless)
+                    }
                     Text(module.format.rawValue).foregroundStyle(Theme.secondary)
                 }
                 HStack {
@@ -552,6 +586,9 @@ private struct CaptureNotchView: View {
             }
         }
         .font(.system(size: 11))
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            hasScreenAccess = CGPreflightScreenCaptureAccess()
+        }
     }
 }
 
@@ -563,12 +600,18 @@ private struct CaptureWidgetView: View {
         VStack(spacing: 6) {
             HStack(spacing: 6) {
                 NotchIconButton(symbol: "camera.viewfinder", size: 30, help: "Screenshot area") { module.run(.screenshot) }
+                    .accessibilityLabel("Screenshot area").disabled(module.busy || recorder.busy)
                 NotchIconButton(symbol: "pencil.and.scribble", size: 30, help: "Screenshot & annotate") { module.run(.annotate) }
+                    .accessibilityLabel("Screenshot and annotate").disabled(module.busy || recorder.busy)
             }
             HStack(spacing: 6) {
                 NotchIconButton(symbol: recorder.busy ? "stop.circle.fill" : "record.circle", size: 30,
-                                help: recorder.busy ? "Stop recording" : "Record screen", tint: recorder.busy ? .red : .white) { module.toggleRecording() }
+                                help: recorder.isRecording ? "Stop recording" : recorder.busy ? "Cancel recording" : "Record screen",
+                                tint: recorder.busy ? .red : .white) { module.toggleRecording() }
+                    .accessibilityLabel(recorder.finishing ? "Finalizing recording" : recorder.isRecording ? "Stop recording" : recorder.busy ? "Cancel recording" : "Record screen")
+                    .disabled(module.busy || recorder.finishing)
                 NotchIconButton(symbol: "pin", size: 30, help: "Pin screen area") { module.run(.pin) }
+                    .accessibilityLabel("Pin screen area").disabled(module.busy || recorder.busy)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -588,7 +631,7 @@ private struct CaptureSettingsView: View {
                 LabeledContent("Save folder") {
                     HStack {
                         Text(module.folder.isEmpty ? "Pictures/Better Notch" : (module.folder as NSString).abbreviatingWithTildeInPath)
-                            .foregroundStyle(.secondary).lineLimit(1)
+                            .foregroundStyle(.secondary).lineLimit(1).help(module.folder.isEmpty ? "~/Pictures/Better Notch" : module.folder)
                         Button("Choose…") { module.chooseFolder() }
                         if !module.folder.isEmpty { Button("Reset") { module.folder = "" } }
                     }
@@ -602,11 +645,21 @@ private struct CaptureSettingsView: View {
                 }
                 Toggle("Show mouse clicks", isOn: $module.recordClicks)
                 Toggle("Record microphone", isOn: $module.recordMic)
-                Toggle("Record system audio", isOn: $module.recordSystemAudio)
-                Stepper("Countdown (full screen): \(module.recordDelay) s", value: $module.recordDelay, in: 0...10)
-                Toggle("Open in Media Tools when finished", isOn: $module.openAfterRecord)
-                Text("Uses the macOS screen recorder. Recordings are saved to Movies/Better Notch. Press the record shortcut again, or the notch button, to stop.")
+                Toggle("Record system audio", isOn: .constant(false))
+                    .disabled(true)
+                    .help("The macOS recorder used here cannot capture system audio. Use the microphone option or a virtual audio device as the input.")
+                Text("System audio is not available: the built-in macOS recorder only supports the default input device.")
                     .font(.caption).foregroundStyle(.secondary)
+                Stepper("Countdown (full screen): \(module.recordDelay) s", value: $module.recordDelay, in: 0...10)
+                    .disabled(module.recordTarget != .fullScreen)
+                Toggle("Open in Media Tools when finished", isOn: $module.openAfterRecord)
+                Text("Full screen records the main display. Videos are saved to the chosen folder, or Movies/Better Notch by default. Microphone audio uses the default input device and may require Microphone permission. Press the record shortcut again to stop.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Permissions") {
+                Text("Screen captures and recordings require Screen Recording access. Clipboard tools and the color picker are available separately.")
+                    .foregroundStyle(.secondary)
+                Button("Manage Screen Recording Access") { Permissions.request(.screenRecording) }
             }
             Section("Global shortcuts") {
                 ForEach(CaptureAction.allCases) { action in

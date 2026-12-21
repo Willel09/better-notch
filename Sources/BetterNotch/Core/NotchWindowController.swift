@@ -1,4 +1,6 @@
 import AppKit
+import Carbon.HIToolbox
+import Combine
 import SwiftUI
 
 final class NotchPanel: NSPanel {
@@ -11,12 +13,33 @@ final class NotchWindowController {
     let vm: NotchViewModel
     let panel: NotchPanel
     private var monitors: [Any] = []
+    private var observers: [NSObjectProtocol] = []
+    private var bag = Set<AnyCancellable>()
     private var hoverWork: DispatchWorkItem?
     private var leaveWork: DispatchWorkItem?
     private var dragChangeCount = NSPasteboard(name: .drag).changeCount
     private var mouseIsDown = false
+    /// A menu opened from inside the open notch (tab overflow, module menus) is being tracked.
+    private var notchMenuOpen = false
+    private(set) var hidden = false
+    private var closed = false
 
     static let canvas = CGSize(width: 900, height: 520)
+
+    /// All live controllers (one per screen that shows a notch). Set by the app delegate.
+    static var all: [NotchWindowController] = []
+    /// The controller that receives "open tab" requests (built-in screen if shown, else the first).
+    static weak var primary: NotchWindowController?
+
+    /// Where programmatic opens go: the primary notch, unless it is hidden by a fullscreen app;
+    /// then the visible notch under the pointer, then any visible notch.
+    static var openTarget: NotchWindowController? {
+        if let p = primary, !p.hidden { return p }
+        let visible = all.filter { !$0.hidden }
+        let mouse = NSEvent.mouseLocation
+        return visible.first { $0.vm.screen.frame.contains(mouse) } ?? visible.first
+    }
+    var isPrimary: Bool { Self.primary === self }
 
     init(screen: NSScreen) {
         vm = NotchViewModel(screen: screen)
@@ -31,6 +54,9 @@ final class NotchWindowController {
         panel.ignoresMouseEvents = true
         panel.isReleasedWhenClosed = false
         panel.becomesKeyOnlyIfNeeded = true
+        panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
+        panel.setAccessibilityLabel("Better Notch")
 
         let host = NSHostingView(rootView: NotchRootView(vm: vm))
         host.sizingOptions = []
@@ -38,27 +64,58 @@ final class NotchWindowController {
         layout()
         panel.orderFrontRegardless()
         installMonitors()
-
-        observers.append(NotificationCenter.default.addObserver(forName: .notchOpenTab, object: nil, queue: .main) { [weak self] n in
-            MainActor.assumeIsolated {
-                guard let self, let id = n.object as? String, self.isPrimary, !self.hidden else { return }
-                self.cancelPendingWork()
-                self.vm.select(id)
-                if self.vm.state != .expanded { self.vm.state = .collapsed; self.vm.expand() }
-                self.vm.pinned = true
-                self.panel.ignoresMouseEvents = false
-            }
-        })
-        observers.append(NotificationCenter.default.addObserver(forName: .notchCollapse, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.cancelPendingWork(); self?.vm.collapse() }
-        })
+        installObservers()
     }
 
-    private var observers: [NSObjectProtocol] = []
+    private func installObservers() {
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: .notchOpenTab, object: nil, queue: .main) { [weak self] n in
+            MainActor.assumeIsolated {
+                guard let self, let id = n.object as? String, Self.openTarget === self else { return }
+                self.openProgrammatically(tab: id)
+            }
+        })
+        observers.append(nc.addObserver(forName: .notchToggle, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, Self.openTarget === self else { return }
+                if self.vm.state == .expanded || self.vm.state == .dropping {
+                    self.cancelPendingWork(); self.vm.collapse()
+                } else {
+                    self.openProgrammatically(tab: AppSettings.shared.lastTab)
+                }
+            }
+        })
+        observers.append(nc.addObserver(forName: .notchCollapse, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cancelPendingWork(); self?.vm.collapse() }
+        })
+        observers.append(nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.vm.state != .collapsed else { return }
+                if self.vm.islandRect.contains(NSEvent.mouseLocation) { self.notchMenuOpen = true }
+            }
+        })
+        observers.append(nc.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.notchMenuOpen else { return }
+                self.notchMenuOpen = false
+                self.track(NSEvent.mouseLocation)
+            }
+        })
+        // Once collapsed, hand keyboard focus back to the app the user was in.
+        vm.$state.removeDuplicates().sink { [weak self] state in
+            guard state == .collapsed else { return }
+            DispatchQueue.main.async { self?.didCollapse() }
+        }.store(in: &bag)
+    }
 
-    /// The controller that receives "open tab" requests (built-in screen if shown, else the first).
-    static weak var primary: NotchWindowController?
-    var isPrimary: Bool { Self.primary === self }
+    private func openProgrammatically(tab id: String) {
+        cancelPendingWork()
+        vm.select(id)
+        if vm.state == .overlay { return }
+        if vm.state != .expanded { vm.state = .collapsed; vm.expand() }
+        vm.holdOpenUntilVisited = true
+        updateMouseIgnoring(NSEvent.mouseLocation)
+    }
 
     private func cancelPendingWork() {
         hoverWork?.cancel(); hoverWork = nil
@@ -71,44 +128,110 @@ final class NotchWindowController {
         panel.setFrame(CGRect(x: f.midX - c.width / 2, y: f.maxY - c.height, width: c.width, height: c.height), display: true)
     }
 
-    private(set) var hidden = false
-
     func setHidden(_ h: Bool) {
-        guard h != hidden else { return }
+        guard h != hidden, !closed else { return }
         hidden = h
         cancelPendingWork()
-        if h { vm.collapse(); panel.ignoresMouseEvents = true }
-        NSAnimationContext.runAnimationGroup { $0.duration = 0.2; panel.animator().alphaValue = h ? 0 : 1 }
+        if h { vm.collapse(); setIgnoresMouse(true); setHovering(false) }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
+            panel.animator().alphaValue = h ? 0 : 1
+        }
     }
 
     func close() {
+        guard !closed else { return }
+        closed = true
         cancelPendingWork()
         monitors.forEach { NSEvent.removeMonitor($0) }
         monitors.removeAll()
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
+        bag.removeAll()
         panel.orderOut(nil)
+        panel.contentView = nil
     }
 
-    // MARK: mouse
+    // MARK: state helpers (only touch published/AppKit state on change: mouse moves arrive constantly)
+
+    private func setIgnoresMouse(_ v: Bool) { if panel.ignoresMouseEvents != v { panel.ignoresMouseEvents = v } }
+    private func setHovering(_ v: Bool) { if vm.hovering != v { vm.hovering = v } }
+    private func updateMouseIgnoring(_ p: CGPoint) { setIgnoresMouse(hidden || !vm.islandRect.contains(p)) }
+
+    private func didCollapse() {
+        guard !closed, vm.state == .collapsed else { return }
+        updateMouseIgnoring(NSEvent.mouseLocation)
+        // A nonactivating panel keeps keyboard focus after its text field was used; give it back.
+        guard panel.isKeyWindow else { return }
+        let delay = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.05 : 0.4
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.closed, self.vm.state == .collapsed, self.panel.isKeyWindow else { return }
+            self.panel.makeFirstResponder(nil)
+            self.panel.orderOut(nil)
+            self.panel.orderFrontRegardless()
+        }
+    }
+
+    /// The user is typing into a field inside the notch.
+    private var isEditingText: Bool {
+        guard panel.isKeyWindow, let tv = panel.firstResponder as? NSTextView else { return false }
+        return tv.isEditable
+    }
+
+    // MARK: input
 
     private func installMonitors() {
-        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .leftMouseDown, .leftMouseUp]
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .leftMouseDown, .leftMouseUp, .rightMouseDown]
         if let g = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] e in
-            MainActor.assumeIsolated { self?.handle(e) }
+            MainActor.assumeIsolated { self?.handle(e, local: false) }
         }) { monitors.append(g) }
         if let l = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] e in
-            MainActor.assumeIsolated { self?.handle(e) }
+            MainActor.assumeIsolated { self?.handle(e, local: true) }
             return e
         }) { monitors.append(l) }
+        if let k = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] e in
+            let consumed = MainActor.assumeIsolated { self?.consumesKey(e) ?? false }
+            return consumed ? nil : e
+        }) { monitors.append(k) }
     }
 
-    private func handle(_ e: NSEvent) {
+    /// Esc closes the open notch, ⌃⇥ / ⌃⇧⇥ switch tabs. Returns true when the key was handled.
+    private func consumesKey(_ e: NSEvent) -> Bool {
+        guard e.window === panel, vm.state == .expanded else { return false }
+        if (panel.firstResponder as? NSTextView)?.hasMarkedText() == true { return false } // IME composition
+        let mods = e.modifierFlags.intersection([.command, .option, .control, .shift])
+        switch Int(e.keyCode) {
+        case kVK_Escape where mods.isEmpty:
+            cancelPendingWork()
+            vm.collapse()
+            return true
+        case kVK_Tab where mods == [.control]:
+            vm.selectAdjacent(1); return true
+        case kVK_Tab where mods == [.control, .shift]:
+            vm.selectAdjacent(-1); return true
+        default:
+            return false
+        }
+    }
+
+    private func handle(_ e: NSEvent, local: Bool) {
+        guard !closed else { return }
         let p = NSEvent.mouseLocation
         switch e.type {
-        case .leftMouseDown:
-            mouseIsDown = true
-            dragChangeCount = NSPasteboard(name: .drag).changeCount
+        case .leftMouseDown, .rightMouseDown:
+            if e.type == .leftMouseDown {
+                mouseIsDown = true
+                dragChangeCount = NSPasteboard(name: .drag).changeCount
+            }
+            let inside = vm.islandRect.contains(p)
+            if inside, local, e.window === panel, vm.state == .collapsed, !hidden, e.type == .leftMouseDown {
+                cancelPendingWork()
+                vm.expand()
+            } else if !inside, vm.state == .expanded, !vm.pinned, !belongsToNotch(e.window), !modalUIActive {
+                // Click outside closes the notch.
+                cancelPendingWork()
+                vm.collapse()
+            }
         case .leftMouseUp:
             mouseIsDown = false
             if vm.state == .dropping {
@@ -128,37 +251,53 @@ final class NotchWindowController {
         track(p)
     }
 
+    /// Windows that are part of the notch UI (the panel itself, its popovers/sheets).
+    private func belongsToNotch(_ w: NSWindow?) -> Bool {
+        guard let w else { return false }
+        if w === panel { return true }
+        var parent = w.parent
+        while let p = parent { if p === panel { return true }; parent = p.parent }
+        return w is NotchPanel // module-owned floating notch panels
+    }
+
     private func track(_ p: CGPoint) {
         if hidden { return }
         let inside = vm.islandRect.contains(p)
-        panel.ignoresMouseEvents = !inside
-        vm.hovering = inside
+        setIgnoresMouse(!inside)
+        setHovering(inside)
 
         switch vm.state {
         case .collapsed:
-            leaveWork?.cancel()
+            leaveWork?.cancel(); leaveWork = nil
             if inside, AppSettings.shared.openTrigger == .hover, !mouseIsDown {
                 if hoverWork == nil {
                     let w = DispatchWorkItem { [weak self] in
                         guard let self else { return }
                         self.hoverWork = nil
-                        if !self.hidden, self.vm.state == .collapsed, self.vm.islandRect.contains(NSEvent.mouseLocation) { self.vm.expand(); self.panel.ignoresMouseEvents = false }
+                        if !self.hidden, self.vm.state == .collapsed, self.vm.islandRect.contains(NSEvent.mouseLocation) {
+                            self.vm.expand()
+                            self.updateMouseIgnoring(NSEvent.mouseLocation)
+                        }
                     }
                     hoverWork = w
-                    DispatchQueue.main.asyncAfter(deadline: .now() + AppSettings.shared.hoverDelay, execute: w)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + max(0, AppSettings.shared.hoverDelay), execute: w)
                 }
             } else {
                 hoverWork?.cancel(); hoverWork = nil
             }
         case .expanded, .dropping:
             hoverWork?.cancel(); hoverWork = nil
-            if inside || vm.pinned || (vm.state == .dropping && mouseIsDown) {
+            if inside { vm.holdOpenUntilVisited = false }
+            if inside || vm.pinned || vm.holdOpenUntilVisited || (vm.state == .dropping && mouseIsDown) {
                 leaveWork?.cancel(); leaveWork = nil
             } else if leaveWork == nil {
                 let w = DispatchWorkItem { [weak self] in
                     guard let self else { return }
                     self.leaveWork = nil
-                    if !self.vm.pinned, !self.vm.islandRect.contains(NSEvent.mouseLocation), !self.modalUIActive { self.vm.collapse(); self.panel.ignoresMouseEvents = true }
+                    guard !self.vm.pinned, !self.vm.holdOpenUntilVisited, !self.vm.islandRect.contains(NSEvent.mouseLocation),
+                          !self.modalUIActive, !(self.vm.state == .expanded && self.isEditingText) else { return }
+                    self.vm.collapse()
+                    self.setIgnoresMouse(true)
                 }
                 leaveWork = w
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: w)
@@ -170,6 +309,8 @@ final class NotchWindowController {
 
     /// Don't collapse while a menu/popover/sheet that belongs to the notch is open.
     private var modalUIActive: Bool {
-        NSApp.windows.contains { $0.isVisible && $0 !== panel && ($0.level.rawValue >= panel.level.rawValue || $0.className.contains("Popover") || $0.className.contains("Menu")) && $0.parent === panel }
+        if notchMenuOpen { return true }
+        if panel.attachedSheet != nil { return true }
+        return NSApp.windows.contains { $0.isVisible && $0 !== panel && belongsToNotch($0) && !($0 is NotchPanel) }
     }
 }

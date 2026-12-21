@@ -20,6 +20,7 @@ final class MXAppCatalog: ObservableObject {
     @Published private(set) var apps: [MXApp] = []
     @Published private(set) var scanning = false
     private var lastScan: Date?
+    private var rescanPending = false
 
     var extraFolders: [String] {
         get { UserDefaults.standard.stringArray(forKey: Self.extraFoldersKey) ?? [] }
@@ -27,7 +28,7 @@ final class MXAppCatalog: ObservableObject {
     }
 
     func rescan(force: Bool = false) {
-        if scanning { return }
+        if scanning { if force { rescanPending = true }; return }
         if !force, let lastScan, Date().timeIntervalSince(lastScan) < 120, !apps.isEmpty { return }
         scanning = true
         let roots = ["/Applications", "/System/Applications", "/System/Applications/Utilities",
@@ -38,6 +39,7 @@ final class MXAppCatalog: ObservableObject {
                 self.apps = found
                 self.scanning = false
                 self.lastScan = Date()
+                if self.rescanPending { self.rescanPending = false; self.rescan(force: true) }
             }
         }
     }
@@ -123,9 +125,14 @@ final class MXShortcuts: ObservableObject {
     func run(_ name: String) {
         guard available, running == nil else { return }
         running = name
+        // A shortcut that waits for input must not lock out every other one forever.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000_000)
+            if self?.running == name { self?.running = nil }
+        }
         Shell.async(Self.tool, ["run", name]) { [weak self] _, status in
             guard let self else { return }
-            self.running = nil
+            if self.running == name { self.running = nil }
             self.lastError = status == 0 ? nil : "\u{201C}\(name)\u{201D} failed."
             LiveActivityCenter.shared.flash(LiveActivity(
                 id: "dashboard.shortcut",

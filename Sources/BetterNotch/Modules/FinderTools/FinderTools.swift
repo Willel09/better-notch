@@ -68,6 +68,8 @@ final class FinderTools: ObservableObject {
         }
     }
     @Published fileprivate private(set) var preparedCount = 0
+    @Published fileprivate private(set) var shortcutConflicts: Set<FinderToolsCommand> = []
+    @Published fileprivate private(set) var working = false
 
     private var prepared: [FinderToolsFile] = []
     private var shortcuts: [HotKey] = []
@@ -87,6 +89,7 @@ final class FinderTools: ObservableObject {
 
     private func clearSession() {
         shortcuts = []
+        shortcutConflicts = []
         prepared = []
         preparedCount = 0
         task?.cancel()
@@ -95,14 +98,16 @@ final class FinderTools: ObservableObject {
 
     fileprivate func reloadShortcuts() {
         shortcuts = []
+        var conflicts = Set<FinderToolsCommand>()
         guard active, enabled else { return }
         for command in FinderToolsCommand.allCases {
-            guard let shortcut = Shortcut.load(command.key, default: nil),
-                  let hotkey = HotKey(keyCode: shortcut.keyCode, modifiers: shortcut.flags, handler: { [weak self] in
-                      self?.perform(command)
-                  }) else { continue }
+            guard let shortcut = Shortcut.load(command.key, default: nil) else { continue }
+            guard let hotkey = HotKey(keyCode: shortcut.keyCode, modifiers: shortcut.flags, handler: { [weak self] in
+                self?.perform(command)
+            }) else { conflicts.insert(command); continue }
             shortcuts.append(hotkey)
         }
+        shortcutConflicts = conflicts
     }
 
     func quickActions() -> [QuickAction] {
@@ -115,8 +120,9 @@ final class FinderTools: ObservableObject {
 
     fileprivate func perform(_ command: FinderToolsCommand) {
         guard active, enabled, task == nil else { return }
+        working = true
         task = Task {
-            defer { task = nil }
+            defer { task = nil; working = false }
             do {
                 switch command {
                 case .newFile:
@@ -140,10 +146,12 @@ final class FinderTools: ObservableObject {
                     let remainder = files.count > 8 ? "\n…and \(files.count - 8) more" : ""
                     guard confirm("Move \(files.count) item\(files.count == 1 ? "" : "s")?", to: directory.url,
                                   details: names + remainder, button: "Move Files") else { return }
-                    prepared = []
-                    preparedCount = 0
-                    try await Self.work { try FinderToolsFile.move(files, into: directory) }
-                    if !Task.isCancelled { showNotice("Moved \(files.count) item\(files.count == 1 ? "" : "s").", details: directory.url.path) }
+                    let result = try await Self.work { try FinderToolsFile.move(files, into: directory) }
+                    guard !Task.isCancelled else { return }
+                    prepared = Array(files.dropFirst(result.moved))
+                    preparedCount = prepared.count
+                    showNotice("Moved \(result.moved) of \(files.count) items.",
+                               details: result.issue ?? directory.url.path)
                 case .rename:
                     let file = try await Self.work {
                         let urls = try FinderToolsFile.selection()
@@ -153,6 +161,7 @@ final class FinderTools: ObservableObject {
                     guard !Task.isCancelled else { return }
                     let name = NSTextField(string: file.url.lastPathComponent)
                     name.frame.size.width = 280
+                    name.setAccessibilityLabel("New filename")
                     let parent = file.url.deletingLastPathComponent()
                     guard confirm("Rename “\(file.url.lastPathComponent)”?", to: parent, details: "",
                                   button: "Rename", accessory: name) else { return }
@@ -169,6 +178,7 @@ final class FinderTools: ObservableObject {
                     guard !Task.isCancelled else { return }
                     let name = NSTextField(string: "Clipboard Image.png")
                     name.frame.size.width = 280
+                    name.setAccessibilityLabel("PNG filename")
                     guard confirm("Save a PNG from the clipboard?", to: directory.url, details: "",
                                   button: "Save PNG", accessory: name) else { return }
                     var filename = name.stringValue
@@ -216,10 +226,11 @@ final class FinderTools: ObservableObject {
     }
 
     private func install() async throws {
-        let apps = try await Self.work { FinderToolsDiskImage.apps() }
+        let apps = try await Self.work { try FinderToolsDiskImage.apps() }
         guard !Task.isCancelled else { return }
         guard !apps.isEmpty else { throw FinderToolsIssue("No apps were found at the top level of mounted disk images.") }
         let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 290, height: 28))
+        picker.setAccessibilityLabel("Application to install")
         picker.addItems(withTitles: apps.enumerated().map {
             "\($0.offset + 1). \($0.element.app.lastPathComponent) — \($0.element.mount.lastPathComponent)"
         })
@@ -267,7 +278,15 @@ final class FinderTools: ObservableObject {
 
     private nonisolated static func work<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
         try Task.checkCancellation()
-        return try await Task.detached(priority: .userInitiated, operation: operation).value
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try operation()
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 }
 
@@ -284,8 +303,12 @@ struct FinderToolsSettings: View {
                 ForEach(FinderToolsCommand.allCases) { command in
                     HStack {
                         Button { tools.perform(command) } label: { Label(command.title, systemImage: command.symbol) }
+                            .disabled(tools.working)
                         Spacer()
                         ShortcutRecorder(key: command.key, defaultShortcut: nil) { _ in tools.reloadShortcuts() }
+                    }
+                    if tools.shortcutConflicts.contains(command) {
+                        Text("Shortcut unavailable. Choose another combination.").foregroundStyle(.orange)
                     }
                 }
                 if tools.preparedCount > 0 {
@@ -301,10 +324,16 @@ private struct FinderToolsIssue: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-private struct FinderToolsFile: Sendable {
+private struct FinderToolsFile: Equatable, Sendable {
     let url: URL
     let device: Int32
     let inode: UInt64
+    let created: timespec
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.url == rhs.url && lhs.device == rhs.device && lhs.inode == rhs.inode &&
+            lhs.created.tv_sec == rhs.created.tv_sec && lhs.created.tv_nsec == rhs.created.tv_nsec
+    }
 
     init(url: URL) throws {
         self.url = url.standardizedFileURL
@@ -314,6 +343,7 @@ private struct FinderToolsFile: Sendable {
         }
         device = metadata.st_dev
         inode = metadata.st_ino
+        created = metadata.st_birthtimespec
     }
 
     static func selection() throws -> [URL] {
@@ -365,7 +395,7 @@ private struct FinderToolsFile: Sendable {
 
     func validateIdentity() throws {
         let current = try Self(url: url)
-        guard current.device == device, current.inode == inode else {
+        guard current == self else {
             throw FinderToolsIssue("“\(url.lastPathComponent)” changed after it was selected.")
         }
     }
@@ -388,19 +418,47 @@ private struct FinderToolsFile: Sendable {
     }
 
     func move(to destination: URL) throws {
+        try Task.checkCancellation()
         try validateMove(to: destination)
         // A same-volume rename must fail atomically if another process creates the destination.
         if renameatx_np(AT_FDCWD, url.path, AT_FDCWD, destination.path, UInt32(RENAME_EXCL)) == 0 { return }
         let code = errno
         guard code == EXDEV else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
-        try FileManager.default.moveItem(at: url, to: destination)
+        let manager = FileManager.default
+        let staging = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                      appropriateFor: destination.deletingLastPathComponent(), create: true)
+        defer { try? manager.removeItem(at: staging) }
+        let copy = staging.appendingPathComponent(destination.lastPathComponent)
+        try manager.copyItem(at: url, to: copy)
+        try Task.checkCancellation()
+        try validateIdentity()
+        try Self.requireMissing(destination)
+        guard renameatx_np(AT_FDCWD, copy.path, AT_FDCWD, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        do {
+            try validateIdentity()
+            try manager.removeItem(at: url)
+        } catch {
+            throw FinderToolsIssue("A copy was saved at \(destination.path), but the original was not removed: \(error.localizedDescription)")
+        }
     }
 
-    static func move(_ files: [Self], into directory: Self) throws {
+    static func move(_ files: [Self], into directory: Self) throws -> (moved: Int, issue: String?) {
         try directory.validateIdentity()
         let destinations = files.map { directory.url.appendingPathComponent($0.url.lastPathComponent) }
         guard Set(destinations.map { $0.path.precomposedStringWithCanonicalMapping.lowercased() }).count == files.count else {
             throw FinderToolsIssue("The selection contains items with matching names.")
+        }
+        let sourcePaths = Set(files.map { $0.url.path })
+        for file in files {
+            var ancestor = file.url.deletingLastPathComponent()
+            while ancestor.path != "/" {
+                guard !sourcePaths.contains(ancestor.path) else {
+                    throw FinderToolsIssue("Select a folder or the items inside it before preparing a move.")
+                }
+                ancestor.deleteLastPathComponent()
+            }
         }
         for (file, target) in zip(files, destinations) { try file.validateMove(to: target) }
         for (index, pair) in zip(files, destinations).enumerated() {
@@ -408,15 +466,20 @@ private struct FinderToolsFile: Sendable {
                 try directory.validateIdentity()
                 try pair.0.move(to: pair.1)
             }
-            catch { throw FinderToolsIssue("Moved \(index) of \(files.count) items. \(error.localizedDescription)") }
+            catch { return (index, error.localizedDescription) }
         }
+        return (files.count, nil)
     }
 
     static func savePNG(_ bytes: Data, to url: URL) throws {
         try requireMissing(url)
         guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, height <= 50_000_000 / width,
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            throw FinderToolsIssue("The clipboard image could not be decoded.")
+            throw FinderToolsIssue("The clipboard image could not be decoded or exceeds 50 megapixels.")
         }
         let png = NSMutableData()
         guard let output = CGImageDestinationCreateWithData(png, UTType.png.identifier as CFString, 1, nil) else {
@@ -424,6 +487,7 @@ private struct FinderToolsFile: Sendable {
         }
         CGImageDestinationAddImage(output, image, nil)
         guard CGImageDestinationFinalize(output) else { throw FinderToolsIssue("Could not encode the PNG.") }
+        try Task.checkCancellation()
         try (png as Data).write(to: url, options: .withoutOverwriting)
     }
 }
@@ -432,12 +496,15 @@ private struct FinderToolsDiskImage: Equatable, Sendable {
     let image: URL
     let mount: URL
     let app: URL
+    let identity: FinderToolsFile
 
-    static func apps() -> [Self] {
+    static func apps() throws -> [Self] {
         let result = Shell.run("/usr/bin/hdiutil", ["info", "-plist"])
         guard result.status == 0,
               let list = try? PropertyListSerialization.propertyList(from: Data(result.out.utf8), format: nil) as? [String: Any],
-              let images = list["images"] as? [[String: Any]] else { return [] }
+              let images = list["images"] as? [[String: Any]] else {
+            throw FinderToolsIssue("Could not read the mounted disk images.")
+        }
         return images.flatMap { image -> [Self] in
             guard let path = image["image-path"] as? String, path.hasPrefix("/"),
                   let entities = image["system-entities"] as? [[String: Any]] else { return [] }
@@ -453,15 +520,17 @@ private struct FinderToolsDiskImage: Equatable, Sendable {
                 return children.compactMap { app in
                     guard app.pathExtension.lowercased() == "app",
                           let values = try? app.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-                          values.isDirectory == true, values.isSymbolicLink == false else { return nil }
-                    return Self(image: imageURL, mount: volume, app: app)
+                           values.isDirectory == true, values.isSymbolicLink == false,
+                           let identity = try? FinderToolsFile(url: app) else { return nil }
+                    return Self(image: imageURL, mount: volume, app: app, identity: identity)
                 }
             }
         }.sorted { $0.app.path.localizedStandardCompare($1.app.path) == .orderedAscending }
     }
 
     func install(in directory: URL, eject: Bool) throws -> String {
-        guard Self.apps().contains(self) else { throw FinderToolsIssue("The selected application is no longer on the mounted image.") }
+        guard try Self.apps().contains(self) else { throw FinderToolsIssue("The selected application changed or is no longer mounted.") }
+        try Task.checkCancellation()
         let destination = directory.appendingPathComponent(app.lastPathComponent)
         try FinderToolsFile.requireMissing(destination)
         // Finder performs its usual copy, including macOS quarantine handling for downloaded images.
@@ -478,7 +547,8 @@ private struct FinderToolsDiskImage: Equatable, Sendable {
         guard result.status == 0, FileManager.default.fileExists(atPath: destination.path) else {
             throw FinderToolsIssue("Finder could not copy the app. Check Applications access and Finder automation permissions.")
         }
-        if eject, !Self.apps().contains(self) || Shell.run("/usr/bin/hdiutil", ["detach", mount.path]).status != 0 {
+        if eject, Task.isCancelled || (try? Self.apps().contains(self)) != true ||
+            Shell.run("/usr/bin/hdiutil", ["detach", mount.path]).status != 0 {
             return "\(destination.path)\n\nThe disk image could not be ejected."
         }
         return destination.path

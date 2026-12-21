@@ -94,7 +94,7 @@ private struct RadialSettingsView: View {
                     Spacer()
                     ShortcutRecorder(key: shortcutKey, defaultShortcut: defaultShortcut) { _ in onShortcutChange() }
                 }
-                Text("Hold the shortcut, move toward a slice and release to select. Or tap it and click a slice. Esc closes.")
+                Text("Hold the shortcut, move toward a slice and release to select. Or tap it and click a slice. While open: 1–8 pick a slice, Return picks the highlighted one, Delete goes back, Esc closes.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
@@ -124,6 +124,10 @@ private struct RadialSettingsView: View {
             }
 
             Section("Add") {
+                if ring.count >= radialMaxItems {
+                    Text("This wheel is full. Remove a slice to add another.").font(.caption).foregroundStyle(.orange)
+                }
+                Group {
                 HStack {
                     Button("App…", action: addApp)
                     Button("File / Folder…", action: addFile)
@@ -148,6 +152,8 @@ private struct RadialSettingsView: View {
                         urlText = ""
                     }
                 }
+                }
+                .disabled(ring.count >= radialMaxItems)
             }
         }
         .formStyle(.grouped)
@@ -166,7 +172,7 @@ private struct RadialSettingsView: View {
             TextField("Title", text: Binding(get: { item.title }, set: { v in
                 mutate { if let k = $0.firstIndex(where: { $0.id == item.id }) { $0[k].title = v } }
             }))
-            Text(kindLabel(item)).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(maxWidth: 140, alignment: .trailing)
+            Text(kindLabel(item)).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(maxWidth: 140, alignment: .trailing).help(kindLabel(item))
             if item.kind == .submenu { Button("Edit") { path.append(item.id) }.buttonStyle(.borderless) }
             Button { move(i, -1) } label: { Image(systemName: "chevron.up") }.buttonStyle(.borderless).disabled(i == 0)
             Button { move(i, 1) } label: { Image(systemName: "chevron.down") }.buttonStyle(.borderless).disabled(i == ring.count - 1)

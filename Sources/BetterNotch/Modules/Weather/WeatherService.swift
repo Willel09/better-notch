@@ -200,7 +200,7 @@ struct WeatherSnapshot: Sendable {
         let dayStamp = Self.formatter("yyyy-MM-dd", tz, posix: true)
         let hourLabel = Self.formatter(DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: .current) ?? "HH", tz, posix: false)
         let clock = Self.formatter(DateFormatter.dateFormat(fromTemplate: "jm", options: 0, locale: .current) ?? "HH:mm", tz, posix: false)
-        let weekday = Self.formatter("EEE", tz, posix: false)
+        let weekday = Self.formatter("EEE", tz, posix: true)  // English, matching the rest of the UI
 
         let cur = f.current
         let nowDate = stamp.date(from: cur.time) ?? Date()

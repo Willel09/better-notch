@@ -11,50 +11,78 @@ final class AIAgentsModule: NotchModule, ObservableObject {
     let preferredHeight: CGFloat = 220
 
     @Published private(set) var snapshot = AISnapshot()
+    @Published private(set) var loaded = false
     @AppStorage(prefKey("aiagents", "codexHomes")) private var codexHomes = ""
     @AppStorage(prefKey("aiagents", "cursorStreams")) private var cursorStreams = ""
 
     private let engine = AIAgentsEngine()
     private var timer: Timer?
     private var busy = false
+    private var scanProgress: Progress?
+    private var running = false
+    private var generation = 0
+    private var visible = 0
     private var workStart: [String: Date] = [:]
     private var lastWorking: [String: AIActiveSession] = [:]
     private var activityProject: String?
     private let activityID = "aiagents.live"
 
     func start() {
-        guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
-        timer?.tolerance = 0.5
+        guard !running else { return }
+        running = true
         tick()
     }
 
     func stop() {
+        running = false
+        generation += 1
+        scanProgress?.cancel()
         timer?.invalidate(); timer = nil
         LiveActivityCenter.shared.remove(activityID)
         LiveActivityCenter.shared.remove(activityID + ".done")
         activityProject = nil
         workStart = [:]; lastWorking = [:]
+        snapshot = AISnapshot()
+        loaded = false
     }
 
     func tick() {
-        guard !busy else { return }
+        guard running, !busy else { return }
+        timer?.invalidate()
+        timer = nil
         busy = true
+        let generation = generation
         let sources = AIAgentsEngine.Sources(codexHomes: paths(codexHomes), cursorStreams: paths(cursorStreams))
-        engine.refresh(sources: sources) { [weak self] snap in
+        let progress = Progress()
+        scanProgress = progress
+        engine.refresh(sources: sources, progress: progress) { [weak self] snap in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.busy = false
-                    guard self.timer != nil else { return }
+                    self.scanProgress = nil
+                    guard self.running else { return }
+                    guard generation == self.generation else { self.tick(); return }
                     if self.snapshot != snap { self.snapshot = snap }
+                    self.loaded = true
                     self.updateActivity(snap)
+                    self.schedule()
                 }
             }
         }
     }
+
+    private func schedule() {
+        // Background discovery keeps the collapsed activity working; idle scans run less often.
+        let interval: TimeInterval = visible > 0 || !snapshot.sessions.isEmpty ? 5 : 30
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        timer?.tolerance = interval / 10
+    }
+
+    func appear() { visible += 1; tick() }
+    func disappear() { visible = max(0, visible - 1) }
 
     private func paths(_ text: String) -> [String] {
         text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -81,8 +109,8 @@ final class AIAgentsModule: NotchModule, ObservableObject {
         if let name = project {
             LiveActivityCenter.shared.set(LiveActivity(
                 id: activityID, priority: 20,
-                leading: AnyView(Image(systemName: "sparkles").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.accent).symbolEffect(.pulse)),
-                trailing: AnyView(Text(name).font(.system(size: 11, weight: .medium)).lineLimit(1).foregroundStyle(.white))))
+                leading: AnyView(Image(systemName: "sparkles").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.accent)),
+                trailing: AnyView(Text(name).font(.system(size: 11, weight: .medium)).lineLimit(1).foregroundStyle(.white).help(name))))
         } else {
             LiveActivityCenter.shared.remove(activityID)
         }
@@ -98,8 +126,26 @@ final class AIAgentsModule: NotchModule, ObservableObject {
 
     func widgetView() -> AnyView? { AnyView(AIAgentsWidget(module: self)) }
 
-    func settingsView() -> AnyView {
-        AnyView(Form {
+    func settingsView() -> AnyView? { AnyView(AIAgentsSettings(module: self)) }
+
+    func sourceSettingsChanged() {
+        generation += 1
+        scanProgress?.cancel()
+        tick()
+    }
+
+    func quickActions() -> [QuickAction] {
+        [QuickAction(id: "aiagents.open", title: "Show AI Agents", symbol: "sparkles", keywords: ["claude", "codex", "copilot", "cursor", "tokens"]) { Notch.open(tab: "aiagents") }]
+    }
+}
+
+private struct AIAgentsSettings: View {
+    @ObservedObject var module: AIAgentsModule
+    @AppStorage(prefKey("aiagents", "codexHomes")) private var codexHomes = ""
+    @AppStorage(prefKey("aiagents", "cursorStreams")) private var cursorStreams = ""
+
+    var body: some View {
+        Form {
             Section {
                 TextField("Additional Codex homes", text: $codexHomes, axis: .vertical)
                     .lineLimit(1...4)
@@ -110,11 +156,10 @@ final class AIAgentsModule: NotchModule, ObservableObject {
             } footer: {
                 Text("Enter one absolute or ~/ path per line. Codex also checks ~/.codex, ~/.codex-* and CODEX_HOME. Cursor’s native transcripts show sessions; saved CLI output supplies token counts when reported.")
             }
-        }.formStyle(.grouped))
-    }
-
-    func quickActions() -> [QuickAction] {
-        [QuickAction(id: "aiagents.open", title: "Show AI Agents", symbol: "sparkles", keywords: ["claude", "codex", "copilot", "cursor", "tokens"]) { Notch.open(tab: "aiagents") }]
+        }
+        .formStyle(.grouped)
+        .onChange(of: codexHomes) { module.sourceSettingsChanged() }
+        .onChange(of: cursorStreams) { module.sourceSettingsChanged() }
     }
 }
 
@@ -123,15 +168,18 @@ private struct AIAgentsWidget: View {
     var body: some View {
         let active = module.snapshot.sessions.count
         VStack(alignment: .leading, spacing: 4) {
-            Label("AI Agents", systemImage: "sparkles").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
+            Text("AI Agents").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary).lineLimit(1)
             Spacer(minLength: 0)
-            Text(AIFormat.tokens(module.snapshot.todayTokens())).font(.system(size: 26, weight: .semibold, design: .rounded))
+            Text(module.loaded && module.snapshot.days[module.snapshot.today] != nil ? AIFormat.tokens(module.snapshot.todayTokens()) : "—")
+                .font(.system(size: 24, weight: .semibold, design: .rounded)).lineLimit(1).minimumScaleFactor(0.65)
             Text("tokens today").font(.system(size: 10)).foregroundStyle(Theme.tertiary)
-            Text(active == 0 ? "idle" : "\(active) active").font(.system(size: 11, weight: .medium))
+            Text(!module.loaded ? "Reading logs…" : (active == 0 ? "Idle" : "\(active) recent")).font(.system(size: 11, weight: .medium)).lineLimit(1)
                 .foregroundStyle(active == 0 ? Theme.tertiary : Theme.accent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .notchStyle()
+        .onAppear { module.appear() }
+        .onDisappear { module.disappear() }
     }
 }
 
@@ -147,7 +195,11 @@ private struct AIAgentsView: View {
                     HStack {
                         NotchLabel(text: "Today")
                         Spacer()
-                        Text(String(format: "≈ $%.2f est.", snap.todayCost())).font(.system(size: 10)).foregroundStyle(Theme.tertiary)
+                        let priced = AITool.allCases.contains { tool in
+                            snap.days[snap.today]?[tool]?.keys.contains { AIPricing.rates($0) != nil } ?? false
+                        }
+                        Text(!module.loaded ? "Reading logs…" : (priced ? String(format: "≈ $%.2f est.", snap.todayCost()) : "No cost estimate"))
+                            .font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
                             .help("Estimate from public list prices per model family. Not a bill.")
                     }
                     ForEach(AITool.allCases, id: \.self) { t in
@@ -156,7 +208,7 @@ private struct AIAgentsView: View {
                         let hasPricing = snap.days[snap.today]?[t]?.keys.contains { AIPricing.rates($0) != nil } ?? false
                         HStack(spacing: 6) {
                             Image(systemName: t.symbol).font(.system(size: 10)).foregroundStyle(Theme.accent).frame(width: 14)
-                            Text(t.rawValue).font(.system(size: 11))
+                            Text(t.rawValue).font(.system(size: 11)).lineLimit(1)
                             Spacer()
                             Text(hasReportedUsage ? AIFormat.tokens(u.total) : "—")
                                 .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -175,6 +227,7 @@ private struct AIAgentsView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Show local Codex limits")
+                        .help(firstLimit)
                         .popover(isPresented: $showCodexLimits) {
                             ScrollView {
                                 VStack(alignment: .leading, spacing: 6) {
@@ -196,27 +249,36 @@ private struct AIAgentsView: View {
             .frame(width: 250)
             NotchCard {
                 VStack(alignment: .leading, spacing: 6) {
-                    NotchLabel(text: "Active sessions")
+                    NotchLabel(text: "Recent sessions")
                     if snap.sessions.isEmpty {
                         Spacer()
-                        Text("No agent active in the last 2 minutes.").font(.system(size: 11)).foregroundStyle(Theme.tertiary)
+                        Text(module.loaded ? "No local sessions detected in the last 2 minutes." : "Reading local session logs…")
+                            .font(.system(size: 11)).foregroundStyle(Theme.secondary)
                         Spacer()
                     } else {
-                        ForEach(snap.sessions.prefix(4)) { s in
-                            VStack(alignment: .leading, spacing: 1) {
-                                HStack(spacing: 5) {
-                                        Image(systemName: s.tool.symbol).font(.system(size: 10))
-                                            .foregroundStyle(s.working ? Theme.accent : Theme.tertiary)
-                                            .help("\(s.tool.rawValue) · \(s.working ? "Working" : "Recently active")")
-                                        Text(s.project).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                                        Spacer()
-                                        if let profile = s.profile {
-                                            Text(profile).font(.system(size: 9)).foregroundStyle(Theme.secondary).lineLimit(1)
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                ForEach(snap.sessions) { s in
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        HStack(spacing: 5) {
+                                            let state = "\(s.tool.rawValue) · \(s.working ? "Working" : "Recently active")"
+                                            Image(systemName: s.tool.symbol).font(.system(size: 10))
+                                                .foregroundStyle(s.working ? Theme.accent : Theme.tertiary)
+                                                .accessibilityLabel(state)
+                                                .help(state)
+                                            Text(s.project).font(.system(size: 11, weight: .semibold)).lineLimit(1).help(s.project)
+                                            Spacer()
+                                            if let profile = s.profile {
+                                                Text(profile).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1).help(profile)
+                                            }
+                                            if !s.model.isEmpty {
+                                                Text(s.model).font(.system(size: 10)).foregroundStyle(Theme.tertiary).lineLimit(1).help(s.model)
+                                            }
                                         }
-                                    Text(s.model).font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1)
-                                }
-                                if !s.snippet.isEmpty {
-                                    Text(s.snippet).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
+                                        if !s.snippet.isEmpty {
+                                            Text(s.snippet).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1).help(s.snippet)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -226,6 +288,8 @@ private struct AIAgentsView: View {
             }
         }
         .notchStyle()
+        .onAppear { module.appear() }
+        .onDisappear { module.disappear() }
     }
 }
 
@@ -233,19 +297,22 @@ private struct AIWeekChart: View {
     let snapshot: AISnapshot
     var body: some View {
         let cal = Calendar.current
-        let days = (0..<7).map { cal.date(byAdding: .day, value: -(6 - $0), to: Date())! }
+        let today = Date()
+        let days = (-6...0).compactMap { cal.date(byAdding: .day, value: $0, to: today) }
         let vals = days.map { snapshot.tokens(on: $0) }
         let mx = max(vals.max() ?? 1, 1)
         HStack(alignment: .bottom, spacing: 5) {
-            ForEach(0..<7, id: \.self) { i in
+            ForEach(days.indices, id: \.self) { i in
                 VStack(spacing: 2) {
                     RoundedRectangle(cornerRadius: 2)
-                        .fill(i == 6 ? Theme.accent : Theme.accent.opacity(0.4))
+                        .fill(i == days.count - 1 ? Theme.accent : Theme.accent.opacity(0.4))
                         .frame(height: max(2, 34 * CGFloat(vals[i]) / CGFloat(mx)))
                         .help("\(AIFormat.tokens(vals[i])) tokens")
-                    Text(days[i].formatted(.dateTime.weekday(.narrow))).font(.system(size: 8)).foregroundStyle(Theme.tertiary)
+                    Text(days[i].formatted(.dateTime.weekday(.narrow))).font(.system(size: 9)).foregroundStyle(Theme.secondary)
                 }
                 .frame(maxWidth: .infinity)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(days[i].formatted(.dateTime.month().day())): \(vals[i]) tokens")
             }
         }
         .frame(height: 48, alignment: .bottom)

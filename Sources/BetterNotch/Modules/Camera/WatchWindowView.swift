@@ -8,42 +8,54 @@ struct WatchWindowView: View {
     @State private var frame: CGImage?
     @State private var message = "Choose a window to preview while this tab is open."
     @State private var refresh = 0
+    @State private var hasAccess = CGPreflightScreenCaptureAccess()
+    @State private var loading = false
 
     var body: some View {
         VStack(spacing: 6) {
             HStack {
-                Menu(selected.map(title) ?? "Choose window") {
+                let label = selected.map(title) ?? "Choose window"
+                Menu {
                     ForEach(windows, id: \.windowID) { window in
                         Button(title(window)) { frame = nil; selected = window }
                     }
-                }.disabled(windows.isEmpty)
+                } label: {
+                    Text(label).lineLimit(1).truncationMode(.tail)
+                }
+                .disabled(windows.isEmpty)
+                .help(label)
                 NotchIconButton(symbol: "arrow.clockwise", help: "Refresh windows") { refresh += 1 }
+                    .accessibilityLabel("Refresh windows")
+                    .disabled(loading)
                 if selected != nil { Button("Stop") { stop() } }
             }
             ZStack {
                 RoundedRectangle(cornerRadius: 12).fill(Theme.card)
                 if let frame {
                     Image(decorative: frame, scale: 1).resizable().scaledToFit()
-                } else if selected != nil {
-                    ProgressView().controlSize(.small)
+                        .accessibilityLabel("Window preview")
+                } else if selected != nil || loading {
+                    ProgressView(selected == nil ? "Finding windows…" : "Loading preview…").controlSize(.small)
+                } else if !hasAccess {
+                    PermissionNeededView(kind: .screenRecording).padding(6)
                 } else {
-                    VStack {
-                        Text(message).foregroundStyle(Theme.secondary).font(.caption)
-                        if !CGPreflightScreenCaptureAccess() {
-                            Button("Grant Screen Recording access") { Permissions.request(.screenRecording) }
-                        }
-                    }
+                    Text(message).foregroundStyle(Theme.secondary).font(.system(size: 12))
+                        .lineLimit(2).help(message).padding(8)
                 }
             }.clipShape(RoundedRectangle(cornerRadius: 12))
         }
         .task(id: refresh) { await listWindows() }
         .task(id: selected?.windowID) { if let selected { await preview(selected) } }
         .onDisappear { stop(); windows.removeAll() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if hasAccess != CGPreflightScreenCaptureAccess() { refresh += 1 }
+        }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in stop() }
     }
 
     private func title(_ window: SCWindow) -> String {
-        [window.owningApplication?.applicationName, window.title].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " — ")
+        let parts = [window.owningApplication?.applicationName, window.title].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? "Window \(window.windowID)" : parts.joined(separator: " — ")
     }
 
     private func stop() {
@@ -52,12 +64,16 @@ struct WatchWindowView: View {
     }
 
     @MainActor private func listWindows() async {
-        guard CGPreflightScreenCaptureAccess() else {
+        hasAccess = CGPreflightScreenCaptureAccess()
+        guard hasAccess else {
+            loading = false
             stop()
             windows = []
             message = "Allow screen recording, then refresh."
             return
         }
+        loading = true
+        defer { if !Task.isCancelled { loading = false } }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
             try Task.checkCancellation()
@@ -66,9 +82,14 @@ struct WatchWindowView: View {
                 $0.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier &&
                 $0.frame.width > 80 && $0.frame.height > 60
             }.sorted { title($0) < title($1) }
+            if let selected, !windows.contains(where: { $0.windowID == selected.windowID }) { stop() }
             message = windows.isEmpty ? "No windows available." : "Select a window above. Preview ends when this tab closes."
         } catch {
-            if !Task.isCancelled { message = error.localizedDescription }
+            if !Task.isCancelled {
+                stop()
+                windows = []
+                message = "Could not list windows: \(error.localizedDescription)"
+            }
         }
     }
 

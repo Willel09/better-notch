@@ -5,7 +5,21 @@ struct BrewTabView: View {
     @ObservedObject var module: HomebrewModule
     @State private var tab: BrewTab = .installed
     @State private var query = ""
-    @State private var pendingUninstall: BrewPackage?
+    @State private var confirmation: BrewConfirmation?
+
+    private enum BrewConfirmation: Identifiable {
+        case upgrade(BrewPackage), upgradeAll, uninstall(BrewPackage)
+
+        var id: String {
+            switch self {
+            case .upgrade(let package): "upgrade:" + package.id
+            case .upgradeAll: "upgrade-all"
+            case .uninstall(let package): "uninstall:" + package.id
+            }
+        }
+    }
+
+    private var changing: Bool { module.mutating || module.refreshInFlight }
 
     enum BrewTab: String, CaseIterable, Identifiable {
         case installed = "Installed"
@@ -15,7 +29,11 @@ struct BrewTabView: View {
     }
 
     var body: some View {
-        if module.brewPath == nil {
+        Group {
+        if module.locating {
+            ProgressView("Looking for Homebrew…").controlSize(.small)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if module.brewPath == nil {
             BrewMissingView(module: module)
         } else {
             VStack(alignment: .leading, spacing: 8) {
@@ -29,15 +47,17 @@ struct BrewTabView: View {
                     Spacer(minLength: 4)
                     if tab == .outdated, !module.outdated.isEmpty {
                         Button {
-                            module.upgradeAll()
+                            confirmation = .upgradeAll
                         } label: {
                             Label("Upgrade all", systemImage: "arrow.up.circle")
                         }
                         .controlSize(.small)
+                        .disabled(changing)
                     }
                     NotchIconButton(symbol: "arrow.clockwise", size: 26, help: "Check for updates") {
                         module.refresh()
                     }
+                    .disabled(changing)
                 }
 
                 if tab == .search {
@@ -53,7 +73,6 @@ struct BrewTabView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.card))
-                    .onChange(of: query) { _, text in module.setSearch(text) }
                 }
 
                 ScrollView(.vertical, showsIndicators: false) {
@@ -64,16 +83,32 @@ struct BrewTabView: View {
 
                 BrewStatusBar(module: module)
             }
-            .onAppear {
-                if !module.hasLoaded { module.refresh() }
-            }
-            .alert(item: $pendingUninstall) { package in
-                Alert(title: Text("Uninstall \(package.name)?"),
-                      message: Text("This removes the \(package.kind.rawValue) from your Mac."),
-                      primaryButton: .destructive(Text("Uninstall")) { module.uninstall(package) },
-                      secondaryButton: .cancel())
+            .onChange(of: query) { _, text in module.setSearch(text) }
+            .onChange(of: tab) { module.setSearch(tab == .search ? query : "") }
+            .alert(item: $confirmation) { action in
+                switch action {
+                case .uninstall(let package):
+                    Alert(title: Text("Uninstall \(package.name)?"),
+                          message: Text("This removes the \(package.kind.rawValue) from your Mac."),
+                          primaryButton: .destructive(Text("Uninstall")) { module.uninstall(package) },
+                          secondaryButton: .cancel())
+                case .upgrade(let package):
+                    Alert(title: Text("Upgrade \(package.name)?"),
+                          message: Text("Homebrew may also install or upgrade dependencies."),
+                          primaryButton: .default(Text("Upgrade")) { module.upgrade(package) },
+                          secondaryButton: .cancel())
+                case .upgradeAll:
+                    Alert(title: Text("Upgrade all Homebrew packages?"),
+                          message: Text("This upgrades eligible formulae and casks using the current package index."),
+                          primaryButton: .default(Text("Upgrade All")) { module.upgradeAll() },
+                          secondaryButton: .cancel())
+                }
             }
         }
+        }
+        .onAppear { module.appear(); if tab == .search { module.setSearch(query) } }
+        .onDisappear { module.setSearch(""); module.disappear() }
+        .notchStyle()
     }
 
     @ViewBuilder
@@ -81,29 +116,34 @@ struct BrewTabView: View {
         switch tab {
         case .installed:
             if module.installed.isEmpty {
-                emptyText(module.hasLoaded ? "Nothing installed through Homebrew yet." : "Loading…")
+                emptyText(module.refreshError ?? (module.hasLoaded ? "Nothing installed through Homebrew yet." : "Checking installed packages…"))
             }
             ForEach(module.installed) { package in
                 BrewRow(package: package, detail: detail(version: package.installedVersion, desc: package.desc)) {
-                    NotchIconButton(symbol: "trash", size: 24, help: "Uninstall", tint: .red) {
-                        pendingUninstall = package
+                    NotchIconButton(symbol: "trash", size: 24, help: "Uninstall \(package.name)", tint: .red) {
+                        confirmation = .uninstall(package)
                     }
+                    .disabled(changing)
                 }
             }
         case .outdated:
             if module.outdated.isEmpty {
-                emptyText(module.hasLoaded ? "Everything is up to date." : "Loading…")
+                emptyText(module.refreshError ?? (module.hasLoaded ? "Everything is up to date." : "Checking for outdated packages…"))
             }
             ForEach(module.outdated) { package in
                 BrewRow(package: package,
                         detail: "\(package.installedVersion ?? "?") → \(package.latestVersion ?? "?")") {
-                    Button("Upgrade") { module.upgrade(package) }
+                    Button("Upgrade") { confirmation = .upgrade(package) }
                         .controlSize(.small)
                         .buttonStyle(.borderedProminent)
+                        .accessibilityLabel("Upgrade \(package.name)")
+                        .disabled(changing)
                 }
             }
         case .search:
-            if query.trimmingCharacters(in: .whitespaces).isEmpty {
+            if let error = module.searchError {
+                emptyText(error)
+            } else if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 emptyText("Type a name to search Homebrew.")
             } else if module.results.isEmpty && !module.searching {
                 emptyText("No results.")
@@ -117,6 +157,8 @@ struct BrewTabView: View {
                         Button("Install") { module.install(package) }
                             .controlSize(.small)
                             .buttonStyle(.borderedProminent)
+                            .accessibilityLabel("Install \(package.name)")
+                            .disabled(changing || !module.hasLoaded)
                     }
                 }
             }
@@ -131,6 +173,8 @@ struct BrewTabView: View {
         Text(text)
             .font(.system(size: 11))
             .foregroundStyle(Theme.secondary)
+            .lineLimit(3)
+            .help(text)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 16)
     }
@@ -140,6 +184,7 @@ private struct BrewRow<Actions: View>: View {
     let package: BrewPackage
     let detail: String
     let actions: Actions
+    @State private var hovered = false
 
     init(package: BrewPackage, detail: String, @ViewBuilder actions: () -> Actions) {
         self.package = package
@@ -158,6 +203,7 @@ private struct BrewRow<Actions: View>: View {
                     Text(package.name)
                         .font(.system(size: 11, weight: .semibold))
                         .lineLimit(1)
+                        .help(package.name)
                     Text(package.kind == .cask ? "cask" : "formula")
                         .font(.system(size: 9, weight: .medium))
                         .foregroundStyle(Theme.tertiary)
@@ -170,6 +216,7 @@ private struct BrewRow<Actions: View>: View {
                         .font(.system(size: 10))
                         .foregroundStyle(Theme.secondary)
                         .lineLimit(1)
+                        .help(detail)
                 }
             }
             Spacer(minLength: 6)
@@ -177,7 +224,8 @@ private struct BrewRow<Actions: View>: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(hovered ? Theme.cardHover : Theme.card))
+        .onHover { hovered = $0 }
     }
 }
 
@@ -185,15 +233,18 @@ private struct BrewStatusBar: View {
     @ObservedObject var module: HomebrewModule
 
     var body: some View {
+        let error = module.operationError ?? module.refreshError
+        let message = module.queued > 0 ? module.status : (error ?? module.status)
         HStack(spacing: 6) {
             if module.queued > 0 {
                 ProgressView().controlSize(.small).scaleEffect(0.6).frame(width: 12, height: 12)
             }
-            Text(module.status.isEmpty ? "Ready" : module.status)
+            Text(message.isEmpty ? "Ready" : message)
                 .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(Theme.secondary)
+                .foregroundStyle(error != nil && module.queued == 0 ? Color.orange : Theme.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .help(message)
             Spacer(minLength: 4)
             if module.queued > 1 {
                 Text("\(module.queued - 1) queued")
@@ -241,9 +292,13 @@ struct BrewWidgetView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            NotchLabel(text: "Homebrew")
-            if module.brewPath == nil {
+            Text("Homebrew").font(.system(size: 11, weight: .semibold)).lineLimit(1)
+            if module.locating {
+                Text("Checking…").foregroundStyle(Theme.secondary)
+            } else if module.brewPath == nil {
                 Text("Not installed").foregroundStyle(Theme.secondary)
+            } else if let error = module.refreshError {
+                Text("Check failed").foregroundStyle(.orange).help(error)
             } else if !module.hasLoaded {
                 Text("Checking…").foregroundStyle(Theme.secondary)
             } else if module.outdated.isEmpty {
@@ -253,11 +308,14 @@ struct BrewWidgetView: View {
                 Text("\(module.outdated.count)")
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .foregroundStyle(Theme.accent)
-                Text(module.outdated.count == 1 ? "update available" : "updates available")
+                Text(module.outdated.count == 1 ? "update" : "updates")
                     .foregroundStyle(Theme.secondary)
             }
         }
         .font(.system(size: 11))
+        .onAppear { module.appear() }
+        .onDisappear { module.disappear() }
+        .notchStyle()
     }
 }
 
@@ -268,13 +326,15 @@ struct BrewSettingsView: View {
         Form {
             Section("Homebrew") {
                 LabeledContent("Executable") {
-                    Text(module.brewPath ?? "Not found")
+                    Text(module.locating ? "Looking for Homebrew…" : (module.brewPath ?? "Not found"))
                         .font(.system(size: 11, design: .monospaced))
                         .textSelection(.enabled)
                 }
-                LabeledContent("Installed") { Text("\(module.installed.count)") }
-                LabeledContent("Outdated") { Text("\(module.outdated.count)") }
-                Button("Check for updates now") { module.refresh() }
+                LabeledContent("Installed", value: module.hasLoaded ? "\(module.installed.count)" : "—")
+                LabeledContent("Outdated", value: module.hasLoaded ? "\(module.outdated.count)" : "—")
+                Button("Check for Updates Now") { module.refresh() }
+                    .disabled(module.refreshInFlight || module.mutating)
+                if let error = module.operationError ?? module.refreshError { Text(error).font(.caption).foregroundStyle(.orange) }
             }
             Section {
                 Text("Commands run one at a time in the background. Brew’s auto-update is switched off, so the outdated list uses the package index already on this Mac. Run brew update in Terminal to refresh that index.")
@@ -283,5 +343,7 @@ struct BrewSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { module.appear() }
+        .onDisappear { module.disappear() }
     }
 }

@@ -123,7 +123,10 @@ final class KeyboardTweaks {
     }
 
     private func applySuper(_ event: CGEvent) {
-        guard superEnabled, superDown else { return }
+        guard superEnabled else { return }
+        // Trust the device bit carried by the event itself so a missed modifier release can never leave the super key stuck.
+        superDown = event.flags.rawValue & superKey.deviceMask != 0
+        guard superDown else { return }
         event.flags.formUnion([.maskCommand, .maskAlternate, .maskControl, .maskShift])
     }
 }

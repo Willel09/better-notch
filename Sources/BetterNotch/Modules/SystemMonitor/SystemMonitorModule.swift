@@ -20,6 +20,7 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
         didSet {
             objectWillChange.send()
             if !alerts { resetAlerts() }
+            scheduleTimer()
         }
     }
     @AppStorage(prefKey("system", "hiddenCards")) private var hiddenCards = ""
@@ -30,6 +31,7 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
     private var timer: Timer?
     private var sampleWork: DispatchWorkItem?
     private var visibleViews = 0
+    private var visibleWidgets = 0
     private var highCPUSince: TimeInterval?
     private var cpuAlerted = false
     private var batteryAlerted = false
@@ -43,9 +45,8 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
     func start() {
         guard sampler == nil else { return }
         sampler = SystemSampler()
-        SystemExtras.shared.start()
+        SystemExtras.shared.start { [weak self] in self?.scheduleTimer() }
         scheduleTimer()
-        refresh()
     }
 
     func stop() {
@@ -61,29 +62,36 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
 
     private func scheduleTimer() {
         timer?.invalidate()
-        guard sampler != nil else { return }
+        timer = nil
+        guard sampler != nil, needsSamples else { return }
         let period = max(1, interval)
         timer = Timer.scheduledTimer(withTimeInterval: period, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
         timer?.tolerance = period * 0.1
+        refresh()
+    }
+
+    private var needsSamples: Bool {
+        alerts || visibleWidgets > 0 || (visibleViews > 0 && !cards.isEmpty) || SystemExtras.shared.needsSystemSamples
     }
 
     private func refresh() {
-        guard let sampler, sampleWork == nil else { return }
+        guard let sampler, sampleWork == nil, needsSamples else { return }
         let showProcesses = visibleViews > 0 && cards.contains(.cpu)
         let work = DispatchWorkItem { [weak self] in
             let result = autoreleasepool { sampler.sample(showProcesses: showProcesses) }
-            let networkBaseline = sampler.physicalNetworkBaseline
+            let sessionNetwork = sampler.sessionNetwork
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.sampler === sampler else { return }
                 self.sampleWork = nil
+                guard self.needsSamples else { return }
                 self.checkAlerts(result)
                 var history = self.history
                 if history.count == 60 { history.removeFirst() }
                 history.append(result)
                 self.history = history
-                SystemExtras.shared.updateSystemSample(cpu: result.cpu, networkBaseline: networkBaseline)
+                SystemExtras.shared.updateSystemSample(result, sessionNetwork: sessionNetwork)
             }
         }
         sampleWork = work
@@ -141,12 +149,19 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
         AnyView(SystemMonitorView(module: self)
             .onAppear {
                 self.visibleViews += 1
-                self.refresh()
+                self.scheduleTimer()
             }
-            .onDisappear { self.visibleViews = max(0, self.visibleViews - 1) })
+            .onDisappear {
+                self.visibleViews = max(0, self.visibleViews - 1)
+                self.scheduleTimer()
+            })
     }
 
-    func widgetView() -> AnyView? { AnyView(SystemMonitorWidget(module: self)) }
+    func widgetView() -> AnyView? {
+        AnyView(SystemMonitorWidget(module: self)
+            .onAppear { self.visibleWidgets += 1; self.scheduleTimer() }
+            .onDisappear { self.visibleWidgets = max(0, self.visibleWidgets - 1); self.scheduleTimer() })
+    }
 
     func settingsView() -> AnyView? { AnyView(SystemMonitorSettings(module: self)) }
 
@@ -157,6 +172,7 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
         let hidden = SystemMonitorCard.allCases.filter { $0 == card ? !visible : !current.contains($0) }
         hiddenCards = hidden.map(\.rawValue).joined(separator: ",")
         objectWillChange.send()
+        scheduleTimer()
     }
 }
 
@@ -224,6 +240,7 @@ private struct SystemMonitorView: View {
                                 .symbolRenderingMode(.hierarchical)
                             contents(card)
                         }
+                        .frame(maxHeight: .infinity, alignment: .top)
                         .lineLimit(1)
                     }
                     .frame(minWidth: 0, maxWidth: .infinity)
@@ -255,7 +272,7 @@ private struct SystemMonitorView: View {
             metric(bytes(sample.disk?.free))
             SystemMonitorSparkline(values: module.history.map { $0.disk?.fraction })
             detail("Free", percent(sample.disk.map { 1 - $0.fraction }))
-            detail("Capacity", bytes(sample.disk?.total))
+            detail("Total", bytes(sample.disk?.total))
         case .network:
             metric(rate(sample.network?.download))
             let down = module.history.map { $0.network?.download }
@@ -276,7 +293,7 @@ private struct SystemMonitorView: View {
                     detail(battery.charging ? "Until full" : "Remaining", battery.minutes.map(duration) ?? "—")
                 }
                 detail("Cycles", battery.cycles.map(String.init) ?? "—")
-                detail("Health", percent(battery.health))
+                if let health = battery.health { detail("Health", percent(health)) }
             } else {
                 Text(module.history.isEmpty ? "Sampling…" : "No battery").foregroundStyle(Theme.secondary)
             }
@@ -287,13 +304,14 @@ private struct SystemMonitorView: View {
         Text(value)
             .font(.system(size: 22, weight: .semibold, design: .rounded))
             .monospacedDigit()
-            .minimumScaleFactor(0.6)
+            .minimumScaleFactor(0.5)
             .lineLimit(1)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func detail(_ name: String, _ value: String, tint: Color = .white) -> some View {
         HStack(spacing: 3) {
-            Text(name).foregroundStyle(Theme.secondary)
+            Text(name).foregroundStyle(Theme.secondary).help(name)
             Spacer(minLength: 0)
             Text(value).monospacedDigit().foregroundStyle(tint).layoutPriority(1)
         }
@@ -349,7 +367,7 @@ private struct SystemMonitorSparkline: View {
             .stroke(tint, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
             }
         }
-        .frame(height: 27)
+        .frame(minHeight: 27, maxHeight: .infinity)
         .accessibilityHidden(true)
     }
 }
@@ -360,15 +378,22 @@ private struct SystemMonitorWidget: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             NotchLabel(text: "System")
-            HStack(spacing: 10) {
-                ring("CPU", value: module.sample.cpu)
-                ring("RAM", value: module.sample.memory?.fraction)
+            ViewThatFits(in: .horizontal) {
+                rings(size: 43, spacing: 8)
+                rings(size: 30, spacing: 4)
             }
             .frame(maxWidth: .infinity)
         }
     }
 
-    private func ring(_ label: String, value: Double?) -> some View {
+    private func rings(size: CGFloat, spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
+            ring("CPU", value: module.sample.cpu, size: size)
+            ring("RAM", value: module.sample.memory?.fraction, size: size)
+        }
+    }
+
+    private func ring(_ label: String, value: Double?, size: CGFloat) -> some View {
         let percent = value?.formatted(.percent.precision(.fractionLength(0))) ?? "—"
         return VStack(spacing: 4) {
             ZStack {
@@ -377,8 +402,9 @@ private struct SystemMonitorWidget: View {
                     .stroke((value ?? 0) > 0.9 ? Color.orange : Theme.accent, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                 Text(percent).font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.75)
             }
-            .frame(width: 46, height: 46)
+            .frame(width: size, height: size)
             Text(label).font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary)
         }
         .accessibilityElement(children: .ignore)

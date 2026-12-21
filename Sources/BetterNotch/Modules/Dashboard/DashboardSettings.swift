@@ -82,6 +82,8 @@ struct DashboardSettings: View {
                     Spacer()
                     Button("Duplicate") { editingProfile = module.addProfile(name: p.wrappedValue.name + " copy", copying: p.wrappedValue) }
                     Button("Delete", role: .destructive) {
+                        guard DashConfirm.ask("Delete profile \u{201C}\(p.wrappedValue.name)\u{201D}?",
+                                              detail: "Its schedules and Focus rules are removed too.", button: "Delete") else { return }
                         module.deleteProfile(editingProfile)
                         editingProfile = module.profiles.first?.id ?? ""
                     }
@@ -147,7 +149,7 @@ struct DashboardSettings: View {
                             ForEach(module.profiles) { Text($0.name).tag($0.id) }
                         }
                         Button(role: .destructive) { module.schedules.removeAll { $0.id == s.id } } label: { Image(systemName: "trash") }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.borderless).accessibilityLabel("Delete schedule")
                     }
                     HStack(spacing: 4) {
                         ForEach(1...7, id: \.self) { wd in
@@ -258,16 +260,20 @@ struct DashboardSettings: View {
                             .labelsHidden()
                         if !item.exists { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).help("Missing on disk") }
                         Button { move(set, idx, -1) } label: { Image(systemName: "chevron.up") }.buttonStyle(.borderless).disabled(idx == 0)
+                            .accessibilityLabel("Move \(item.displayName) up")
                         Button { move(set, idx, 1) } label: { Image(systemName: "chevron.down") }.buttonStyle(.borderless)
+                            .accessibilityLabel("Move \(item.displayName) down")
                             .disabled(idx == set.wrappedValue.items.count - 1)
                         Button(role: .destructive) { set.wrappedValue.items.remove(at: idx) } label: { Image(systemName: "minus.circle") }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.borderless).accessibilityLabel("Remove \(item.displayName)")
                     }
                 }
                 HStack {
                     Button("Add files or folders…") { addFiles() }
                     Spacer()
                     Button("Delete set", role: .destructive) {
+                        guard DashConfirm.ask("Delete launcher set \u{201C}\(set.wrappedValue.name)\u{201D}?",
+                                              detail: "Slots using it will ask you to pick another. Your files are not touched.", button: "Delete") else { return }
                         let gone = editingLauncher
                         module.launchers.removeAll { $0.id == gone }
                         editingLauncher = module.launchers.first?.id ?? ""
@@ -347,6 +353,15 @@ struct DashboardSettings: View {
                 if shortcuts.names.isEmpty && !shortcuts.loading {
                     Text("No shortcuts found. Create some in the Shortcuts app.").font(.caption).foregroundStyle(.secondary)
                 }
+                // Chosen shortcuts that no longer exist could otherwise never be unticked.
+                ForEach(module.actionNames.filter { !shortcuts.names.contains($0) }, id: \.self) { name in
+                    HStack {
+                        Label("\(name) (not found)", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Spacer()
+                        Button("Remove") { module.actionNames.removeAll { $0 == name } }
+                    }
+                }
+                if let err = shortcuts.lastError { Text(err).font(.caption).foregroundStyle(.red) }
                 Button("Reload shortcuts") { shortcuts.reload() }
             }
         }

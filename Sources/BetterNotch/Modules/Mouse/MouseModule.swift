@@ -30,6 +30,7 @@ final class MouseModule: NotchModule, ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var speedTimer: Timer?
     private var running = false
+    private var lastAppliedSpeed: Double?
 
     private let focusFollower = MouseFocusFollower()
     private let keyboard = KeyboardTweaks()
@@ -91,6 +92,7 @@ final class MouseModule: NotchModule, ObservableObject {
         retryTimer?.invalidate(); retryTimer = nil
         animTimer?.invalidate(); animTimer = nil
         speedTimer?.invalidate(); speedTimer = nil
+        lastAppliedSpeed = nil
         if let o = defaultsObserver { NotificationCenter.default.removeObserver(o); defaultsObserver = nil }
         if let o = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); wakeObserver = nil }
         anims.removeAll(); remX = 0; remY = 0
@@ -130,18 +132,22 @@ final class MouseModule: NotchModule, ObservableObject {
                 speedTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
                     Task { @MainActor in self?.applySpeed() }
                 }
-            } else {
+            } else if lastAppliedSpeed != min(3, max(0, num("speed", 1.0))) {
+                // reconfigure() runs on every UserDefaults change; only touch the HID driver when the value changed.
                 applySpeed()
             }
         } else if speedTimer != nil {
             speedTimer?.invalidate(); speedTimer = nil
+            lastAppliedSpeed = nil
             MouseSpeed.restore()
         }
     }
 
     private func applySpeed() {
         guard running, bool("speedOverride") else { return }
-        MouseSpeed.apply(min(3, max(0, num("speed", 1.0))))
+        let value = min(3, max(0, num("speed", 1.0)))
+        lastAppliedSpeed = value
+        MouseSpeed.apply(value)
     }
 
     private func desiredMask() -> CGEventMask {
@@ -189,6 +195,9 @@ final class MouseModule: NotchModule, ObservableObject {
             if debounce(type: type, event: event) { return true }
         default: break
         }
+
+        // A release that belongs to a swallowed press is always swallowed, even if the frontmost app changed.
+        if type == .otherMouseUp, swallowedButtons.remove(event.getIntegerValueField(.mouseEventButtonNumber)) != nil { return true }
 
         if let front = InputAppList.frontmostID(), excluded.contains(front) { return false }
 

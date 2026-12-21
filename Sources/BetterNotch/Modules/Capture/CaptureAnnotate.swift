@@ -6,7 +6,7 @@ import SwiftUI
 // MARK: - Model
 
 enum CapTool: String, CaseIterable, Identifiable {
-    case arrow, line, rect, ellipse, pen, highlight, text, step, blur, crop
+    case arrow, line, rect, ellipse, pen, highlight, text, step, blur, redact, crop
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -18,7 +18,8 @@ enum CapTool: String, CaseIterable, Identifiable {
         case .highlight: "Highlighter"
         case .text: "Text"
         case .step: "Step number"
-        case .blur: "Pixelate (hide)"
+        case .blur: "Pixelate (visual effect only)"
+        case .redact: "Cover with solid black"
         case .crop: "Crop"
         }
     }
@@ -33,6 +34,7 @@ enum CapTool: String, CaseIterable, Identifiable {
         case .text: "textformat"
         case .step: "1.circle"
         case .blur: "squareshape.split.3x3"
+        case .redact: "rectangle.fill"
         case .crop: "crop"
         }
     }
@@ -54,7 +56,8 @@ enum CapRenderer {
     private static let ciContext = CIContext()
 
     /// Renders base + annotations. Output pixel size = crop size × scale.
-    static func render(base: CGImage, annotations: [CapAnnotation], crop: CGRect?, scale: CGFloat = 1) -> NSImage? {
+    static func render(base: CGImage, annotations: [CapAnnotation], crop: CGRect?, scale: CGFloat = 1) -> NSBitmapImageRep? {
+        guard !Task.isCancelled else { return nil }
         let full = CGRect(x: 0, y: 0, width: base.width, height: base.height)
         let region = (crop?.intersection(full)).flatMap { $0.isNull || $0.width < 2 || $0.height < 2 ? nil : $0 } ?? full
         let pw = max(1, Int((region.width * scale).rounded())), ph = max(1, Int((region.height * scale).rounded()))
@@ -71,12 +74,14 @@ enum CapRenderer {
         ctx.imageInterpolation = .high
 
         NSImage(cgImage: base, size: full.size).draw(in: full, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
-        for a in annotations { draw(a, base: base, draft: false) }
-
-        NSGraphicsContext.current = previous
-        let image = NSImage(size: NSSize(width: pw, height: ph))
-        image.addRepresentation(rep)
-        return image
+        defer { NSGraphicsContext.current = previous }
+        for a in annotations where a.tool != .redact {
+            guard !Task.isCancelled else { return nil }
+            draw(a, base: base, draft: false)
+        }
+        // A later pixelation samples the original, so opaque covers must be drawn last.
+        for a in annotations where a.tool == .redact { draw(a, base: base, draft: false) }
+        return rep
     }
 
     static func draw(_ a: CapAnnotation, base: CGImage, draft: Bool) {
@@ -147,6 +152,13 @@ enum CapRenderer {
                 return
             }
             pixelate(base: base, rect: rect)
+        case .redact:
+            guard let cg = NSGraphicsContext.current?.cgContext else { return }
+            cg.saveGState()
+            cg.setBlendMode(.copy)
+            cg.setFillColor(NSColor.black.cgColor)
+            cg.fill(rect.integral)
+            cg.restoreGState()
         case .crop:
             break
         }
@@ -163,7 +175,7 @@ enum CapRenderer {
         filter.center = CGPoint(x: ciRect.minX, y: ciRect.minY)
         guard let out = filter.outputImage?.cropped(to: ciRect),
               let cg = ciContext.createCGImage(out, from: ciRect) else { return }
-        NSImage(cgImage: cg, size: r.size).draw(in: r, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
+        NSImage(cgImage: cg, size: r.size).draw(in: r, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
 }
 
@@ -182,31 +194,88 @@ final class CaptureEditorModel: ObservableObject {
     @Published var crop: CGRect?
     @Published var cropDraft: CGRect?
     @Published var status = ""
+    @Published private(set) var revision = 0
+    @Published private(set) var exporting = false
+    private var undoHistory: [UndoEdit] = []
+    private enum UndoEdit { case annotation, crop(CGRect?) }
 
     init(base: CGImage, sourceURL: URL?) { self.base = base; self.sourceURL = sourceURL }
 
     var size: CGSize { CGSize(width: base.width, height: base.height) }
     var nextStep: Int { annotations.filter { $0.tool == .step }.count + 1 }
 
-    func undo() { if !annotations.isEmpty { annotations.removeLast() } else if crop != nil { crop = nil } }
-    func clear() { annotations.removeAll(); crop = nil }
+    var canUndo: Bool { !undoHistory.isEmpty }
+    var hasEdits: Bool { !annotations.isEmpty || crop != nil }
 
-    func final() -> NSImage? { CapRenderer.render(base: base, annotations: annotations, crop: crop, scale: 1) }
+    func undo() {
+        guard let edit = undoHistory.popLast() else { return }
+        switch edit {
+        case .annotation: annotations.removeLast()
+        case .crop(let previous): crop = previous
+        }
+        revision += 1
+    }
 
-    func copy() {
-        guard let img = final() else { return }
-        CaptureStore.copyImageToPasteboard(img)
-        status = "Copied to clipboard."
+    func clear() {
+        annotations.removeAll()
+        crop = nil
+        undoHistory.removeAll()
+        revision += 1
+    }
+
+    func changeCrop(_ newCrop: CGRect?) {
+        guard newCrop != crop else { return }
+        undoHistory.append(.crop(crop))
+        crop = newCrop
+        revision += 1
+    }
+
+    private func add(_ annotation: CapAnnotation) {
+        annotations.append(annotation)
+        undoHistory.append(.annotation)
+        revision += 1
+    }
+
+    func preview(crop: CGRect?, scale: CGFloat) async -> CGImage? {
+        let base = base, annotations = annotations
+        let worker = Task.detached(priority: .userInitiated) {
+            CapRenderer.render(base: base, annotations: annotations, crop: crop, scale: scale)?.cgImage
+        }
+        return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+    }
+
+    func outputImage() async -> NSImage? {
+        guard !exporting else { return nil }
+        exporting = true
+        defer { exporting = false }
+        guard let cg = await preview(crop: crop, scale: 1) else {
+            status = "Could not render the image."
+            return nil
+        }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+
+    func copy() async -> Bool {
+        guard let img = await outputImage() else { return false }
+        let copied = CaptureStore.copyImageToPasteboard(img)
+        status = copied ? "Copied to clipboard." : "Could not copy the image."
+        return copied
     }
 
     /// Saves a new file; the original is never touched.
     @discardableResult
     func save(as ext: String = "png") async -> URL? {
-        guard let img = final(), let rep = img.representations.first as? NSBitmapImageRep else { return nil }
-        let type: NSBitmapImageRep.FileType = ext == "jpg" ? .jpeg : .png
-        guard let data = rep.representation(using: type, properties: ext == "jpg" ? [.compressionFactor: 0.9] : [:]) else { return nil }
+        guard !exporting else { return nil }
+        exporting = true
+        defer { exporting = false }
+        let base = base, annotations = annotations, crop = crop
         do {
             let url = try await Task.detached { [sourceURL] in
+                let type: NSBitmapImageRep.FileType = ext == "jpg" ? .jpeg : .png
+                guard let rep = CapRenderer.render(base: base, annotations: annotations, crop: crop),
+                      let data = rep.representation(using: type, properties: ext == "jpg" ? [.compressionFactor: 0.9] : [:]) else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
                 let url: URL
                 if let src = sourceURL, CaptureStore.isImage(src) {
                     let name = src.deletingPathExtension().lastPathComponent + " edited"
@@ -232,9 +301,9 @@ final class CaptureEditorModel: ObservableObject {
         case .crop: cropDraft = CGRect(origin: p, size: .zero)
         case .text:
             guard !textInput.isEmpty else { status = "Type the text in the toolbar first, then click the image."; return }
-            annotations.append(CapAnnotation(tool: .text, points: [p], color: ns, width: lineWidth, text: textInput))
+            add(CapAnnotation(tool: .text, points: [p], color: ns, width: lineWidth, text: textInput))
         case .step:
-            annotations.append(CapAnnotation(tool: .step, points: [p], color: ns, width: lineWidth, number: nextStep))
+            add(CapAnnotation(tool: .step, points: [p], color: ns, width: lineWidth, number: nextStep))
         default:
             draft = CapAnnotation(tool: tool, points: [p, p], color: ns, width: lineWidth)
         }
@@ -245,6 +314,7 @@ final class CaptureEditorModel: ObservableObject {
         case .crop:
             cropDraft = CGRect(x: min(start.x, p.x), y: min(start.y, p.y), width: abs(p.x - start.x), height: abs(p.y - start.y))
         case .pen, .highlight:
+            guard let last = draft?.points.last, hypot(p.x - last.x, p.y - last.y) >= 1 else { return }
             draft?.points.append(p)
         case .text, .step: break
         default:
@@ -254,13 +324,13 @@ final class CaptureEditorModel: ObservableObject {
 
     func end() {
         if tool == .crop {
-            if let c = cropDraft, c.width > 6, c.height > 6 { crop = c.intersection(CGRect(origin: .zero, size: size)) }
+            if let c = cropDraft, c.width > 6, c.height > 6 { changeCrop(c.integral.intersection(CGRect(origin: .zero, size: size))) }
             cropDraft = nil
             return
         }
-        if let d = draft {
-            let moved = (d.points.last.map { l in d.points.first.map { hypot(l.x - $0.x, l.y - $0.y) } ?? 0 } ?? 0) > 3
-            if moved { annotations.append(d) }
+        if let d = draft, let first = d.points.first {
+            let moved = d.points.contains { hypot($0.x - first.x, $0.y - first.y) > 3 }
+            if moved { add(d) }
         }
         draft = nil
     }
@@ -273,6 +343,20 @@ private struct CaptureEditorView: View {
     let onPin: (NSImage) -> Void
     let onClose: () -> Void
     @State private var dragging = false
+    @State private var preview: CGImage?
+    @State private var renderedRegion: CGRect?
+    @State private var resetConfirmation = false
+    @State private var gestureStarted = false
+
+    private struct PreviewRequest: Equatable {
+        let revision: Int
+        let region: CGRect
+    }
+
+    private var status: String {
+        if model.exporting { return "Rendering image…" }
+        return model.status.isEmpty ? "\(Int(model.size.width)) × \(Int(model.size.height)) px · original is never modified" : model.status
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -281,46 +365,61 @@ private struct CaptureEditorView: View {
             canvas
             Divider()
             HStack {
-                Text(model.status.isEmpty ? "\(Int(model.size.width)) × \(Int(model.size.height)) px · original is never modified" : model.status)
-                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                Text(status)
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).help(status)
                 Spacer()
-                Button("Undo") { model.undo() }.keyboardShortcut("z", modifiers: .command)
-                Button("Reset") { model.clear() }
-                Button("Pin") { if let i = model.final() { onPin(i) } }
-                Button("Copy") { model.copy() }.keyboardShortcut("c", modifiers: [.command, .shift])
-                Button("Save Copy") { Task { if let u = await model.save() { NSWorkspace.shared.activateFileViewerSelecting([u]) } } }
-                    .keyboardShortcut("s", modifiers: .command)
-                Button("Copy & Close") { model.copy(); onClose() }.buttonStyle(.borderedProminent)
+                HStack {
+                    Button("Undo") { model.undo() }.keyboardShortcut("z", modifiers: .command).disabled(!model.canUndo)
+                    Button("Reset…") { resetConfirmation = true }.disabled(!model.hasEdits)
+                    Button("Pin") { Task { if let image = await model.outputImage() { onPin(image) } } }
+                    Button("Copy") { Task { _ = await model.copy() } }.keyboardShortcut("c", modifiers: [.command, .shift])
+                    Menu("Save Copy") {
+                        Button("PNG") { save("png") }.keyboardShortcut("s", modifiers: .command)
+                        Button("JPEG") { save("jpg") }
+                    }
+                    Button("Copy & Close") { Task { if await model.copy() { onClose() } } }.buttonStyle(.borderedProminent)
+                }
+                .disabled(model.exporting)
             }
             .controlSize(.small)
             .padding(8)
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .confirmationDialog("Reset all annotations and cropping?", isPresented: $resetConfirmation) {
+            Button("Reset", role: .destructive) { model.clear() }
+        }
+    }
+
+    private func save(_ format: String) {
+        Task { if let url = await model.save(as: format) { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
     }
 
     private var toolbar: some View {
         HStack(spacing: 6) {
             ForEach(CapTool.allCases) { t in
                 Button { model.tool = t } label: {
-                    Image(systemName: t.symbol).frame(width: 26, height: 22)
+                    Image(systemName: t.symbol).frame(width: 24, height: 22)
                 }
                 .buttonStyle(.bordered)
                 .tint(model.tool == t ? Theme.accent : nil)
                 .help(t.title)
+                .accessibilityLabel(t.title)
+                .accessibilityAddTraits(model.tool == t ? .isSelected : [])
             }
             Divider().frame(height: 18)
-            ColorPicker("", selection: $model.color).labelsHidden().frame(width: 34)
-            Slider(value: $model.lineWidth, in: 2...14).frame(width: 80).help("Size")
+            ColorPicker("Annotation color", selection: $model.color).labelsHidden().frame(width: 34)
+            Slider(value: $model.lineWidth, in: 2...14).frame(width: 65).help("Stroke size").accessibilityLabel("Stroke size")
             if model.tool == .text {
                 TextField("Text, then click image", text: $model.textInput).textFieldStyle(.roundedBorder).frame(width: 170)
             }
             if model.tool == .crop, model.crop != nil {
-                Button("Remove crop") { model.crop = nil }
+                Button("Remove crop") { model.changeCrop(nil) }
             }
             Spacer()
         }
         .controlSize(.small)
         .padding(8)
+        .disabled(model.exporting || dragging)
     }
 
     private var canvas: some View {
@@ -331,13 +430,11 @@ private struct CaptureEditorView: View {
             let scale = min(fit, 1)
             let shown = CGSize(width: region.width * scale, height: region.height * scale)
             let origin = CGPoint(x: (geo.size.width - shown.width) / 2, y: (geo.size.height - shown.height) / 2)
-            let previewScale = min(1, max(scale * 2, 0.25))
-            let preview = CapRenderer.render(base: model.base, annotations: model.annotations,
-                                             crop: cropping ? nil : model.crop, scale: previewScale)
+            let request = PreviewRequest(revision: model.revision, region: region)
             ZStack(alignment: .topLeading) {
                 Color.black.opacity(0.9)
-                if let preview {
-                    Image(nsImage: preview).resizable().interpolation(.high)
+                if let preview, renderedRegion == region {
+                    Image(decorative: preview, scale: 1).resizable().interpolation(.high)
                         .frame(width: shown.width, height: shown.height)
                         .offset(x: origin.x, y: origin.y)
                 }
@@ -345,7 +442,7 @@ private struct CaptureEditorView: View {
                     func toView(_ p: CGPoint) -> CGPoint {
                         CGPoint(x: origin.x + (p.x - region.minX) * scale, y: origin.y + (p.y - region.minY) * scale)
                     }
-                    if let d = model.draft, d.tool != .blur {
+                    if let d = model.draft, d.tool != .blur && d.tool != .redact {
                         var path = Path()
                         let pts = d.points.map(toView)
                         if let f = pts.first, let l = pts.last {
@@ -360,10 +457,11 @@ private struct CaptureEditorView: View {
                                    style: StrokeStyle(lineWidth: max(1, w * scale), lineCap: .round, lineJoin: .round))
                         if d.tool == .arrow, let l = pts.last { ctx.fill(Path(ellipseIn: CGRect(x: l.x - 4, y: l.y - 4, width: 8, height: 8)), with: .color(Color(nsColor: d.color))) }
                     }
-                    if let d = model.draft, d.tool == .blur, let f = d.points.first, let l = d.points.last {
+                    if let d = model.draft, [.blur, .redact].contains(d.tool), let f = d.points.first, let l = d.points.last {
                         let a = toView(f), b = toView(l)
-                        ctx.stroke(Path(CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))),
-                                   with: .color(.white), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                        let area = Path(CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y)))
+                        if d.tool == .redact { ctx.fill(area, with: .color(.black)) }
+                        ctx.stroke(area, with: .color(.white), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
                     }
                     if cropping {
                         let c = model.cropDraft ?? model.crop
@@ -378,20 +476,38 @@ private struct CaptureEditorView: View {
                 }
                 .allowsHitTesting(false)
             }
+            .overlay {
+                if preview == nil || renderedRegion != region {
+                    ProgressView("Rendering preview…").padding(8)
+                }
+            }
+            .task(id: request) {
+                let previewScale = min(1, 1800 / max(region.width, region.height))
+                let image = await model.preview(crop: region, scale: previewScale)
+                guard !Task.isCancelled else { return }
+                preview = image
+                renderedRegion = region
+                if image == nil { model.status = "Could not render the preview." }
+            }
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { v in
-                        let imageSize = model.size
+                        let imageFrame = CGRect(origin: origin, size: shown)
+                        guard scale > 0, imageFrame.contains(v.startLocation), !model.exporting else { return }
                         func toImage(_ p: CGPoint) -> CGPoint {
-                            CGPoint(x: min(max(region.minX + (p.x - origin.x) / scale, 0), imageSize.width),
-                                    y: min(max(region.minY + (p.y - origin.y) / scale, 0), imageSize.height))
+                            CGPoint(x: min(max(region.minX + (p.x - origin.x) / scale, region.minX), region.maxX),
+                                    y: min(max(region.minY + (p.y - origin.y) / scale, region.minY), region.maxY))
                         }
                         let start = toImage(v.startLocation), now = toImage(v.location)
-                        if !dragging { dragging = true; model.begin(at: start) }
+                        if !gestureStarted { gestureStarted = true; dragging = true; model.begin(at: start) }
                         model.drag(to: now, from: start)
                     }
-                    .onEnded { _ in dragging = false; model.end() }
+                    .onEnded { _ in
+                        if gestureStarted { model.end() }
+                        dragging = false
+                        gestureStarted = false
+                    }
             )
         }
         .frame(minHeight: 280)
@@ -403,14 +519,27 @@ private struct CaptureEditorView: View {
 @MainActor
 enum CaptureEditorWindow {
     private static var windows: [NSWindow] = []
+    private static let windowDelegate = EditorWindowDelegate()
+    private static var loads: [UUID: Task<Void, Never>] = [:]
 
     static func open(url: URL) {
-        guard let image = NSImage(contentsOf: url), let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-        open(cgImage: cg, source: url)
+        let id = UUID()
+        loads[id] = Task {
+            let bitmap = await Task.detached {
+                NSImage(contentsOf: url)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            }.value
+            guard !Task.isCancelled else { return }
+            loads[id] = nil
+            if let bitmap { open(cgImage: bitmap, source: url) }
+            else { NSApp.presentError(CocoaError(.fileReadCorruptFile, userInfo: [NSURLErrorKey: url])) }
+        }
     }
 
     static func open(image: NSImage, source: URL? = nil) {
-        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            NSApp.presentError(CocoaError(.fileReadCorruptFile))
+            return
+        }
         open(cgImage: cg, source: source)
     }
 
@@ -420,20 +549,30 @@ enum CaptureEditorWindow {
                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = source.map { "Annotate — \($0.lastPathComponent)" } ?? "Annotate"
         w.isReleasedWhenClosed = false
-        w.minSize = NSSize(width: 640, height: 420)
+        w.minSize = NSSize(width: 720, height: 420)
+        w.delegate = windowDelegate
         w.contentView = NSHostingView(rootView: CaptureEditorView(
             model: model,
-            onPin: { CapturePinManager.pin(image: $0) },
+            onPin: { [weak w] in
+                if w?.isVisible == true, !CapturePinManager.pin(image: $0) { model.status = "Could not pin the image." }
+            },
             onClose: { [weak w] in w?.close() }))
         w.center()
         windows.append(w)
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { note in
-            MainActor.assumeIsolated { windows.removeAll { $0 === note.object as? NSWindow } }
-        }
         Notch.collapse()
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
     }
 
-    static func closeAll() { windows.forEach { $0.close() } }
+    static func closeAll() {
+        loads.values.forEach { $0.cancel() }
+        loads.removeAll()
+        windows.forEach { $0.close() }
+    }
+
+    private final class EditorWindowDelegate: NSObject, NSWindowDelegate {
+        func windowWillClose(_ notification: Notification) {
+            CaptureEditorWindow.windows.removeAll { $0 === notification.object as? NSWindow }
+        }
+    }
 }

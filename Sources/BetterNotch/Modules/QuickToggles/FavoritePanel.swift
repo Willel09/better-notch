@@ -9,8 +9,17 @@ final class FavoritePanel: NSObject, NSWindowDelegate, ObservableObject {
     @Published private(set) var conflict = false
     private var hotKey: HotKey?
     private var window: NSPanel?
+    private var active = false
+    private weak var module: QuickTogglesModule?
 
-    var ids: [String] { favorites.split(separator: ",").map(String.init) }
+    init(module: QuickTogglesModule) { self.module = module }
+
+    var ids: [String] {
+        var seen = Set<String>()
+        return Array(favorites.split(separator: ",").map(String.init).filter {
+            $0 != "toggles.panel" && seen.insert($0).inserted
+        }.prefix(12))
+    }
     func set(_ id: String, on: Bool) {
         var next = ids.filter { $0 != id }
         if on && next.count < 12 { next.append(id) }
@@ -19,16 +28,23 @@ final class FavoritePanel: NSObject, NSWindowDelegate, ObservableObject {
         objectWillChange.send()
     }
 
+    func start() {
+        active = true
+        bind()
+    }
+
     func bind() {
         hotKey = nil
         conflict = false
-        guard let s = Shortcut.load(Self.key, default: Self.shortcut) else { return }
+        guard active, let s = Shortcut.load(Self.key, default: Self.shortcut) else { return }
         hotKey = HotKey(keyCode: s.keyCode, modifiers: s.flags) { [weak self] in self?.toggle() }
         conflict = hotKey == nil
     }
 
     func stop() {
+        active = false
         hotKey = nil
+        conflict = false
         window?.close()
         window = nil
     }
@@ -36,7 +52,9 @@ final class FavoritePanel: NSObject, NSWindowDelegate, ObservableObject {
     func windowDidResignKey(_ notification: Notification) { window?.orderOut(nil) }
 
     func toggle() {
+        guard active, let module else { return }
         if let window, window.isVisible { window.orderOut(nil); return }
+        module.refresh()
         let w = window ?? NotchPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window = w
         w.delegate = self
@@ -46,7 +64,7 @@ final class FavoritePanel: NSObject, NSWindowDelegate, ObservableObject {
         w.isOpaque = false
         w.backgroundColor = .clear
         w.hasShadow = true
-        let host = NSHostingView(rootView: FavoritePanelContent(panel: self))
+        let host = NSHostingView(rootView: FavoritePanelContent(panel: self, module: module))
         w.contentView = host
         let point = NSEvent.mouseLocation
         let bounds = NSScreen.screens.first { $0.frame.contains(point) }?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
@@ -62,6 +80,7 @@ final class FavoritePanel: NSObject, NSWindowDelegate, ObservableObject {
 
 private struct FavoritePanelContent: View {
     @ObservedObject var panel: FavoritePanel
+    @ObservedObject var module: QuickTogglesModule
     @ObservedObject var registry = ModuleRegistry.shared
 
     var body: some View {
@@ -81,18 +100,22 @@ private struct FavoritePanelContent: View {
             if actions.isEmpty { Text("Choose favorites in Quick Toggles settings.").foregroundStyle(.secondary) }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3)) {
                 ForEach(actions) { action in
+                    let on = action.isOn?()
                     Button {
                         panel.dismiss()
                         action.perform()
                     } label: {
                         VStack(spacing: 6) {
                             Image(systemName: action.symbol).font(.title3)
-                                .foregroundStyle(action.isOn?() == true ? Theme.accent : .white)
+                                .foregroundStyle(on == true ? Theme.accent : .white)
                             Text(action.title).font(.caption).lineLimit(2).multilineTextAlignment(.center)
                         }
                         .frame(maxWidth: .infinity, minHeight: 72)
                         .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
-                    }.buttonStyle(.plain)
+                    }
+                    .buttonStyle(.plain)
+                    .help(action.title)
+                    .accessibilityValue(on.map { $0 ? "On" : "Off" } ?? "")
                 }
             }
         }

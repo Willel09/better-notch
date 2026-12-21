@@ -98,6 +98,26 @@ struct DashSchedule: Codable, Identifiable, Hashable {
     }
 
     static func clock(_ m: Int) -> String { String(format: "%02d:%02d", m / 60, m % 60) }
+
+    /// Next start/end of any enabled schedule after `now` (DST-safe), or nil when nothing is scheduled.
+    static func nextBoundary(of schedules: [DashSchedule], after now: Date, calendar cal: Calendar = .current) -> Date? {
+        let today = cal.startOfDay(for: now)
+        var best: Date?
+        for s in schedules where s.enabled && s.start != s.end {
+            // Start at -1 so an overnight range that began yesterday still reports its end today.
+            for dayOffset in -1...7 {
+                guard let day = cal.date(byAdding: .day, value: dayOffset, to: today) else { continue }
+                guard s.weekdays.contains(cal.component(.weekday, from: day)) else { continue }
+                var endDay = day
+                if s.end < s.start, let next = cal.date(byAdding: .day, value: 1, to: day) { endDay = next }
+                for (base, m) in [(day, s.start), (endDay, s.end)] {
+                    guard let date = cal.date(byAdding: .minute, value: m, to: base) else { continue }
+                    if date > now, best.map({ date < $0 }) ?? true { best = date }
+                }
+            }
+        }
+        return best
+    }
 }
 
 struct DashFocusRule: Codable, Identifiable, Hashable {

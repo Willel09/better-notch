@@ -5,13 +5,20 @@ import Foundation
 
 struct AIUsage: Equatable {
     var input = 0, output = 0, cacheRead = 0, cacheWrite = 0
-    var total: Int { input + output + cacheRead + cacheWrite }
+    var total: Int { [input, output, cacheRead, cacheWrite].reduce(0, Self.sum) }
     static func + (a: AIUsage, b: AIUsage) -> AIUsage {
-        AIUsage(input: a.input + b.input, output: a.output + b.output, cacheRead: a.cacheRead + b.cacheRead, cacheWrite: a.cacheWrite + b.cacheWrite)
+        AIUsage(input: sum(a.input, b.input), output: sum(a.output, b.output),
+                cacheRead: sum(a.cacheRead, b.cacheRead), cacheWrite: sum(a.cacheWrite, b.cacheWrite))
     }
     static func += (a: inout AIUsage, b: AIUsage) { a = a + b }
     static func - (a: AIUsage, b: AIUsage) -> AIUsage {
-        AIUsage(input: a.input - b.input, output: a.output - b.output, cacheRead: a.cacheRead - b.cacheRead, cacheWrite: a.cacheWrite - b.cacheWrite)
+        AIUsage(input: max(0, a.input - b.input), output: max(0, a.output - b.output),
+                cacheRead: max(0, a.cacheRead - b.cacheRead), cacheWrite: max(0, a.cacheWrite - b.cacheWrite))
+    }
+
+    static func sum(_ lhs: Int, _ rhs: Int) -> Int {
+        let (value, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? .max : value
     }
 }
 
@@ -49,9 +56,9 @@ struct AISnapshot: Equatable {
     func todayUsage(_ tool: AITool) -> AIUsage {
         (days[today]?[tool] ?? [:]).values.reduce(AIUsage(), +)
     }
-    func todayTokens() -> Int { AITool.allCases.reduce(0) { $0 + todayUsage($1).total } }
+    func todayTokens() -> Int { AITool.allCases.reduce(0) { AIUsage.sum($0, todayUsage($1).total) } }
     func tokens(on date: Date) -> Int {
-        (days[AIFormat.dayKey(date)] ?? [:]).values.flatMap { $0.values }.reduce(0) { $0 + $1.total }
+        (days[AIFormat.dayKey(date)] ?? [:]).values.flatMap { $0.values }.reduce(0) { AIUsage.sum($0, $1.total) }
     }
     func todayCost() -> Double {
         var c = 0.0
@@ -66,10 +73,12 @@ struct AISnapshot: Equatable {
 }
 
 enum AIFormat {
-    private static let df: DateFormatter = {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.locale = Locale(identifier: "en_US_POSIX"); return f
-    }()
-    static func dayKey(_ d: Date) -> String { df.string(from: d) }
+    static func dayKey(_ d: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        let parts = calendar.dateComponents([.year, .month, .day], from: d)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    }
     static func tokens(_ n: Int) -> String {
         if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
         if n >= 1_000 { return String(format: "%.0fk", Double(n) / 1_000) }
@@ -118,6 +127,7 @@ final class AIAgentsEngine: @unchecked Sendable {
     private struct FileState {
         var offset: UInt64 = 0
         var partial = Data()
+        var skippingLine = false
         var device: dev_t
         var inode: ino_t
         var cwd = ""
@@ -127,6 +137,7 @@ final class AIAgentsEngine: @unchecked Sendable {
         var codexLimits: [String: AICodexLimitObservation] = [:]
         var transcript = AIAgentTranscriptState()
         var usage: [String: [String: AIUsage]] = [:]
+        var claudeMessages: [String: (day: String, model: String, usage: AIUsage)] = [:]
         var mtime = Date.distantPast
     }
     private var files: [String: FileState] = [:]
@@ -134,9 +145,6 @@ final class AIAgentsEngine: @unchecked Sendable {
     private var sources = Sources()
     private var lastDiscovery = -Double.infinity
     private var oldestDay = ""
-    // aggregate
-    private var agg: [String: [AITool: [String: AIUsage]]] = [:]
-    private var seenClaude: [String: (day: String, model: String, usage: AIUsage)] = [:]
     private var openCodeDays: [String: [String: AIUsage]] = [:]
     private var openCodeSessions: [AIActiveSession] = []
     private var lastOpenCodeStamp: [Date?]?
@@ -149,7 +157,8 @@ final class AIAgentsEngine: @unchecked Sendable {
         self.environment = environment
     }
 
-    func refresh(sources: Sources = Sources(), _ done: @escaping @Sendable (AISnapshot) -> Void) {
+    func refresh(sources: Sources = Sources(), progress: Progress = Progress(),
+                 _ done: @escaping @Sendable (AISnapshot) -> Void) {
         queue.async {
             autoreleasepool {
                 if self.sources != sources {
@@ -159,12 +168,15 @@ final class AIAgentsEngine: @unchecked Sendable {
                 let now = Date()
                 let uptime = ProcessInfo.processInfo.systemUptime
                 let cutoff = now.addingTimeInterval(-self.maxAge)
-                self.scanLogs(cutoff: cutoff, uptime: uptime)
+                self.scanLogs(cutoff: cutoff, uptime: uptime, progress: progress)
+                guard !progress.isCancelled else { done(AISnapshot()); return }
                 self.scanOpenCode(now: now, uptime: uptime)
+                guard !progress.isCancelled else { done(AISnapshot()); return }
 
                 var snap = AISnapshot()
-                snap.days = self.agg
-                for (day, models) in self.openCodeDays { snap.days[day, default: [:]][.opencode] = models }
+                for (day, models) in self.openCodeDays where day >= self.oldestDay {
+                    snap.days[day, default: [:]][.opencode] = models
+                }
                 var codexLimits: [AICodexHome: [String: AICodexLimitObservation]] = [:]
                 var sessions = self.openCodeSessions.map { session in
                     AIActiveSession(id: session.id, tool: .opencode, project: session.project, model: session.model,
@@ -230,15 +242,15 @@ final class AIAgentsEngine: @unchecked Sendable {
         return out
     }
 
-    private func scanLogs(cutoff: Date, uptime: TimeInterval) {
+    private func scanLogs(cutoff: Date, uptime: TimeInterval, progress: Progress) {
         let day = AIFormat.dayKey(cutoff)
         if day != oldestDay {
             oldestDay = day
-            agg = agg.filter { $0.key >= day }
-            seenClaude = seenClaude.filter { $0.value.day >= day }
             for path in candidates.keys {
-                guard let usage = files[path]?.usage, !usage.isEmpty else { continue }
-                files[path]?.usage = usage.filter { $0.key >= day }
+                guard var state = files[path] else { continue }
+                state.usage = state.usage.filter { $0.key >= day }
+                state.claudeMessages = state.claudeMessages.filter { $0.value.day >= day }
+                files[path] = state
             }
         }
         if uptime - lastDiscovery >= 15 {
@@ -271,37 +283,45 @@ final class AIAgentsEngine: @unchecked Sendable {
                 candidates[file.path] = Candidate(tool: .cursor, project: file.deletingPathExtension().lastPathComponent,
                                                   cursorStream: true)
             }
-            for (path, candidate) in previous where candidate.tool != .claude && candidates[path] == nil {
+            for path in previous.keys where candidates[path] == nil || candidates[path]?.tool != previous[path]?.tool ||
+                candidates[path]?.cursorStream != previous[path]?.cursorStream {
                 files[path] = nil
             }
         }
         for (path, candidate) in candidates {
-            autoreleasepool { scanLog(path, candidate: candidate) }
+            if progress.isCancelled { return }
+            autoreleasepool { scanLog(path, candidate: candidate, progress: progress) }
         }
     }
 
-    private func scanLog(_ path: String, candidate: Candidate) {
+    private func scanLog(_ path: String, candidate: Candidate, progress: Progress) {
         var info = stat()
-        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return }
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size >= 0 else {
+            files[path] = nil
+            return
+        }
         let mtime = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) +
                          Double(info.st_mtimespec.tv_nsec) / 1e9)
         if let st = files[path], st.device == info.st_dev, st.inode == info.st_ino,
            st.offset == UInt64(info.st_size), st.mtime == mtime { return }
-        guard let h = FileHandle(forReadingAtPath: path) else { return }
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        guard fd >= 0 else { return }
+        let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? h.close() }
-        guard fstat(h.fileDescriptor, &info) == 0 else { return }
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size >= 0 else { return }
+        let openedMtime = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) +
+                               Double(info.st_mtimespec.tv_nsec) / 1e9)
         var st = files.removeValue(forKey: path) ?? FileState(device: info.st_dev, inode: info.st_ino)
         defer { files[path] = st }
         let size = UInt64(info.st_size)
         if st.device != info.st_dev || st.inode != info.st_ino || size < st.offset ||
-            (candidate.tool != .claude && size == st.offset && mtime != st.mtime) {
+            (size == st.offset && openedMtime != st.mtime) {
             st = FileState(device: info.st_dev, inode: info.st_ino)
         }
-        st.mtime = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) +
-                        Double(info.st_mtimespec.tv_nsec) / 1e9)
+        st.mtime = openedMtime
         guard (try? h.seek(toOffset: st.offset)) != nil else { return }
         var remaining = Int(min(UInt64(8 << 20), UInt64(info.st_size) - st.offset))
-        while remaining > 0 {
+        while remaining > 0, !progress.isCancelled {
             let count = autoreleasepool {
                 guard let chunk = try? h.read(upToCount: min(remaining, 256 << 10)), !chunk.isEmpty else { return 0 }
                 chunk.withUnsafeBytes { bytes in
@@ -310,17 +330,27 @@ final class AIAgentsEngine: @unchecked Sendable {
                     while let delimiter = memchr(base + start, 0x0A, bytes.count - start) {
                         let newline = UnsafeRawPointer(delimiter) - base
                         let line = chunk[start..<newline]
-                        if st.partial.isEmpty {
-                            parseLine(line, path: path, candidate: candidate, state: &st)
-                        } else {
-                            st.partial.append(line)
-                            let complete = st.partial
-                            st.partial = Data()
-                            parseLine(complete, path: path, candidate: candidate, state: &st)
+                        if !st.skippingLine, st.partial.count + line.count <= 4 << 20 {
+                            if st.partial.isEmpty {
+                                parseLine(line, candidate: candidate, state: &st)
+                            } else {
+                                st.partial.append(line)
+                                let complete = st.partial
+                                parseLine(complete, candidate: candidate, state: &st)
+                            }
                         }
+                        st.partial.removeAll()
+                        st.skippingLine = false
                         start = newline + 1
                     }
-                    st.partial.append(chunk[start...])
+                    if !st.skippingLine {
+                        if st.partial.count + chunk.count - start > 4 << 20 {
+                            st.partial.removeAll()
+                            st.skippingLine = true
+                        } else {
+                            st.partial.append(chunk[start...])
+                        }
+                    }
                 }
                 return chunk.count
             }
@@ -333,12 +363,6 @@ final class AIAgentsEngine: @unchecked Sendable {
     private func parseDate(_ s: String?) -> Date? {
         guard let s else { return nil }
         return iso.date(from: s) ?? iso2.date(from: s)
-    }
-
-    private func add(_ tool: AITool, day: String, model: String, _ u: AIUsage) {
-        guard day >= oldestDay else { return }
-        let previous = agg[day]?[tool]?[model] ?? AIUsage()
-        agg[day, default: [:]][tool, default: [:]][model] = previous + u
     }
 
     private func snippet(_ s: String) -> String {
@@ -360,7 +384,7 @@ final class AIAgentsEngine: @unchecked Sendable {
     private static let cursorMarkers = ["assistant", "user", "turn_ended", "system", "result"]
         .map { Data("\"\($0)\"".utf8) }
 
-    private func parseLine(_ line: Data, path: String, candidate: Candidate, state: inout FileState) {
+    private func parseLine(_ line: Data, candidate: Candidate, state: inout FileState) {
         guard !line.isEmpty else { return }
         let relevant: Bool
         switch candidate.tool {
@@ -376,7 +400,7 @@ final class AIAgentsEngine: @unchecked Sendable {
             guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
             switch candidate.tool {
             case .claude:
-                parseClaude(object, path: path, state: &state)
+                parseClaude(object, state: &state)
             case .codex:
                 parseCodex(object, state: &state)
             case .copilot, .cursor:
@@ -407,7 +431,7 @@ final class AIAgentsEngine: @unchecked Sendable {
         state.usage[day, default: [:]][model, default: AIUsage()] += usage
     }
 
-    private func parseClaude(_ o: [String: Any], path: String, state: inout FileState) {
+    private func parseClaude(_ o: [String: Any], state: inout FileState) {
         if state.cwd.isEmpty, let cwd = o["cwd"] as? String { state.cwd = cwd }
         guard o["type"] as? String == "assistant", let msg = o["message"] as? [String: Any] else { return }
         let model = msg["model"] as? String ?? ""
@@ -419,16 +443,19 @@ final class AIAgentsEngine: @unchecked Sendable {
         }
         state.model = model
         guard let u = msg["usage"] as? [String: Any] else { return }
-        let usage = AIUsage(input: u["input_tokens"] as? Int ?? 0, output: u["output_tokens"] as? Int ?? 0,
-                            cacheRead: u["cache_read_input_tokens"] as? Int ?? 0, cacheWrite: u["cache_creation_input_tokens"] as? Int ?? 0)
-        let day = AIFormat.dayKey(parseDate(o["timestamp"] as? String) ?? Date())
-        let mid = (msg["id"] as? String).map { path + "#" + $0 }
-        if let mid, let old = seenClaude.removeValue(forKey: mid) {
-            // Streamed duplicate: replace with the latest values.
-            add(.claude, day: old.day, model: old.model, AIUsage() - old.usage)
+        let usage = AIUsage(input: AIAgentLogNumber.count(u["input_tokens"]), output: AIAgentLogNumber.count(u["output_tokens"]),
+                            cacheRead: AIAgentLogNumber.count(u["cache_read_input_tokens"]),
+                            cacheWrite: AIAgentLogNumber.count(u["cache_creation_input_tokens"]))
+        let day = AIFormat.dayKey(parseDate(o["timestamp"] as? String) ?? state.mtime)
+        guard day >= oldestDay else { return }
+        if let mid = msg["id"] as? String, !mid.isEmpty {
+            if let old = state.claudeMessages[mid] {
+                let remainder = (state.usage[old.day]?[old.model] ?? AIUsage()) - old.usage
+                state.usage[old.day]?[old.model] = remainder.total == 0 ? nil : remainder
+            }
+            state.claudeMessages[mid] = (day, model, usage)
         }
-        add(.claude, day: day, model: model, usage)
-        if let mid, day >= oldestDay { seenClaude[mid] = (day, model, usage) }
+        state.usage[day, default: [:]][model, default: AIUsage()] += usage
     }
 
     // MARK: Codex
@@ -452,14 +479,16 @@ final class AIAgentsEngine: @unchecked Sendable {
             observation.keepLatest(in: &state.codexLimits)
         }
         guard let info = p["info"] as? [String: Any], let tot = info["total_token_usage"] as? [String: Any] else { return }
-        let inp = tot["input_tokens"] as? Int ?? 0
-        let cached = tot["cached_input_tokens"] as? Int ?? 0
-        let cw = tot["cache_write_input_tokens"] as? Int ?? 0
-        let out = tot["output_tokens"] as? Int ?? 0
+        let inp = AIAgentLogNumber.count(tot["input_tokens"])
+        let cached = min(inp, AIAgentLogNumber.count(tot["cached_input_tokens"]))
+        let cw = AIAgentLogNumber.count(tot["cache_write_input_tokens"])
+        let out = AIAgentLogNumber.count(tot["output_tokens"])
         var totalU = AIUsage(input: max(0, inp - cached), output: out, cacheRead: cached, cacheWrite: cw)
         // Some builds only report total_tokens.
-        if totalU.total == 0, let t = tot["total_tokens"] as? Int { totalU.input = t }
-        let delta = totalU - state.codexTotal
+        if totalU.total == 0 { totalU.input = AIAgentLogNumber.count(tot["total_tokens"]) }
+        guard totalU.total > 0, totalU != state.codexTotal else { return }
+        // Prefer cumulative deltas so gaps in token-count events don't lose usage.
+        let delta = totalU.total < state.codexTotal.total ? totalU : totalU - state.codexTotal
         state.codexTotal = totalU
         guard delta.total > 0 else { return }
         addFileUsage(delta, at: timestamp, model: state.model, state: &state)
@@ -477,11 +506,17 @@ final class AIAgentsEngine: @unchecked Sendable {
             return Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) +
                         Double(info.st_mtimespec.tv_nsec) / 1e9)
         }
-        guard stamp[0] != nil, stamp != lastOpenCodeStamp else { return }
         lastOpenCodeScan = uptime
+        guard stamp[0] != nil else {
+            lastOpenCodeStamp = nil
+            openCodeDays = [:]
+            openCodeSessions = []
+            return
+        }
+        guard stamp != lastOpenCodeStamp else { return }
         let since = Int((now.timeIntervalSince1970 - maxAge) * 1000)
         let cutoff = Int((now.timeIntervalSince1970 - 120) * 1000)
-        let result = Shell.run("/usr/bin/sqlite3", ["-batch", "-bail", "-readonly", "-separator", "\u{1F}", db, """
+        let result = Shell.run("/usr/bin/sqlite3", ["-batch", "-bail", "-readonly", "-cmd", ".timeout 1500", "-separator", "\u{1F}", db, """
         begin;
         select 'usage', date(time_created/1000,'unixepoch','localtime'), coalesce(json_extract(data,'$.model.id'),''),
           sum(coalesce(json_extract(data,'$.tokens.input'),0)), sum(coalesce(json_extract(data,'$.tokens.output'),0)+coalesce(json_extract(data,'$.tokens.reasoning'),0)),
@@ -501,7 +536,8 @@ final class AIAgentsEngine: @unchecked Sendable {
             let r = line.split(separator: "\u{1F}", omittingEmptySubsequences: false)
             if r.first == "usage", r.count == 7 {
                 days[String(r[1]), default: [:]][String(r[2])] = AIUsage(
-                    input: Int(r[3]) ?? 0, output: Int(r[4]) ?? 0, cacheRead: Int(r[5]) ?? 0, cacheWrite: Int(r[6]) ?? 0)
+                    input: max(0, Int(r[3]) ?? 0), output: max(0, Int(r[4]) ?? 0),
+                    cacheRead: max(0, Int(r[5]) ?? 0), cacheWrite: max(0, Int(r[6]) ?? 0))
             } else if r.first == "session", r.count >= 6, let t = Double(r[4]) {
                 let modified = Date(timeIntervalSince1970: t / 1000)
                 sessions.append(AIActiveSession(id: "oc:" + r[1], tool: .opencode,

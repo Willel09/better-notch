@@ -50,10 +50,12 @@ private enum TranslateLanguage: String, CaseIterable, Identifiable {
 }
 
 private enum TranslateFailure: LocalizedError {
-    case missingKey, keychain(OSStatus), missingModel, http(Int), invalidResponse
+    case missingKey, keychain(OSStatus), missingModel, http(Int), provider(Int, String), invalidResponse, tooLong
 
     var errorDescription: String? {
         switch self {
+        case .tooLong: "Text is too long. Translate at most \(TranslateRequest.maxCharacters.formatted()) characters at a time."
+        case .provider(let status, let message): "HTTP \(status): \(message)"
         case .missingKey: "Save an OpenAI API key in Translate settings."
         case .keychain(let status): "Couldn’t access the API key in Keychain (\(status))."
         case .missingModel: "Enter a model name in Translate settings."
@@ -164,8 +166,19 @@ private struct TranslateRequest {
     let target: TranslateLanguage
     let text: String
 
+    static let maxCharacters = 20_000
+
+    /// Error text from an OpenAI (`{"error":{"message":…}}`) or Ollama (`{"error":"…"}`) error body.
+    static func providerMessage(_ data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let raw = (object["error"] as? [String: Any])?["message"] as? String ?? object["error"] as? String
+        guard let message = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty else { return nil }
+        return String(message.prefix(200))
+    }
+
     func run() async throws -> String {
         guard !model.isEmpty else { throw TranslateFailure.missingModel }
+        guard text.count <= Self.maxCharacters else { throw TranslateFailure.tooLong }
         var request = URLRequest(url: provider.endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = 90
@@ -184,7 +197,11 @@ private struct TranslateRequest {
         request.httpBody = try JSONEncoder().encode(Payload(model: model, messages: messages))
         let (data, response) = try await URLSession.shared.data(for: request, delegate: TranslateNoRedirect())
         guard let http = response as? HTTPURLResponse else { throw TranslateFailure.invalidResponse }
-        guard (200..<300).contains(http.statusCode) else { throw TranslateFailure.http(http.statusCode) }
+        guard (200..<300).contains(http.statusCode) else {
+            // The provider's own message ("model 'x' not found", "insufficient_quota"…) beats a bare status code.
+            if let message = Self.providerMessage(data) { throw TranslateFailure.provider(http.statusCode, message) }
+            throw TranslateFailure.http(http.statusCode)
+        }
         guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
               let output = (provider == .openAI ? reply.choices?.first?.message.content : reply.message?.content),
               !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -275,6 +292,7 @@ final class TranslateModule: NotchModule, ObservableObject {
 
     fileprivate var canTranslate: Bool {
         !loading && !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && source.count <= TranslateRequest.maxCharacters
     }
 
     fileprivate func translate() {
@@ -327,25 +345,70 @@ final class TranslateModule: NotchModule, ObservableObject {
 
     func notchView() -> AnyView { AnyView(TranslatePane(module: self).notchStyle()) }
     func settingsView() -> AnyView? { AnyView(TranslateSettings(module: self)) }
-    func widgetView() -> AnyView? {
-        AnyView(VStack(alignment: .leading, spacing: 6) {
-            NotchLabel(text: title)
-            Image(systemName: symbol).foregroundStyle(Theme.accent)
-            Button("Open translator") { Notch.open(tab: self.id) }.controlSize(.small)
-        }.notchStyle())
+    func widgetView() -> AnyView? { AnyView(TranslateWidget(module: self).notchStyle()) }
+
+    /// Loads the clipboard text and translates it right away (sent to the selected provider).
+    fileprivate func translateClipboard() {
+        invalidate()
+        source = NSPasteboard.general.string(forType: .string) ?? ""
+        if source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            error = "There’s no text on the clipboard."
+        } else {
+            translate()
+        }
+        Notch.open(tab: id)
     }
 
     func quickActions() -> [QuickAction] {
-        [QuickAction(id: "translate.clipboard", title: "Translate clipboard", symbol: "doc.on.clipboard",
+        [QuickAction(id: "translate.clipboard", title: "Translate Clipboard", symbol: "character.bubble",
+                     keywords: ["translate", "language", "clipboard"]) { [weak self] in
+            self?.translateClipboard()
+         },
+         QuickAction(id: "translate.open", title: "Open Translator", symbol: symbol,
                      keywords: ["translate", "language"]) { [weak self] in
             guard let self else { return }
-            self.invalidate()
-            self.source = NSPasteboard.general.string(forType: .string) ?? ""
-            if self.source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                self.error = "There’s no text on the clipboard."
-            }
             Notch.open(tab: self.id)
-        }]
+         }]
+    }
+}
+
+private struct TranslateWidget: View {
+    @ObservedObject var module: TranslateModule
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                NotchLabel(text: module.title)
+                Spacer(minLength: 0)
+                Text("→ \(module.target.rawValue)").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.tertiary)
+                    .lineLimit(1)
+            }
+            Group {
+                if module.loading {
+                    HStack(spacing: 5) { ProgressView().controlSize(.mini); Text("Translating…") }
+                        .foregroundStyle(Theme.secondary)
+                } else if !module.result.isEmpty {
+                    Text(module.result).foregroundStyle(.white).lineLimit(3).help(module.result)
+                } else if let error = module.error {
+                    Text(error).foregroundStyle(.orange).lineLimit(2).help(error)
+                } else {
+                    Text("Copy text, then translate it here.").foregroundStyle(Theme.tertiary).lineLimit(2)
+                }
+            }
+            .font(.system(size: 11))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            HStack(spacing: 6) {
+                Button { module.translateClipboard() } label: {
+                    Label("Clipboard", systemImage: "doc.on.clipboard").lineLimit(1)
+                }
+                .help("Translate the text on the clipboard")
+                Spacer(minLength: 0)
+                NotchIconButton(symbol: "arrow.up.forward", size: 20, help: "Open translator") { Notch.open(tab: module.id) }
+                    .accessibilityLabel("Open translator")
+            }
+            .controlSize(.small)
+            .font(.system(size: 10))
+        }
     }
 }
 
@@ -383,10 +446,14 @@ private struct TranslatePane: View {
                     ProgressView().controlSize(.small).accessibilityLabel("Translating")
                 }
                 if let error = module.error ?? module.migrationError {
-                    Text(error).foregroundStyle(.orange).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    Text(error).foregroundStyle(.orange).lineLimit(2).font(.system(size: 11)).help(error)
+                } else if module.source.count > TranslateRequest.maxCharacters {
+                    Text("\(module.source.count.formatted()) / \(TranslateRequest.maxCharacters.formatted()) characters")
+                        .foregroundStyle(.orange).font(.system(size: 11))
                 }
                 Spacer(minLength: 4)
                 Button("Copy") { module.copy() }.disabled(module.result.isEmpty)
+                    .help("Copy the translation")
             }
         }
         .controlSize(.small)

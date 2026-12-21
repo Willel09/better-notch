@@ -10,7 +10,7 @@ final class MixerModule: NotchModule, ObservableObject {
     let category = ModuleCategory.media
     let summary = "Output and input switching, per-device volume and mic mute."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 216
+    let preferredHeight: CGFloat = 178
 
     @Published fileprivate private(set) var state = MixerAudioState()
     @Published fileprivate private(set) var shortcutUnavailable = false
@@ -220,11 +220,19 @@ final class MixerModule: NotchModule, ObservableObject {
                 }.max { ($0.bundleURL?.path.count ?? 0) < ($1.bundleURL?.path.count ?? 0) }
             }
             let app = owner ?? processApp ?? runningApps.first { process.bundleID != nil && $0.bundleIdentifier == process.bundleID }
+            // Hide daemons and helpers (PowerChime, coreaudiod clients…): only apps with a Dock icon,
+            // or menu-bar apps installed outside /System, are listed. Taps still cover every process.
+            let listed = app.map { candidate in
+                candidate.activationPolicy == .regular ||
+                    (candidate.activationPolicy == .accessory && candidate.bundleURL?.path.hasPrefix("/System/") == false)
+            } ?? false
             let key = app?.bundleIdentifier ?? process.bundleID ?? "pid:\(process.pid)"
             let name = app?.localizedName ?? process.bundleID ?? "Audio process \(process.pid)"
             targets[key, default: []].insert(process.objectID)
             let running = process.running || apps[key]?.running == true
-            apps[key] = MixerPlayingApp(id: key, name: name, icon: app?.icon, running: running)
+            if listed || appGains[key] != nil {
+                apps[key] = MixerPlayingApp(id: key, name: name, icon: app?.icon, running: running)
+            }
         }
         if perAppActive {
             let gains = appGains
@@ -250,6 +258,9 @@ final class MixerModule: NotchModule, ObservableObject {
             QuickAction(id: "mixer.micMute", title: "Mic Mute", symbol: "mic.slash.fill",
                         keywords: ["microphone", "input"], isOn: { [weak self] in self?.state.micMuted == true },
                         perform: { [weak self] in self?.toggleMicMute() }),
+            QuickAction(id: "mixer.outputMute", title: "Mute Output", symbol: "speaker.slash.fill",
+                        keywords: ["speaker", "volume", "sound"], isOn: { [weak self] in self?.state.outputMuted == true },
+                        perform: { [weak self] in self?.toggleOutputMute() }),
             QuickAction(id: "mixer.nextOutput", title: "Next Audio Output", symbol: "speaker.wave.2",
                         keywords: ["speaker", "headphones", "sound"], perform: { [weak self] in self?.audio.nextOutput() })
         ]
@@ -275,7 +286,7 @@ private struct MixerView: View {
                 appsCard
             }
             if let message = status {
-                Text(message).font(.system(size: 10)).foregroundStyle(.orange)
+                Text(message).font(.system(size: 10)).foregroundStyle(.orange).lineLimit(2).help(message)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -285,7 +296,7 @@ private struct MixerView: View {
                 let result = await module.playingApps()
                 guard !Task.isCancelled else { return }
                 apps = result
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
             }
         }
     }
@@ -349,25 +360,9 @@ private struct MixerView: View {
                 ScrollView {
                     VStack(spacing: 2) {
                         ForEach(devices) { device in
-                            Button { module.select(device, direction: direction) } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: device.symbol).frame(width: 14)
-                                    Text(device.name).lineLimit(1)
-                                    Spacer(minLength: 0)
-                                    if device.id == selected {
-                                        Image(systemName: "checkmark").foregroundStyle(Theme.accent)
-                                    }
-                                }
-                                .font(.system(size: 11))
-                                .padding(.horizontal, 4)
-                                .frame(minHeight: 25)
-                                .background(device.id == selected ? Theme.cardHover : .clear, in: RoundedRectangle(cornerRadius: 5))
-                                .contentShape(Rectangle())
+                            MixerDeviceRow(device: device, isSelected: device.id == selected) {
+                                module.select(device, direction: direction)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(!device.selectable || device.id == selected)
-                            .accessibilityAddTraits(device.id == selected ? .isSelected : [])
-                            .help(device.name)
                         }
                         if devices.isEmpty {
                             Text("No \(label.lowercased()) devices").font(.system(size: 11)).foregroundStyle(Theme.secondary)
@@ -387,18 +382,24 @@ private struct MixerView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 7) {
                             ForEach(apps) { app in
-                                HStack(spacing: 6) {
-                                    if let icon = app.icon {
-                                        Image(nsImage: icon).resizable().frame(width: 16, height: 16).accessibilityHidden(true)
-                                    } else {
-                                        Image(systemName: "waveform").frame(width: 16).accessibilityHidden(true)
-                                    }
-                                    Text(app.name).lineLimit(1).help(app.name)
-                                    if module.perAppActive {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        if let icon = app.icon {
+                                            Image(nsImage: icon).resizable().frame(width: 16, height: 16).accessibilityHidden(true)
+                                        } else {
+                                            Image(systemName: "waveform").frame(width: 16).accessibilityHidden(true)
+                                        }
+                                        Text(app.name).lineLimit(1).help(app.name)
                                         Spacer(minLength: 0)
+                                        if module.perAppActive {
+                                            Text(module.appGain(app.id).formatted(.percent.precision(.fractionLength(0))))
+                                                .font(.system(size: 9).monospacedDigit()).foregroundStyle(Theme.tertiary)
+                                        }
+                                    }
+                                    if module.perAppActive {
                                         Slider(value: Binding(get: { module.appGain(app.id) },
                                                               set: { module.setAppGain($0, for: app) }), in: 0...1)
-                                            .controlSize(.mini).tint(Theme.accent).frame(width: 70)
+                                            .controlSize(.mini).tint(Theme.accent)
                                             .accessibilityLabel("\(app.name) volume")
                                     }
                                 }
@@ -411,9 +412,42 @@ private struct MixerView: View {
                     Text(apps == nil ? "Audio activity unavailable" : "No active audio streams")
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.secondary)
+                    if apps != nil, module.perAppAvailability == .available, !module.perAppVolume {
+                        Text("Turn on per-app volume in Settings to get a slider per app.")
+                            .font(.system(size: 10)).foregroundStyle(Theme.tertiary)
+                    }
                 }
             }
         }
+    }
+}
+
+private struct MixerDeviceRow: View {
+    let device: MixerDevice
+    let isSelected: Bool
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: device.symbol).frame(width: 14).accessibilityHidden(true)
+                Text(device.name).lineLimit(1)
+                Spacer(minLength: 0)
+                if isSelected { Image(systemName: "checkmark").foregroundStyle(Theme.accent).accessibilityHidden(true) }
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(device.selectable ? Color.white : Theme.tertiary)
+            .padding(.horizontal, 4)
+            .frame(minHeight: 25)
+            .background(isSelected || (hover && device.selectable) ? Theme.cardHover : .clear, in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .disabled(!device.selectable || isSelected)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .help(device.selectable ? device.name : "\(device.name) can’t be used as the default device")
     }
 }
 
@@ -436,7 +470,7 @@ private struct MixerWidget: View {
             Label("Output", systemImage: module.state.outputMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                 .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.accent)
             Text(module.state.output?.name ?? "No audio output")
-                .font(.system(size: 12, weight: .semibold)).lineLimit(2)
+                .font(.system(size: 12, weight: .semibold)).lineLimit(2).help(module.state.output?.name ?? "")
             if let volume = module.state.outputVolume {
                 Text(module.state.outputMuted ? "Muted" : volume.formatted(.percent.precision(.fractionLength(0))))
                     .font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.secondary)
@@ -482,7 +516,7 @@ private struct MixerSettings: View {
                 .disabled(!module.headphoneProtection)
                 Toggle("Keep headphones under the limit at all times", isOn: $module.headphoneEnforce)
                     .disabled(!module.headphoneProtection)
-                Text("Lowers volume when headphones or Bluetooth devices connect; with the second option the limit is also enforced while you change volume (including from this app).")
+                Text("Headphone protection lowers the volume when headphones or Bluetooth devices connect; “Keep headphones under the limit” also caps every later change, including from this app. Nothing is changed unless you turn these on.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Keep a preferred output selected", isOn: $module.keepPreferredOutput)
                 devicePicker("Preferred output", selection: $module.preferredOutputUID, devices: module.state.outputs)
@@ -494,7 +528,7 @@ private struct MixerSettings: View {
                         ShortcutRecorder(key: extra.key, onChange: { module.registerExtra(extra, $0) })
                     }
                     if module.extraUnavailable.contains(extra.rawValue) {
-                        Text("The shortcut couldn’t be registered. Try another combination.").foregroundStyle(.secondary)
+                        Text("“\(extra.title)” couldn’t be registered. It may be in use by macOS or another app.").foregroundStyle(.secondary)
                     }
                 }
                 LabeledContent("Volume step") {
@@ -522,8 +556,10 @@ private struct MixerSettings: View {
                                      onChange: module.registerShortcut)
                 }
                 if module.shortcutUnavailable {
-                    Text("The shortcut couldn’t be registered. Try another combination.").foregroundStyle(.secondary)
+                    Text("The shortcut couldn’t be registered. It may be in use by macOS or another app; try another combination.").foregroundStyle(.secondary)
                 }
+                Text("Muting turns the input gain down (or uses the hardware mute) and restores it when you unmute, switch off this module or quit.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

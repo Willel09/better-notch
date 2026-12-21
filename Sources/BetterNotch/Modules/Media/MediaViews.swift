@@ -6,18 +6,20 @@ struct MediaBars: View {
     var playing: Bool
     var tint: Color
     var count = 5
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !playing)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
+        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !playing || reduceMotion)) { ctx in
+            let t = reduceMotion ? 0 : ctx.date.timeIntervalSinceReferenceDate
             HStack(alignment: .center, spacing: 2.5) {
                 ForEach(0..<count, id: \.self) { n in
                     let phase = Double(n) * 1.7
-                    let h = playing ? 0.3 + 0.7 * abs(sin(t * (2.2 + Double(n) * 0.55) + phase)) : 0.2
+                    let h = playing ? (reduceMotion ? 0.55 : 0.3 + 0.7 * abs(sin(t * (2.2 + Double(n) * 0.55) + phase))) : 0.2
                     Capsule().fill(tint).frame(width: 3, height: max(3, 20 * h))
                 }
             }
             .frame(height: 22)
         }
+        .accessibilityHidden(true)
     }
 }
 
@@ -33,12 +35,14 @@ struct MediaArtworkThumb: View {
         }
         .frame(width: 26, height: 26)
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .accessibilityHidden(true)
     }
 }
 
 private struct MediaScrubber: View {
     @ObservedObject var module: MediaModule
     @State private var drag: Double?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func fmt(_ s: Double) -> String {
         let n = Int(max(0, s)); return String(format: "%d:%02d", n / 60, n % 60)
@@ -53,16 +57,27 @@ private struct MediaScrubber: View {
                 GeometryReader { g in
                     NotchBar(value: frac, tint: drag != nil ? Theme.accent : .white, height: drag != nil ? 6 : 4)
                         .frame(maxHeight: .infinity)
-                        .animation(.easeOut(duration: 0.12), value: drag != nil)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: drag != nil)
                         .contentShape(Rectangle())
                         .gesture(DragGesture(minimumDistance: 0)
-                            .onChanged { drag = min(max($0.location.x / g.size.width, 0), 1) }
+                            .onChanged { guard module.duration > 0, g.size.width > 0 else { return }
+                                drag = min(max($0.location.x / g.size.width, 0), 1) }
                             .onEnded { v in
+                                defer { drag = nil }
+                                guard module.duration > 0, g.size.width > 0 else { return }
                                 module.seek(toFraction: min(max(v.location.x / g.size.width, 0), 1))
-                                drag = nil
                             })
                 }
                 .frame(height: 14)
+                .accessibilityElement()
+                .accessibilityLabel("Playback position")
+                .accessibilityValue("\(fmt(pos)) of \(fmt(module.duration))")
+                .accessibilityAdjustableAction { direction in
+                    guard module.duration > 0 else { return }
+                    let delta = 10 / module.duration
+                    let base = module.currentPosition() / module.duration
+                    module.seek(toFraction: direction == .increment ? base + delta : base - delta)
+                }
                 Text(fmt(module.duration)).font(.system(size: 9).monospacedDigit()).foregroundStyle(Theme.tertiary).frame(width: 30, alignment: .leading)
             }
         }
@@ -71,6 +86,7 @@ private struct MediaScrubber: View {
 
 private struct MediaLyricLineView: View {
     @ObservedObject var module: MediaModule
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         TimelineView(.animation(minimumInterval: 0.25, paused: !module.isPlaying || module.lyrics.isEmpty)) { _ in
             let idx = module.currentLyricIndex(at: module.currentPosition())
@@ -86,7 +102,8 @@ private struct MediaLyricLineView: View {
             .font(.system(size: 11, weight: .medium))
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .animation(.easeInOut(duration: 0.2), value: idx)
+            .help(idx.map { module.lyrics[$0].text } ?? "")
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: idx)
         }
     }
 }
@@ -104,13 +121,32 @@ struct MediaNotchView: View {
                     .frame(width: 52, height: 52)
                     .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
                     .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.stroke, lineWidth: 0.5))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Nothing playing").font(.system(size: 13, weight: .semibold))
-                    Text("Play something in Spotify or Apple Music and it shows up here.")
-                        .font(.system(size: 11)).foregroundStyle(Theme.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    if module.automationDenied {
+                        Text("Automation access needed").font(.system(size: 13, weight: .semibold))
+                        Text("macOS blocked Better Notch from reading Spotify or Music. Allow it in System Settings › Privacy & Security › Automation.")
+                            .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Open Automation settings") { Permissions.request(.automation) }
+                            .buttonStyle(.borderedProminent).controlSize(.small)
+                    } else {
+                        Text("Nothing playing").font(.system(size: 13, weight: .semibold))
+                        Text("Play something in Spotify or Apple Music and it shows up here.")
+                            .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 8) {
+                            ForEach(MediaPlayerKind.allCases.filter(module.isInstalled), id: \.self) { kind in
+                                Button { module.launch(kind) } label: {
+                                    Label("Open \(kind.appName)", systemImage: kind == .spotify ? "dot.radiowaves.left.and.right" : "music.note")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                                .buttonStyle(.bordered).controlSize(.small)
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
                 }
-                .frame(maxWidth: 260, alignment: .leading)
+                .frame(maxWidth: 340, alignment: .leading)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -119,12 +155,13 @@ struct MediaNotchView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(module.title_).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                            Text(module.artist).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(1)
+                            Text(module.title_).font(.system(size: 15, weight: .semibold)).lineLimit(1).help(module.title_)
+                            Text(module.artist).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(1).help(module.artist)
                             if !module.album.isEmpty {
-                                Text(module.album).font(.system(size: 10)).foregroundStyle(Theme.tertiary).lineLimit(1)
+                                Text(module.album).font(.system(size: 10)).foregroundStyle(Theme.tertiary).lineLimit(1).help(module.album)
                             }
                         }
+                        .accessibilityElement(children: .combine)
                         Spacer(minLength: 8)
                         MediaBars(playing: module.isPlaying, tint: Theme.accent)
                     }
@@ -154,14 +191,21 @@ struct MediaNotchView: View {
             }
         }
         .frame(width: 110, height: 110)
+        .contentShape(Rectangle())
         .onTapGesture { module.openPlayerApp() }
         .help("Open \(module.player?.appName ?? "player")")
+        .accessibilityElement()
+        .accessibilityLabel("Artwork for \(module.title_)")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { module.openPlayerApp() }
     }
 
     private var controls: some View {
         HStack(spacing: 8) {
-            NotchIconButton(symbol: "shuffle", size: 24, help: "Shuffle", tint: module.shuffle ? Theme.accent : Theme.secondary) { module.toggleShuffle() }
-            NotchIconButton(symbol: "backward.fill", size: 28) { module.previous() }
+            NotchIconButton(symbol: "shuffle", size: 24, help: module.shuffle ? "Shuffle on" : "Shuffle off", tint: module.shuffle ? Theme.accent : Theme.secondary) { module.toggleShuffle() }
+                .accessibilityLabel("Shuffle").accessibilityValue(module.shuffle ? "On" : "Off")
+            NotchIconButton(symbol: "backward.fill", size: 28, help: "Previous track") { module.previous() }
+                .accessibilityLabel("Previous track")
             Button { module.togglePlay() } label: {
                 Image(systemName: module.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 14, weight: .bold)).foregroundStyle(.black)
@@ -169,14 +213,20 @@ struct MediaNotchView: View {
             }
             .buttonStyle(.plain)
             .help(module.isPlaying ? "Pause" : "Play")
-            NotchIconButton(symbol: "forward.fill", size: 28) { module.next() }
-            NotchIconButton(symbol: module.repeatMode == 2 ? "repeat.1" : "repeat", size: 24, help: "Repeat",
+            .accessibilityLabel(module.isPlaying ? "Pause" : "Play")
+            NotchIconButton(symbol: "forward.fill", size: 28, help: "Next track") { module.next() }
+                .accessibilityLabel("Next track")
+            NotchIconButton(symbol: module.repeatMode == 2 ? "repeat.1" : "repeat", size: 24,
+                            help: ["Repeat off", "Repeat all", "Repeat one"][min(max(module.repeatMode, 0), 2)],
                             tint: module.repeatMode == 0 ? Theme.secondary : Theme.accent) { module.cycleRepeat() }
+                .accessibilityLabel("Repeat").accessibilityValue(["Off", "All", "One"][min(max(module.repeatMode, 0), 2)])
             Spacer(minLength: 6)
             Image(systemName: "speaker.fill").font(.system(size: 9)).foregroundStyle(Theme.tertiary)
             Slider(value: Binding(get: { module.volume }, set: { module.setVolume($0) }), in: 0...100)
                 .controlSize(.mini).frame(minWidth: 44, idealWidth: 80, maxWidth: 80).tint(Theme.accent)
+                .accessibilityLabel("Player volume")
             NotchIconButton(symbol: "arrow.up.forward.app", size: 24, help: "Open \(module.player?.appName ?? "player")") { module.openPlayerApp() }
+                .accessibilityLabel("Open \(module.player?.appName ?? "player")")
         }
     }
 }
@@ -186,18 +236,21 @@ struct MediaWidgetView: View {
     var body: some View {
         if module.hasTrack {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     MediaArtworkThumb(image: module.artwork)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(module.title_).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                        Text(module.artist).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
+                        Text(module.title_).font(.system(size: 11, weight: .semibold)).lineLimit(1).help(module.title_)
+                        Text(module.artist).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1).help(module.artist)
                     }
                 }
                 Spacer(minLength: 0)
                 HStack(spacing: 8) {
-                    NotchIconButton(symbol: "backward.fill", size: 24) { module.previous() }
-                    NotchIconButton(symbol: module.isPlaying ? "pause.fill" : "play.fill", size: 28) { module.togglePlay() }
-                    NotchIconButton(symbol: "forward.fill", size: 24) { module.next() }
+                    NotchIconButton(symbol: "backward.fill", size: 22, help: "Previous track") { module.previous() }
+                        .accessibilityLabel("Previous track")
+                    NotchIconButton(symbol: module.isPlaying ? "pause.fill" : "play.fill", size: 26, help: module.isPlaying ? "Pause" : "Play") { module.togglePlay() }
+                        .accessibilityLabel(module.isPlaying ? "Pause" : "Play")
+                    NotchIconButton(symbol: "forward.fill", size: 22, help: "Next track") { module.next() }
+                        .accessibilityLabel("Next track")
                 }
             }
         } else {
@@ -205,7 +258,8 @@ struct MediaWidgetView: View {
                 Image(systemName: "music.note").font(.system(size: 16, weight: .semibold)).foregroundStyle(Theme.accent)
                     .frame(width: 36, height: 36).background(Circle().fill(Theme.card))
                 Text("Nothing playing").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.secondary)
-                Text("Spotify · Music").font(.system(size: 9)).foregroundStyle(Theme.tertiary)
+                Text(module.automationDenied ? "Allow Automation in Settings" : "Spotify · Music")
+                    .font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(2).multilineTextAlignment(.center)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -218,19 +272,24 @@ struct MediaSettingsView: View {
     @AppStorage(prefKey("media", "liveActivity")) private var live = true
     var body: some View {
         Form {
-            Picker("Source", selection: $source) {
-                Text("Automatic").tag("auto")
-                Text("Spotify").tag("spotify")
-                Text("Apple Music").tag("music")
+            Section("Player") {
+                Picker("Source", selection: $source) {
+                    Text("Automatic").tag("auto")
+                    Text("Spotify").tag("spotify")
+                    Text("Apple Music").tag("music")
+                }
+                Toggle("Show live activity while playing", isOn: $live)
             }
-            Toggle("Show live activity while playing", isOn: $live)
-            Section {
+            Section("Lyrics") {
                 Toggle("Show synced lyrics", isOn: $lyrics)
-            } footer: {
                 Text("Looks up lyrics on lrclib.net by sending the track title, artist, album and length. Results are cached on this Mac. Off by default.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            Text("Better Notch never launches Spotify or Music; it only reads them while they are already running. The first time, macOS asks to allow automation.")
-                .font(.footnote).foregroundStyle(.secondary)
+            Section("Permissions") {
+                Text("Better Notch never launches Spotify or Music on its own; it only reads them while they are already running (the “Open” buttons start them when you click). The first time, macOS asks to allow Automation. If you declined, enable it in System Settings › Privacy & Security › Automation.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Open Automation settings") { Permissions.request(.automation) }
+            }
         }
         .formStyle(.grouped)
     }

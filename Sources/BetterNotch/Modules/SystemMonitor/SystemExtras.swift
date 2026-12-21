@@ -28,10 +28,9 @@ struct SystemExtrasSnapshot {
     var localIP: String?
     var sessionDown: UInt64 = 0
     var sessionUp: UInt64 = 0
-    var downRate: Double = 0             // bytes/s
-    var upRate: Double = 0
+    var network: SystemSample.Network?
     var diskFreePercent: Double?
-    var memoryPressure: Int = 1          // 1 normal, 2 warning, 4 critical
+    var memoryPressure: String?
     var thermal: ProcessInfo.ThermalState = .nominal
     var fans: [Int] = []                 // RPM
     var temps: [(String, Double)] = []   // label, °C
@@ -55,7 +54,7 @@ private enum XReader {
             guard let raw = IORegistryEntryCreateCFProperty(s, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue(),
                   let d = raw as? [String: Any] else { continue }
             let v = (d["Device Utilization %"] ?? d["GPU Activity(%)"]) as? NSNumber
-            if let v { best = max(best ?? 0, v.doubleValue) }
+            if let v, (0...100).contains(v.doubleValue) { best = max(best ?? 0, v.doubleValue) }
         }
         return best
     }
@@ -78,37 +77,6 @@ private enum XReader {
         return fallback
     }
 
-    /// Total bytes in/out on physical interfaces since boot (wraps at 32 bit per interface; handled by caller).
-    static func netBytes() -> (UInt64, UInt64) {
-        var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0, let first = head else { return (0, 0) }
-        defer { freeifaddrs(head) }
-        var rx: UInt64 = 0, tx: UInt64 = 0
-        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
-            let i = p.pointee
-            guard let a = i.ifa_addr, a.pointee.sa_family == UInt8(AF_LINK),
-                  i.ifa_flags & UInt32(IFF_LOOPBACK) == 0, let data = i.ifa_data else { continue }
-            let name = String(cString: i.ifa_name)
-            guard name.hasPrefix("en") || name.hasPrefix("pdp_ip") else { continue }
-            let d = data.assumingMemoryBound(to: if_data.self).pointee
-            rx += UInt64(d.ifi_ibytes); tx += UInt64(d.ifi_obytes)
-        }
-        return (rx, tx)
-    }
-
-    static func diskFreePercent() -> Double? {
-        guard let v = try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey]),
-              let total = v.volumeTotalCapacity, total > 0,
-              let free = v.volumeAvailableCapacityForImportantUsage else { return nil }
-        return Double(free) / Double(total) * 100
-    }
-
-    static func memoryPressure() -> Int {
-        var level: Int32 = 1
-        var size = MemoryLayout<Int32>.size
-        guard sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0 else { return 1 }
-        return Int(level)
-    }
 }
 
 // MARK: - SMC (read-only: fan speed and temperatures where the machine exposes them)
@@ -116,7 +84,12 @@ private enum XReader {
 private final class XSMC: @unchecked Sendable {
     private struct Version { var major: UInt8 = 0, minor: UInt8 = 0, build: UInt8 = 0, reserved: UInt8 = 0; var release: UInt16 = 0 }
     private struct PLimit { var version: UInt16 = 0, length: UInt16 = 0; var cpu: UInt32 = 0, gpu: UInt32 = 0, mem: UInt32 = 0 }
-    private struct KeyInfo { var size: UInt32 = 0, type: UInt32 = 0; var attributes: UInt8 = 0 }
+    private struct KeyInfo {
+        var size: UInt32 = 0, type: UInt32 = 0
+        var attributes: UInt8 = 0
+        // Swift reuses nested tail padding; the IOKit message does not.
+        var padding: (UInt8, UInt8, UInt8) = (0, 0, 0)
+    }
     private struct Bytes32 {
         var b: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
                 UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8)
@@ -149,13 +122,14 @@ private final class XSMC: @unchecked Sendable {
         var out = Param()
         var outSize = MemoryLayout<Param>.size
         let r = IOConnectCallStructMethod(conn, 2, &input, MemoryLayout<Param>.size, &out, &outSize)
-        return r == KERN_SUCCESS && out.result == 0 ? out : nil
+        return r == KERN_SUCCESS && outSize == MemoryLayout<Param>.size && out.result == 0 ? out : nil
     }
 
     /// Returns the numeric value of a key (supports flt, sp78, ui8, ui16).
     func value(_ key: String) -> Double? {
         var p = Param(); p.key = code(key); p.data8 = 9      // read key info
         guard let info = call(&p) else { return nil }
+        guard (1...32).contains(info.info.size) else { return nil }
         var q = Param(); q.key = code(key); q.info.size = info.info.size; q.data8 = 5  // read bytes
         guard let o = call(&q) else { return nil }
         let t = info.info.type, size = Int(info.info.size)
@@ -168,13 +142,18 @@ private final class XSMC: @unchecked Sendable {
         case code("ui8 "): return bytes.first.map(Double.init)
         case code("ui16"): guard bytes.count >= 2 else { return nil }
             return Double(UInt16(bytes[0]) << 8 | UInt16(bytes[1]))
+        case code("fpe2"): guard bytes.count >= 2 else { return nil }
+            return Double(UInt16(bytes[0]) << 8 | UInt16(bytes[1])) / 4
         default: return nil
         }
     }
 
     func fans() -> [Int] {
         guard let n = value("FNum"), n > 0 else { return [] }
-        return (0..<Int(min(n, 6))).compactMap { value("F\($0)Ac").map { Int($0) } }
+        return (0..<Int(min(n, 6))).compactMap {
+            guard let speed = value("F\($0)Ac"), (0...100_000).contains(speed) else { return nil }
+            return Int(speed)
+        }
     }
 
     func temps() -> [(String, Double)] {
@@ -206,22 +185,28 @@ final class SystemExtras: ObservableObject {
     private var item: NSStatusItem?
     private var smc: XSMC?
     private var triedSMC = false
-    private var baseline: (UInt64, UInt64)?
-    private var last: (UInt64, UInt64, TimeInterval)?
     private var diskAlerted = false, memAlerted = false, thermalAlerted = false
     private var thermalObserver: NSObjectProtocol?
     private var speedProcess: Process?
     private var speedTask: Task<Void, Never>?
     private var busy = false
     private var cpu: Double?
+    private var samplingChanged: (() -> Void)?
+
+    var needsSystemSamples: Bool {
+        let menu = xBool(XKey.statusBar)
+        return settingsViews > 0 || xBool(XKey.diskAlert) || xBool(XKey.memAlert) ||
+            (menu && (xBool(XKey.showCPU, true) || xBool(XKey.showNet) || xBool(XKey.showMem)))
+    }
 
     private init() {}
 
     // MARK: lifecycle
 
-    func start() {
+    func start(samplingChanged: @escaping () -> Void) {
         guard !running else { return }
         running = true
+        self.samplingChanged = samplingChanged
         thermalObserver = NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.running, self.settingsViews > 0 || xBool(XKey.thermalAlert) else { return }
@@ -241,7 +226,11 @@ final class SystemExtras: ObservableObject {
         cancelSpeedTest(); speedProcess = nil; speedTask = nil
         speedTestRunning = false
         if let item { NSStatusBar.system.removeStatusItem(item) }
-        item = nil; smc = nil; triedSMC = false; last = nil; baseline = nil; cpu = nil
+        item = nil; smc = nil; triedSMC = false; cpu = nil
+        samplingChanged = nil
+        snapshot = SystemExtrasSnapshot()
+        speedTest = nil
+        speedTestError = nil
         diskAlerted = false; memAlerted = false; thermalAlerted = false
         for id in ["extras.disk", "extras.mem", "extras.thermal"] { LiveActivityCenter.shared.remove(id) }
     }
@@ -254,11 +243,7 @@ final class SystemExtras: ObservableObject {
         let menu = xBool(XKey.statusBar)
         let wantSensors = visible && xBool(XKey.sensors)
         let wantGPU = visible || (menu && xBool(XKey.showGPU))
-        let wantNet = visible || (menu && xBool(XKey.showNet))
-        let wantDisk = visible || xBool(XKey.diskAlert)
-        let wantPressure = visible || xBool(XKey.memAlert) || (menu && xBool(XKey.showMem))
-        guard wantGPU || wantNet || wantDisk || wantPressure || wantSensors else { return }
-        if !wantNet { last = nil }
+        guard wantGPU || visible else { return }
         if !wantSensors { smc = nil; triedSMC = false }
         let openSensor = wantSensors && !triedSMC
         if wantSensors { triedSMC = true }
@@ -269,43 +254,24 @@ final class SystemExtras: ObservableObject {
             let smc = openSensor ? XSMC() : sensor
             let gpu = wantGPU ? XReader.gpuLoad() : nil
             let ip = visible ? XReader.localIP() : nil
-            let net = wantNet ? XReader.netBytes() : nil
-            let disk = wantDisk ? XReader.diskFreePercent() : nil
-            let pressure = wantPressure ? XReader.memoryPressure() : 1
             let fans = smc?.fans() ?? []
             let temps = smc?.temps() ?? []
             await MainActor.run { [weak self] in
                 guard let self, self.generation == generation else { return }
                 self.busy = false
                 guard self.running, self.timer != nil else { return }
-                self.smc = smc
-                self.apply(gpu: gpu, ip: ip, net: net, disk: disk, pressure: pressure, fans: fans, temps: temps)
+                let keepSensors = wantSensors && self.settingsViews > 0 && xBool(XKey.sensors)
+                self.smc = keepSensors ? smc : nil
+                self.triedSMC = keepSensors
+                var next = self.snapshot
+                next.gpuLoad = gpu
+                next.localIP = self.settingsViews > 0 ? ip : nil
+                next.fans = keepSensors ? fans : []
+                next.temps = keepSensors ? temps : []
+                self.snapshot = next
+                self.updateStatusItem(next)
             }
         }
-    }
-
-    private func apply(gpu: Double?, ip: String?, net: (UInt64, UInt64)?, disk: Double?, pressure: Int, fans: [Int], temps: [(String, Double)]) {
-        var s = SystemExtrasSnapshot()
-        s.gpuLoad = gpu; s.localIP = ip; s.diskFreePercent = disk
-        s.memoryPressure = pressure; s.thermal = ProcessInfo.processInfo.thermalState
-        s.fans = fans; s.temps = temps
-        if let net {
-            let base = baseline ?? net
-            s.sessionDown = net.0 >= base.0 ? net.0 - base.0 : 0
-            s.sessionUp = net.1 >= base.1 ? net.1 - base.1 : 0
-            let now = ProcessInfo.processInfo.systemUptime
-            if let l = last {
-                let dt = now - l.2
-                if dt > 0.2, net.0 >= l.0, net.1 >= l.1 {
-                    s.downRate = Double(net.0 - l.0) / dt
-                    s.upRate = Double(net.1 - l.1) / dt
-                }
-            }
-            last = (net.0, net.1, now)
-        }
-        snapshot = s
-        updateStatusItem(s)
-        checkAlerts(s)
     }
 
     // MARK: status bar (opt-in)
@@ -323,16 +289,28 @@ final class SystemExtras: ObservableObject {
         var parts: [String] = []
         if xBool(XKey.showCPU, true), let cpu { parts.append("CPU \(Int(cpu * 100))%") }
         if xBool(XKey.showGPU), let g = s.gpuLoad { parts.append("GPU \(Int(g))%") }
-        if xBool(XKey.showMem), s.memoryPressure > 1 { parts.append(s.memoryPressure >= 4 ? "MEM !!" : "MEM !") }
-        if xBool(XKey.showNet) { parts.append("↓\(Self.rate(s.downRate)) ↑\(Self.rate(s.upRate))") }
+        if xBool(XKey.showMem), let pressure = s.memoryPressure, pressure != "Normal" {
+            parts.append(pressure == "Critical" ? "MEM !!" : "MEM !")
+        }
+        if xBool(XKey.showNet), let network = s.network {
+            parts.append("↓\(Self.rate(network.download)) ↑\(Self.rate(network.upload))")
+        }
         let title = parts.isEmpty ? "—" : parts.joined(separator: "  ")
         if item?.button?.title != title { item?.button?.title = title }
     }
 
-    func updateSystemSample(cpu value: Double?, networkBaseline: (UInt64, UInt64)?) {
-        baseline = networkBaseline
-        cpu = value
-        if item != nil, xBool(XKey.showCPU, true) { updateStatusItem(snapshot) }
+    func updateSystemSample(_ sample: SystemSample, sessionNetwork: (received: UInt64, sent: UInt64)) {
+        var next = snapshot
+        next.network = sample.network
+        next.sessionDown = sessionNetwork.received
+        next.sessionUp = sessionNetwork.sent
+        next.diskFreePercent = sample.disk.map { (1 - $0.fraction) * 100 }
+        next.memoryPressure = sample.memory?.pressure
+        next.thermal = ProcessInfo.processInfo.thermalState
+        cpu = sample.cpu
+        snapshot = next
+        updateStatusItem(next)
+        checkAlerts(next)
     }
 
     // MARK: alerts
@@ -345,11 +323,11 @@ final class SystemExtras: ObservableObject {
                 flash("extras.disk", "internaldrive", "Disk low", String(format: "%.0f%% free", free), color: .orange)
             } else if free >= threshold + 2 { diskAlerted = false }
         }
-        if xBool(XKey.memAlert) {
-            if s.memoryPressure >= 2 && !memAlerted {
+        if xBool(XKey.memAlert), let pressure = s.memoryPressure {
+            if pressure != "Normal" && !memAlerted {
                 memAlerted = true
-                flash("extras.mem", "memorychip", "Memory pressure", s.memoryPressure >= 4 ? "Critical" : "High", color: s.memoryPressure >= 4 ? .red : .orange)
-            } else if s.memoryPressure < 2 { memAlerted = false }
+                flash("extras.mem", "memorychip", "Memory pressure", pressure, color: pressure == "Critical" ? .red : .orange)
+            } else if pressure == "Normal" { memAlerted = false }
         }
         if xBool(XKey.thermalAlert) {
             let hot = s.thermal == .serious || s.thermal == .critical
@@ -376,10 +354,8 @@ final class SystemExtras: ObservableObject {
     func runSpeedTest() {
         guard running, !speedTestRunning else { return }
         let path = "/usr/bin/networkQuality"
-        guard FileManager.default.isExecutableFile(atPath: path) else {
-            speedTestError = "networkQuality needs macOS 12 or later."; return
-        }
         speedTestRunning = true; speedTestError = nil
+        speedTest = nil
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: path)
         proc.arguments = ["-c"]
@@ -395,14 +371,14 @@ final class SystemExtras: ObservableObject {
                 if Task.isCancelled && proc.isRunning { proc.terminate() }
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()
-                if let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                if proc.terminationStatus == 0, let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                    let d = (j["dl_throughput"] as? NSNumber)?.doubleValue, let u = (j["ul_throughput"] as? NSNumber)?.doubleValue {
                     result = SpeedTestResult(down: d, up: u, responsiveness: (j["responsiveness"] as? NSNumber)?.intValue)
                 } else { err = "Speed test failed. Check your connection." }
             } catch {
-                err = "Could not start speed test."
+                err = "Could not start Apple’s networkQuality tool: \(error.localizedDescription)"
             }
-            if Task.isCancelled { result = nil; err = nil }
+            if Task.isCancelled { result = nil; err = "Speed test canceled." }
             await MainActor.run { [weak self, result, err] in
                 guard let self, self.speedProcess === proc else { return }
                 self.speedProcess = nil; self.speedTask = nil; self.speedTestRunning = false
@@ -425,6 +401,7 @@ final class SystemExtras: ObservableObject {
         [
             QuickAction(id: "system.extras.speedtest", title: "Run Network Speed Test", symbol: "speedometer",
                         keywords: ["speed", "network", "bandwidth", "networkquality"]) { [weak self] in
+                SettingsWindow.show(module: "system")
                 self?.runSpeedTest()
             },
             QuickAction(id: "system.extras.statusbar", title: "Status Bar Readings", symbol: "gauge.with.dots.needle.33percent",
@@ -444,8 +421,7 @@ final class SystemExtras: ObservableObject {
     func refreshNow() {
         guard running else { return }
         let menu = xBool(XKey.statusBar)
-        let wantSampling = settingsViews > 0 || xBool(XKey.diskAlert) || xBool(XKey.memAlert) ||
-            (menu && (xBool(XKey.showGPU) || xBool(XKey.showNet) || xBool(XKey.showMem)))
+        let wantSampling = settingsViews > 0 || (menu && xBool(XKey.showGPU))
         if wantSampling {
             if timer == nil {
                 let t = Timer(timeInterval: 3, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
@@ -457,12 +433,15 @@ final class SystemExtras: ObservableObject {
         } else {
             timer?.invalidate()
             timer = nil
-            last = nil
             smc = nil
             triedSMC = false
             generation += 1
             busy = false
         }
+        samplingChanged?()
+        if !xBool(XKey.diskAlert) { diskAlerted = false; LiveActivityCenter.shared.remove("extras.disk") }
+        if !xBool(XKey.memAlert) { memAlerted = false; LiveActivityCenter.shared.remove("extras.mem") }
+        if !xBool(XKey.thermalAlert) { thermalAlerted = false; LiveActivityCenter.shared.remove("extras.thermal") }
         updateStatusItem(snapshot)
         if xBool(XKey.thermalAlert) {
             snapshot.thermal = ProcessInfo.processInfo.thermalState
@@ -480,7 +459,7 @@ final class SystemExtras: ObservableObject {
     }
 
     nonisolated static func size(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .binary)
     }
 }
 
@@ -515,11 +494,13 @@ private struct SystemExtrasSettings: View {
         }
         Section("Now") {
             row("GPU load", s.gpuLoad.map { String(format: "%.0f%%", $0) } ?? "Not available")
-            row("Local IP", s.localIP ?? "Offline")
-            row("Network", "↓ \(SystemExtras.rate(s.downRate))/s   ↑ \(SystemExtras.rate(s.upRate))/s")
+            row("Local IPv4", s.localIP ?? "Not available")
+            row("Network", s.network.map { "↓ \(SystemExtras.rate($0.download))/s   ↑ \(SystemExtras.rate($0.upload))/s" } ?? "Not available")
             row("Session total", "↓ \(SystemExtras.size(s.sessionDown))   ↑ \(SystemExtras.size(s.sessionUp))")
+            Text("Session totals use physical interface counters. Traffic during unmonitored periods may be undercounted.")
+                .font(.caption).foregroundStyle(.secondary)
             row("Thermal state", thermalText(s.thermal))
-            row("Memory pressure", s.memoryPressure >= 4 ? "Critical" : s.memoryPressure >= 2 ? "Warning" : "Normal")
+            row("Memory pressure", s.memoryPressure ?? "Not available")
             row("Disk free", s.diskFreePercent.map { String(format: "%.0f%%", $0) } ?? "—")
         }
         Section("Sensors") {

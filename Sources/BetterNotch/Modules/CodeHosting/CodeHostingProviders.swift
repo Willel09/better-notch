@@ -10,9 +10,12 @@ enum CHAPI {
         return f
     }()
     private static let isoPlain = ISO8601DateFormatter()
+    private static let dateLock = NSLock()
 
     static func date(_ s: Any?) -> Date? {
         guard var s = s as? String else { return nil }
+        dateLock.lock()
+        defer { dateLock.unlock() }
         if let d = iso.date(from: s) ?? isoPlain.date(from: s) { return d }
         // Jira: 2024-05-01T10:20:30.000+0200 (no colon in the offset)
         if s.count > 5, let r = s.range(of: #"[+-]\d{4}$"#, options: .regularExpression) {
@@ -31,10 +34,12 @@ enum CHAPI {
         c.urlCache = nil
         c.urlCredentialStorage = nil
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.timeoutIntervalForResource = 30
         return URLSession(configuration: c, delegate: CHNoRedirect(), delegateQueue: nil)
     }()
 
     static func request(_ url: URL, method: String = "GET", headers: [String: String], body: Any? = nil) async throws -> (Any?, Int) {
+        try Task.checkCancellation()
         guard url.scheme?.lowercased() == "https", let h = url.host, CHURL.isValidHost(h), url.user == nil, url.password == nil else {
             throw CHError(message: "Refused to send credentials to a non-https or malformed URL.")
         }
@@ -66,6 +71,7 @@ enum CHAPI {
         case 401: throw CHError(message: "\(who) rejected the credentials (401).")
         case 403: throw CHError(message: "\(who) denied access (403). Check the token scopes.")
         case 404: throw CHError(message: "\(who): not found (404). Check the URL or repository names.")
+        case 429: throw CHError(message: "\(who) rate limited this request. Try again later.")
         default: throw CHError(message: "\(who) error (\(code)).")
         }
     }
@@ -88,11 +94,11 @@ enum CHAPI {
                                                  headers: ["Authorization": "bearer \(token)"], body: ["query": query, "variables": ["q": q]])
             try check(code, "GitHub")
             guard let o = json as? [String: Any] else { throw CHError(message: "GitHub sent an unexpected reply.") }
-            if let errs = o["errors"] as? [[String: Any]], let m = errs.first?["message"] as? String, o["data"] == nil {
-                throw CHError(message: "GitHub: \(m.prefix(200))")
+            guard let search = (o["data"] as? [String: Any])?["search"] as? [String: Any],
+                  let nodes = search["nodes"] as? [Any] else {
+                throw CHError(message: "GitHub couldn't run the search. Check token permissions and try again.")
             }
-            let nodes = ((o["data"] as? [String: Any])?["search"] as? [String: Any])?["nodes"] as? [[String: Any]] ?? []
-            for n in nodes {
+            for case let n as [String: Any] in nodes {
                 guard let id = n["id"] as? String, !seen.contains(id), let u = CHURL.link(n["url"]) else { continue }
                 seen.insert(id)
                 let repo = (n["repository"] as? [String: Any])?["nameWithOwner"] as? String ?? ""
@@ -127,7 +133,8 @@ enum CHAPI {
             guard let url = CHURL.endpoint(base, "/api/v4/merge_requests", query) else { continue }
             let (json, code) = try await request(url, headers: headers)
             try check(code, "GitLab")
-            for mr in json as? [[String: Any]] ?? [] {
+            guard let requests = json as? [[String: Any]] else { throw CHError(message: "GitLab sent an unexpected reply.") }
+            for mr in requests {
                 guard let gid = mr["id"] as? Int, !seen.contains(gid), let iid = mr["iid"] as? Int, let web = CHURL.link(mr["web_url"]) else { continue }
                 seen.insert(gid)
                 let full = (mr["references"] as? [String: Any])?["full"] as? String ?? ""
@@ -149,6 +156,7 @@ enum CHAPI {
         }
         // Pipeline state needs one call per merge request; bounded, numeric ids only.
         for i in out.indices.prefix(15) {
+            try Task.checkCancellation()
             guard let n = numbers[out[i].id],
                   let url = CHURL.endpoint(base, "/api/v4/projects/\(n.project)/merge_requests/\(n.iid)") else { continue }
             if let res = try? await request(url, headers: headers), res.1 == 200,
@@ -177,6 +185,12 @@ enum CHAPI {
             throw CHError(message: "Bitbucket: add your username or Atlassian email in Settings.")
         }
         guard let api = CHURL.bitbucketAPI, let userURL = CHURL.endpoint(api, "/2.0/user") else { throw CHError(message: "Bitbucket URL error.") }
+        guard cfg.includeMine || !cfg.bitbucketRepos.isEmpty else {
+            throw CHError(message: "Bitbucket: add repositories to watch in Settings.")
+        }
+        guard cfg.bitbucketRepos.allSatisfy(CHURL.isRepo) else {
+            throw CHError(message: "Bitbucket: enter watched repositories as workspace/repo.")
+        }
         let headers = ["Authorization": basic(cfg.bitbucketUser, secret)]
         let (u, uc) = try await request(userURL, headers: headers)
         try check(uc, "Bitbucket")
@@ -210,37 +224,41 @@ enum CHAPI {
             }
         }
 
-        var skipped: [String] = []
-        for repo in cfg.bitbucketRepos {
+        for repo in Set(cfg.bitbucketRepos).sorted() {
             guard let path = repoPath(repo),
                   let url = CHURL.endpoint(api, path + "/pullrequests", [
                       URLQueryItem(name: "q", value: "state=\"OPEN\" AND reviewers.uuid=\"\(uuid)\""),
                       URLQueryItem(name: "pagelen", value: "30"),
                       URLQueryItem(name: "fields", value: "+values.participants")]) else {
-                skipped.append(String(repo.prefix(60)))
                 continue
             }
             let (json, code) = try await request(url, headers: headers)
             try check(code, "Bitbucket (\(repo))")
-            add((json as? [String: Any])?["values"] as? [[String: Any]] ?? [], mine: false)
+            guard let values = (json as? [String: Any])?["values"] as? [[String: Any]] else {
+                throw CHError(message: "Bitbucket sent an unexpected reply.")
+            }
+            add(values, mine: false)
         }
         if cfg.includeMine, let enc = CHURL.segment(uuid),
            let url = CHURL.endpoint(api, "/2.0/pullrequests/\(enc)", [URLQueryItem(name: "state", value: "OPEN"), URLQueryItem(name: "pagelen", value: "30")]) {
             let (json, code) = try await request(url, headers: headers)
             try check(code, "Bitbucket")
-            add((json as? [String: Any])?["values"] as? [[String: Any]] ?? [], mine: true)
+            guard let values = (json as? [String: Any])?["values"] as? [[String: Any]] else {
+                throw CHError(message: "Bitbucket sent an unexpected reply.")
+            }
+            add(values, mine: true)
         }
         // Build status of the head commit, bounded.
         for i in out.indices.prefix(15) {
+            try Task.checkCancellation()
             guard let hash = hashes[out[i].id], let path = repoPath(out[i].repo),
                   let url = CHURL.endpoint(api, path + "/commit/\(hash)/statuses", [URLQueryItem(name: "pagelen", value: "20")]) else { continue }
             if let res = try? await request(url, headers: headers), res.1 == 200 {
                 let states = ((res.0 as? [String: Any])?["values"] as? [[String: Any]] ?? []).compactMap { $0["state"] as? String }
-                out[i].ci = states.isEmpty ? "" : states.contains("FAILED") ? "FAILURE" : states.contains("INPROGRESS") ? "PENDING" : "SUCCESS"
+                if states.contains("FAILED") { out[i].ci = "FAILURE" }
+                else if states.contains("INPROGRESS") { out[i].ci = "PENDING" }
+                else if !states.isEmpty && states.allSatisfy({ $0 == "SUCCESSFUL" }) { out[i].ci = "SUCCESS" }
             }
-        }
-        if !skipped.isEmpty && out.isEmpty {
-            throw CHError(message: "Bitbucket: ignored malformed repositories (use workspace/repo): \(skipped.prefix(3).joined(separator: ", "))")
         }
         return out
     }
@@ -265,11 +283,11 @@ enum CHAPI {
                                    "fields": ["summary", "status", "priority", "issuetype", "assignee", "reporter", "created", "updated"]]
         guard let url = CHURL.endpoint(base, "/rest/api/3/search/jql") else { throw CHError(message: "Invalid Jira site.") }
         let (json, code) = try await request(url, method: "POST", headers: headers, body: body)
-        if code == 400, let msgs = (json as? [String: Any])?["errorMessages"] as? [String], let m = msgs.first {
-            throw CHError(message: "Jira: \(m.prefix(200))")
-        }
+        if code == 400 { throw CHError(message: "Jira rejected the search. Check the JQL in Settings.") }
         try check(code, "Jira")
-        let issues = (json as? [String: Any])?["issues"] as? [[String: Any]] ?? []
+        guard let issues = (json as? [String: Any])?["issues"] as? [[String: Any]] else {
+            throw CHError(message: "Jira sent an unexpected search reply.")
+        }
         return issues.compactMap { i in
             guard let key = i["key"] as? String, let seg = try? jiraKey(key), let f = i["fields"] as? [String: Any],
                   let link = CHURL.endpoint(base, "/browse/\(seg)") else { return nil }
@@ -293,7 +311,10 @@ enum CHAPI {
         guard let url = CHURL.endpoint(base, "/rest/api/3/issue/\(k)/transitions") else { throw CHError(message: "Invalid Jira site.") }
         let (json, code) = try await request(url, headers: ["Authorization": basic(cfg.jiraEmail, token)])
         try check(code, "Jira")
-        return ((json as? [String: Any])?["transitions"] as? [[String: Any]] ?? []).compactMap {
+        guard let transitions = (json as? [String: Any])?["transitions"] as? [[String: Any]] else {
+            throw CHError(message: "Jira sent an unexpected transitions reply.")
+        }
+        return transitions.compactMap {
             guard let id = $0["id"] as? String, CHURL.matches(id, #"^[0-9]{1,12}$"#), let name = $0["name"] as? String else { return nil }
             return JiraTransition(id: id, name: name, to: ($0["to"] as? [String: Any])?["name"] as? String ?? name)
         }
@@ -317,7 +338,9 @@ enum CHAPI {
               let link = CHURL.endpoint(base, "/browse/\(k)") else { throw CHError(message: "Invalid Jira site.") }
         let (json, code) = try await request(url, headers: ["Authorization": basic(cfg.jiraEmail, token)])
         try check(code, "Jira")
-        let f = (json as? [String: Any])?["fields"] as? [String: Any] ?? [:]
+        guard let f = (json as? [String: Any])?["fields"] as? [String: Any] else {
+            throw CHError(message: "Jira sent an unexpected issue reply.")
+        }
         return JiraDetail(key: key, summary: f["summary"] as? String ?? "",
                           description: adfText(f["description"]).trimmingCharacters(in: .whitespacesAndNewlines),
                           status: (f["status"] as? [String: Any])?["name"] as? String ?? "",

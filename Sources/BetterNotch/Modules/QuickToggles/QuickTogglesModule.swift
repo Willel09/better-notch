@@ -90,8 +90,8 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     let category = ModuleCategory.utilities
     let summary = "Dark mode, hide desktop icons, keep awake, lock screen, empty Trash and more."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 170
-    let permissions: [PermissionKind] = [.automation]
+    let preferredHeight: CGFloat = 150
+    let permissions: [PermissionKind] = [.automation, .accessibility]
 
     /// Full tile order (every kind appears once).
     @Published private(set) var order: [QuickToggleKind]
@@ -104,6 +104,8 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     @Published private(set) var awakeEnds: Date?
     @Published private(set) var sleepOn = false
     @Published private(set) var sleepEnds: Date?
+    @Published fileprivate private(set) var commandRunning = false
+    @Published fileprivate private(set) var message = ""
 
     private static let orderKey = prefKey("toggles", "order")
     private static let hiddenKey = prefKey("toggles", "hidden")
@@ -116,7 +118,15 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     private var awakeWork: DispatchWorkItem?
     private var sleepWork: DispatchWorkItem?
     private var themeObserver: NSObjectProtocol?
-    let palette = FavoritePanel()
+    private var activationObserver: NSObjectProtocol?
+    private let commandQueue = DispatchQueue(label: "BetterNotch.quickToggles", qos: .userInitiated)
+    private var session: UUID?
+    private var refreshing = false
+    private var refreshPending = false
+    private var commandWork: DispatchWorkItem?
+    private weak var confirmation: NSAlert?
+    lazy var palette = FavoritePanel(module: self)
+    let wallpaper = WallpaperPicker()
     let rules = AwakeRules()
 
     init() {
@@ -140,21 +150,39 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     // MARK: lifecycle
 
     func start() {
+        guard session == nil else { return }
+        session = UUID()
         rules.start()
-        palette.bind()
+        palette.start()
         refresh()
         themeObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
     }
 
     func stop() {
+        session = nil
+        commandWork?.cancel()
+        commandWork = nil
+        commandRunning = false
+        refreshing = false
+        refreshPending = false
+        message = ""
+        if let confirmation, NSApp.modalWindow === confirmation.window { NSApp.abortModal() }
         rules.stop()
         palette.stop()
+        wallpaper.stop()
         if let o = themeObserver { DistributedNotificationCenter.default().removeObserver(o) }
         themeObserver = nil
+        if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
+        activationObserver = nil
         stopAwake()
         stopSleepTimer()
         LiveActivityCenter.shared.remove(Self.finderLiveID)
@@ -164,19 +192,27 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
 
     /// Reads system state off the main thread and publishes the result.
     func refresh() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let style = Shell.run("/usr/bin/defaults", ["read", "-g", "AppleInterfaceStyle"]).out
-            let desktop = Shell.run("/usr/bin/defaults", ["read", "com.apple.finder", "CreateDesktop"]).out.lowercased()
-            let files = Shell.run("/usr/bin/defaults", ["read", "com.apple.finder", "AppleShowAllFiles"]).out.lowercased()
+        guard let session else { return }
+        darkOn = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        guard !refreshing else { refreshPending = true; return }
+        refreshing = true
+        commandQueue.async { [weak self] in
+            let desktop = Self.finderPreference("CreateDesktop", defaultValue: true)
+            let files = Self.finderPreference("AppleShowAllFiles", defaultValue: false)
             DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    self?.darkOn = style == "Dark"
-                    // CreateDesktop is unset by default, which means icons are shown.
-                    self?.desktopIconsHidden = ["0", "false", "no"].contains(desktop)
-                    self?.hiddenFilesShown = ["1", "true", "yes"].contains(files)
-                }
+                guard let self, self.session == session else { return }
+                self.refreshing = false
+                self.desktopIconsHidden = !desktop
+                self.hiddenFilesShown = files
+                if self.refreshPending { self.refreshPending = false; self.refresh() }
             }
         }
+    }
+
+    nonisolated private static func finderPreference(_ key: String, defaultValue: Bool) -> Bool {
+        let value = Shell.run("/usr/bin/defaults", ["read", "com.apple.finder", key])
+        guard value.status == 0 else { return defaultValue }
+        return ["1", "true", "yes"].contains(value.out.lowercased())
     }
 
     func isOn(_ k: QuickToggleKind) -> Bool {
@@ -205,34 +241,46 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     // MARK: actions
 
     func run(_ k: QuickToggleKind) {
+        guard session != nil, confirmation == nil else { return }
+        message = ""
         switch k {
         case .darkMode:
-            osascript(#"tell application "System Events" to tell appearance preferences to set dark mode to not dark mode"#)
+            execute(failure: "Could not change Dark Mode. Check System Events access in Automation settings.") {
+                Shell.run("/usr/bin/osascript", ["-e", #"tell application "System Events" to tell appearance preferences to set dark mode to not dark mode"#]).status == 0
+            }
         case .hideDesktopIcons:
-            setFinderDefault("CreateDesktop", value: desktopIconsHidden ? "true" : "false")
+            toggleFinderDefault("CreateDesktop", defaultValue: true)
         case .showHiddenFiles:
-            setFinderDefault("AppleShowAllFiles", value: hiddenFilesShown ? "false" : "true")
+            toggleFinderDefault("AppleShowAllFiles", defaultValue: false)
         case .keepAwake:
             if awakeOn { stopAwake() } else { startAwake(minutes: awakeDefaultMinutes) }
         case .sleepTimer:
             if sleepOn { stopSleepTimer() } else { startSleepTimer(minutes: sleepDefaultMinutes) }
         case .lockScreen:
-            let cgSession = "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession"
-            if FileManager.default.fileExists(atPath: cgSession) {
-                Shell.async(cgSession, ["-suspend"]) { _, _ in }
-            } else {
-                Shell.async("/usr/bin/pmset", ["displaysleepnow"]) { _, _ in }
+            guard Permissions.isGranted(.accessibility) else {
+                report("Allow Accessibility access to send the Lock Screen shortcut.")
+                return
+            }
+            execute(failure: "Could not send the Lock Screen shortcut. Check Automation and Accessibility settings.") {
+                Shell.run("/usr/bin/osascript", ["-e", #"tell application "System Events" to key code 12 using {control down, command down}"#]).status == 0
             }
         case .screensaver:
-            Shell.async("/usr/bin/open", ["-a", "ScreenSaverEngine"]) { _, _ in }
+            execute(failure: "Could not start the screen saver.") {
+                Shell.run("/usr/bin/open", ["-a", "ScreenSaverEngine"]).status == 0
+            }
         case .emptyTrash:
-            confirmEmptyTrash()
+            guard !commandRunning,
+                  confirm("Empty the Trash?", details: "Items in the Trash will be deleted permanently.", button: "Empty Trash") else { return }
+            scriptFinder("empty the trash", failure: "Could not empty the Trash.")
         case .ejectAll:
-            scriptFinder("eject (every disk whose ejectable is true)")
+            guard !commandRunning,
+                  confirm("Eject all ejectable disks?", details: "Save any work on external disks and mounted disk images first.", button: "Eject Disks") else { return }
+            scriptFinder("eject (every disk whose ejectable is true)", failure: "Could not eject every disk. A disk may still be in use.")
         }
     }
 
     func startAwake(minutes: Int, remember: Bool = false) {
+        guard session != nil, QuickToggleDuration.awake.contains(where: { $0.minutes == minutes }) else { return }
         stopAwake()
         if remember { UserDefaults.standard.set(minutes, forKey: Self.awakeKey) }
         var assertion: IOPMAssertionID = 0
@@ -243,7 +291,7 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
             reason,
             &assertion
         )
-        guard result == kIOReturnSuccess else { return }
+        guard result == kIOReturnSuccess else { report("macOS could not start Keep Awake."); return }
         awakeAssertion = assertion
         awakeOn = true
 
@@ -282,6 +330,7 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     }
 
     func startSleepTimer(minutes: Int, remember: Bool = false) {
+        guard session != nil, QuickToggleDuration.sleep.contains(where: { $0.minutes == minutes }) else { return }
         stopSleepTimer()
         if remember { UserDefaults.standard.set(minutes, forKey: Self.sleepKey) }
         let seconds = Double(minutes) * 60
@@ -303,25 +352,44 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
 
     private func sleepNow() {
         stopSleepTimer()
-        Shell.async("/usr/bin/pmset", ["sleepnow"]) { _, _ in }
-    }
-
-    private func setFinderDefault(_ key: String, value: String) {
-        // Finder reads these keys at launch, so it has to restart to apply them.
-        Shell.async("/bin/sh", ["-c", "/usr/bin/defaults write com.apple.finder \(key) -bool \(value) && /usr/bin/killall Finder"]) { [weak self] _, _ in
-            self?.refresh()
+        guard let token = session else { return }
+        Shell.async("/usr/bin/pmset", ["sleepnow"]) { [weak self] _, status in
+            guard let self, self.session == token, status != 0 else { return }
+            self.report("macOS rejected the scheduled sleep request.")
         }
     }
 
-    private func osascript(_ source: String) {
-        Shell.async("/usr/bin/osascript", ["-e", source]) { [weak self] _, _ in
-            self?.refresh()
+    private func toggleFinderDefault(_ key: String, defaultValue: Bool) {
+        guard !commandRunning,
+              confirm("Change Finder visibility?", details: "Finder must restart to apply this setting. Wait for any Finder file operations to finish first.", button: "Apply and Restart Finder") else { return }
+        execute(failure: "Could not apply the Finder setting. If the preference changed, relaunch Finder to apply it.") {
+            let value = Self.finderPreference(key, defaultValue: defaultValue) ? "false" : "true"
+            guard Shell.run("/usr/bin/defaults", ["write", "com.apple.finder", key, "-bool", value]).status == 0 else { return false }
+            if Shell.run("/usr/bin/killall", ["Finder"]).status == 0 { return true }
+            return Shell.run("/usr/bin/open", ["-a", "Finder"]).status == 0
         }
     }
 
-    private func scriptFinder(_ command: String) {
+    private func execute(failure: String, operation: @escaping @Sendable () -> Bool) {
+        guard let token = session, !commandRunning else { return }
+        commandRunning = true
+        let work = DispatchWorkItem { [weak self] in
+            let success = operation()
+            DispatchQueue.main.async {
+                guard let self, self.session == token else { return }
+                self.commandRunning = false
+                self.commandWork = nil
+                if !success { self.report(failure) }
+                self.refresh()
+            }
+        }
+        commandWork = work
+        commandQueue.async(execute: work)
+    }
+
+    private func scriptFinder(_ command: String, failure: String) {
         guard AppleScript.isRunning("com.apple.finder") else {
-            flashFinderUnavailable()
+            report("Finder is not running.")
             return
         }
         let source = """
@@ -331,39 +399,42 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
             return "Finder is not running"
         end if
         """
-        Shell.async("/usr/bin/osascript", ["-e", source]) { [weak self] output, _ in
-            guard let self, ModuleRegistry.shared.isEnabled(self.id) else { return }
-            if output == "Finder is not running" { self.flashFinderUnavailable() }
-            self.refresh()
+        execute(failure: "\(failure) Check Finder access in Automation settings.") {
+            let result = Shell.run("/usr/bin/osascript", ["-e", source])
+            return result.status == 0 && result.out != "Finder is not running"
         }
     }
 
-    private func flashFinderUnavailable() {
+    private func report(_ message: String) {
+        self.message = message
         LiveActivityCenter.shared.flash(LiveActivity(
             id: Self.finderLiveID,
             leading: AnyView(Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)),
             trailing: AnyView(EmptyView()),
-            below: AnyView(Text("Finder is not running").font(.system(size: 11)).foregroundStyle(.white))
+            below: AnyView(Text(message).font(.system(size: 11)).lineLimit(1).help(message).foregroundStyle(.white))
         ))
     }
 
-    private func confirmEmptyTrash() {
+    private func confirm(_ title: String, details: String, button: String) -> Bool {
+        let token = session
         let alert = NSAlert()
-        alert.messageText = "Empty the Trash?"
-        alert.informativeText = "Items in the Trash will be deleted permanently."
+        alert.messageText = title
+        alert.informativeText = details
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Empty Trash")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: button).keyEquivalent = ""
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        scriptFinder("empty the trash")
+        confirmation = alert
+        defer { confirmation = nil }
+        return alert.runModal() == .alertFirstButtonReturn && session == token
     }
 
     // MARK: Command Bar / menu bar
 
     func quickActions() -> [QuickAction] {
-        [QuickAction(id: "toggles.wallpaper", title: "Choose Wallpaper…", symbol: "photo.on.rectangle") {
-            WallpaperPicker.choose()
+        [QuickAction(id: "toggles.wallpaper", title: "Choose Wallpaper…", symbol: "photo.on.rectangle") { [weak self] in
+            guard let self, self.session != nil else { return }
+            self.wallpaper.choose()
         }, QuickAction(id: "toggles.panel", title: "Quick Panel", symbol: "square.grid.3x2") { [weak self] in
             self?.palette.toggle()
         }] + QuickToggleKind.allCases.map { k in
@@ -396,8 +467,9 @@ private struct TileCountdown: View {
     let fallback: String
 
     var body: some View {
-        if let ends, ends > Date() {
-            Text(timerInterval: Date()...ends, countsDown: true).monospacedDigit()
+        let now = Date()
+        if let ends {
+            Text(timerInterval: min(now, ends)...ends, countsDown: true).monospacedDigit()
         } else {
             Text(fallback)
         }
@@ -416,13 +488,19 @@ private struct QuickTogglesNotchView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 5) {
+                if !module.message.isEmpty {
+                    Text(module.message).font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                        .lineLimit(1).help(module.message)
+                }
+                ScrollView(.vertical) {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8)], spacing: 8) {
                     ForEach(module.shown) { k in
                         QuickToggleTile(module: module, kind: k)
                     }
                 }
                 .padding(.vertical, 1)
+                }
             }
         }
     }
@@ -433,9 +511,13 @@ private struct QuickTogglesWidget: View {
 
     var body: some View {
         // The widget shows the first four visible tiles, so reordering in Settings picks the favourites.
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
-            ForEach(Array(module.shown.prefix(4))) { k in
-                QuickToggleTile(module: module, kind: k, compact: true)
+        if module.shown.isEmpty {
+            Text("No tiles shown").font(.system(size: 11)).foregroundStyle(Theme.secondary)
+        } else {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                ForEach(Array(module.shown.prefix(4))) { k in
+                    QuickToggleTile(module: module, kind: k, compact: true)
+                }
             }
         }
     }
@@ -461,15 +543,18 @@ private struct QuickToggleTile: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(kind.title)
                                 .font(.system(size: 11, weight: .semibold))
-                                .lineLimit(1)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.85)
+                                .fixedSize(horizontal: false, vertical: true)
                             if let sub = subtitle {
-                                sub.font(.system(size: 9)).opacity(0.75).lineLimit(1)
+                                sub.font(.system(size: 10)).opacity(0.8).lineLimit(1)
                             }
                         }
                         Spacer(minLength: 0)
                     }
                 }
-                .padding(.horizontal, compact ? 0 : 9)
+                .padding(.leading, compact ? 0 : 9)
+                .padding(.trailing, compact ? 0 : hasDuration ? 34 : 9)
                 .padding(.vertical, compact ? 9 : 7)
                 .frame(maxWidth: .infinity, alignment: compact ? .center : .leading)
                 .help(kind.title)
@@ -485,7 +570,9 @@ private struct QuickToggleTile: View {
             }
             .buttonStyle(.plain)
             .onHover { hover = $0 }
+            .accessibilityLabel(kind.title)
             .accessibilityValue(kind.isStateful ? (on ? "On" : "Off") : "")
+            .disabled(module.commandRunning && kind != .keepAwake && kind != .sleepTimer)
 
             if !compact, kind == .keepAwake {
                 DurationMenu(options: QuickToggleDuration.awake) { minutes in
@@ -499,6 +586,8 @@ private struct QuickToggleTile: View {
             }
         }
     }
+
+    private var hasDuration: Bool { kind == .keepAwake || kind == .sleepTimer }
 
     private var subtitle: AnyView? {
         if kind == .keepAwake, module.awakeOn {
@@ -532,6 +621,7 @@ private struct DurationMenu: View {
         .fixedSize()
         .padding(.trailing, 6)
         .help("Choose duration")
+        .accessibilityLabel("Choose duration")
     }
 }
 
@@ -546,7 +636,7 @@ private struct QuickTogglesSettings: View {
             Section("Wallpaper") {
                 ForEach(NSScreen.screens, id: \.displayID) { screen in
                     LabeledContent(screen.localizedName) {
-                        Button("Choose image…") { WallpaperPicker.choose(screen) }
+                        Button("Choose image…") { module.wallpaper.choose(screen) }
                     }
                 }
             }
@@ -577,6 +667,13 @@ private struct QuickTogglesSettings: View {
                 Picker("Sleep after", selection: $sleepMinutes) {
                     ForEach(QuickToggleDuration.sleep) { Text($0.label).tag($0.minutes) }
                 }
+                Text("Sleep is requested once at the end of the timer. macOS can reject the request.")
+            }
+            Section("Permissions") {
+                Text("Dark Mode and Finder actions may ask to control System Events or Finder. Lock Screen also needs Accessibility access.")
+                    .foregroundStyle(.secondary)
+                Button("Open Automation Settings") { Permissions.request(.automation) }
+                if !Permissions.isGranted(.accessibility) { PermissionNeededView(kind: .accessibility) }
             }
         }
         .formStyle(.grouped)

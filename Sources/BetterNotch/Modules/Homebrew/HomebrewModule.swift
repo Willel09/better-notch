@@ -11,7 +11,8 @@ final class HomebrewModule: NotchModule, ObservableObject {
     let hasNotchTab = true
     let preferredHeight: CGFloat = 230
 
-    @Published private(set) var brewPath: String? = BrewCLI.path
+    @Published private(set) var brewPath: String?
+    @Published private(set) var locating = true
     @Published private(set) var installed: [BrewPackage] = []
     @Published private(set) var outdated: [BrewPackage] = []
     @Published private(set) var results: [BrewPackage] = []
@@ -21,13 +22,21 @@ final class HomebrewModule: NotchModule, ObservableObject {
     /// Commands waiting or running, including the active one.
     @Published private(set) var queued = 0
     @Published private(set) var searching = false
+    @Published private(set) var refreshError: String?
+    @Published private(set) var operationError: String?
+    @Published private(set) var searchError: String?
+    @Published private(set) var mutating = false
 
     private let runner = BrewRunner()
     private let activityID = "homebrew.job"
     private var refreshTimer: Timer?
-    private var refreshInFlight = false
+    @Published private(set) var refreshInFlight = false
     private var searchWork: DispatchWorkItem?
-    private var searchTerm = ""
+    private var searchRequest = UUID()
+    private var searchInFlight = false
+    private var pendingSearch: (term: String, request: UUID)?
+    private var visible = 0
+    private var lastChecked: Date?
     /// Bumped on stop() so callbacks from work that was cancelled are ignored.
     private var generation = 0
 
@@ -35,12 +44,15 @@ final class HomebrewModule: NotchModule, ObservableObject {
 
     func start() {
         guard refreshTimer == nil else { return }
-        refresh()
         let timer = Timer(timeInterval: 30 * 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
+            MainActor.assumeIsolated {
+                guard let self, self.visible > 0 else { return }
+                self.refresh()
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         refreshTimer = timer
+        refresh()
     }
 
     func stop() {
@@ -53,6 +65,11 @@ final class HomebrewModule: NotchModule, ObservableObject {
         refreshInFlight = false
         queued = 0
         searching = false
+        mutating = false
+        searchInFlight = false
+        pendingSearch = nil
+        searchRequest = UUID()
+        results = []
         LiveActivityCenter.shared.remove(activityID)
     }
 
@@ -60,21 +77,43 @@ final class HomebrewModule: NotchModule, ObservableObject {
 
     /// Re-reads installed and outdated packages. Safe to call often: a refresh already queued is not repeated.
     func refresh() {
-        brewPath = BrewCLI.path
-        guard brewPath != nil, !refreshInFlight else { return }
+        guard refreshTimer != nil, !refreshInFlight, !mutating else { return }
         refreshInFlight = true
+        let generation = generation
+        Task { [weak self] in
+            let path = await Task.detached(priority: .utility) { BrewCLI.path }.value
+            guard let self, self.generation == generation else { return }
+            self.brewPath = path
+            self.locating = false
+            guard path != nil else {
+                self.refreshInFlight = false
+                self.hasLoaded = false
+                self.installed = []; self.outdated = []
+                return
+            }
+            self.loadPackages()
+        }
+    }
+
+    func appear() {
+        visible += 1
+        if lastChecked.map({ Date().timeIntervalSince($0) >= 30 * 60 }) ?? true { refresh() }
+    }
+
+    func disappear() { visible = max(0, visible - 1) }
+
+    private func loadPackages() {
         let steps = [
-            BrewRunner.Step(args: ["list", "--formula"]),
-            BrewRunner.Step(args: ["list", "--cask"]),
+            BrewRunner.Step(args: ["list", "--formula", "--full-name"]),
+            BrewRunner.Step(args: ["list", "--cask", "-1"]),
             BrewRunner.Step(args: ["info", "--json=v2", "--installed"]),
             BrewRunner.Step(args: ["outdated", "--json=v2"]),
         ]
         enqueue("Checking installed packages…", steps) { [weak self] outputs in
             guard let self else { return }
-            self.refreshInFlight = false
-            self.hasLoaded = true
             guard outputs.count == steps.count, outputs.allSatisfy({ $0.status == 0 }) else {
-                self.status = self.failureMessage(outputs)
+                self.refreshInFlight = false
+                self.refreshError = self.failureMessage(outputs)
                 return
             }
             let generation = self.generation
@@ -86,11 +125,20 @@ final class HomebrewModule: NotchModule, ObservableObject {
                 let outdated = BrewParse.outdated(outputs[3].text)
                 await MainActor.run { [weak self] in
                     guard let self, self.generation == generation else { return }
+                    self.refreshInFlight = false
+                    guard let installed, let outdated else {
+                        self.refreshError = "Homebrew returned an unreadable package list."
+                        return
+                    }
+                    self.lastChecked = Date()
+                    self.hasLoaded = true
+                    self.refreshError = nil
                     self.installed = installed
                     self.outdated = outdated
                     self.status = outdated.isEmpty
                         ? "Up to date · \(installed.count) packages"
                         : "\(outdated.count) outdated"
+                    self.runSearch()
                 }
             }
         }
@@ -103,12 +151,14 @@ final class HomebrewModule: NotchModule, ObservableObject {
     // MARK: - Changing packages
 
     func install(_ package: BrewPackage) {
-        let args = package.kind == .cask ? ["install", "--cask", package.name] : ["install", package.name]
+        guard BrewParse.isPackageName(package.name) else { return }
+        let args = ["install", "--\(package.kind.rawValue)", "--", package.name]
         perform("Installing \(package.name)…", args, success: "Installed \(package.name)", flashes: true)
     }
 
     func upgrade(_ package: BrewPackage) {
-        let args = package.kind == .cask ? ["upgrade", "--cask", package.name] : ["upgrade", "--formula", package.name]
+        guard BrewParse.isPackageName(package.name) else { return }
+        let args = ["upgrade", "--\(package.kind.rawValue)", "--", package.name]
         perform("Upgrading \(package.name)…", args, success: "Upgraded \(package.name)", flashes: true)
     }
 
@@ -117,17 +167,22 @@ final class HomebrewModule: NotchModule, ObservableObject {
     }
 
     func uninstall(_ package: BrewPackage) {
-        let args = package.kind == .cask ? ["uninstall", "--cask", package.name] : ["uninstall", package.name]
+        guard BrewParse.isPackageName(package.name) else { return }
+        let args = ["uninstall", "--\(package.kind.rawValue)", "--", package.name]
         perform("Removing \(package.name)…", args, success: "Removed \(package.name)", flashes: false)
     }
 
     private func perform(_ label: String, _ args: [String], success: String, flashes: Bool) {
-        guard brewPath != nil else { return }
+        guard brewPath != nil, !mutating, !refreshInFlight else { return }
+        mutating = true
+        operationError = nil
         enqueue(label, [BrewRunner.Step(args: args, echo: true)]) { [weak self] outputs in
             guard let self else { return }
             let ok = !outputs.isEmpty && outputs.allSatisfy { $0.status == 0 }
             let message = ok ? success : self.failureMessage(outputs)
+            self.mutating = false
             self.status = message
+            self.operationError = ok ? nil : message
             if flashes { self.flash(ok: ok, message) }
             self.refresh()
         }
@@ -139,37 +194,53 @@ final class HomebrewModule: NotchModule, ObservableObject {
     func setSearch(_ text: String) {
         searchWork?.cancel()
         let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        searchTerm = term
+        let request = UUID()
+        searchRequest = request
+        results = []
+        pendingSearch = nil
+        searchError = nil
         // A leading dash would be read by brew as an option.
-        guard !term.isEmpty, !term.hasPrefix("-") else {
-            results = []
+        guard !term.isEmpty, !term.hasPrefix("-"), term.utf8.count <= 200 else {
             searching = false
+            if !term.isEmpty { searchError = "Use up to 200 characters and don’t begin with a dash." }
             return
         }
         searching = true
         let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated { self?.runSearch(term) }
+            MainActor.assumeIsolated {
+                guard let self, self.searchRequest == request else { return }
+                self.pendingSearch = (term, request)
+                self.runSearch()
+            }
         }
         searchWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
-    private func runSearch(_ term: String) {
-        guard brewPath != nil else {
-            searching = false
-            return
-        }
-        enqueue("Searching “\(term)”…", [BrewRunner.Step(args: ["search", term])]) { [weak self] outputs in
-            guard let self, self.searchTerm == term else { return }
-            let text = outputs.first?.text ?? ""
+    private func runSearch() {
+        guard brewPath != nil, !searchInFlight, let (term, request) = pendingSearch else { return }
+        pendingSearch = nil
+        searchInFlight = true
+        enqueue("Searching “\(term)”…", [BrewRunner.Step(args: ["search", "--", term])]) { [weak self] outputs in
+            guard let self else { return }
+            let output = outputs.first
             let generation = self.generation
             Task.detached(priority: .utility) {
-                let found = BrewParse.search(text)
+                let found = BrewParse.search(output?.text ?? "")
+                let noMatch = output?.failureDetail?.contains("No formulae or casks found") == true
                 await MainActor.run { [weak self] in
-                    guard let self, self.generation == generation, self.searchTerm == term else { return }
-                    self.results = found
-                    self.searching = false
-                    self.status = found.isEmpty ? "No results for “\(term)”" : "\(found.count) results"
+                    guard let self, self.generation == generation else { return }
+                    self.searchInFlight = false
+                    if self.searchRequest == request {
+                        self.searching = false
+                        if output?.status == 0 || noMatch {
+                            self.results = found
+                            self.status = found.isEmpty ? "No results for “\(term)”" : "\(found.count) results"
+                        } else {
+                            self.searchError = self.failureMessage(outputs)
+                        }
+                    }
+                    self.runSearch()
                 }
             }
         }
@@ -197,7 +268,7 @@ final class HomebrewModule: NotchModule, ObservableObject {
 
     private func failureMessage(_ outputs: [BrewRunner.Output]) -> String {
         let failed = outputs.last { $0.status != 0 }
-        return BrewParse.lastLine(failed?.text ?? "") ?? "Command failed"
+        return failed?.failureDetail ?? "Homebrew command failed."
     }
 
     private func flash(ok: Bool, _ message: String) {

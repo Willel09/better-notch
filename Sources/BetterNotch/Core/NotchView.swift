@@ -15,6 +15,7 @@ struct NotchRootView: View {
     }
 
     private var isOpen: Bool { vm.state != .collapsed }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var island: some View {
         let s = vm.size
@@ -29,9 +30,12 @@ struct NotchRootView: View {
         .frame(width: s.width + top * 2, height: s.height)
         .shadow(color: .black.opacity(isOpen ? 0.45 : 0), radius: 18, y: 8)
         .contentShape(NotchShape(topRadius: top, bottomRadius: bottom))
-        .onTapGesture {
-            if vm.state == .collapsed { vm.expand() }
-        }
+        // Only the collapsed island is one big tap target; when open, taps belong to the content.
+        .gesture(TapGesture().onEnded { if vm.state == .collapsed { vm.expand() } }, including: isOpen ? .subviews : .all)
+        .accessibilityElement(children: isOpen ? .contain : .ignore)
+        .accessibilityLabel(isOpen ? "Better Notch" : "Better Notch, collapsed")
+        .accessibilityAddTraits(isOpen ? [] : .isButton)
+        .accessibilityAction { if vm.state == .collapsed { vm.expand() } }
         .animation(.notchSpring, value: vm.state)
         .animation(.notchSpring, value: vm.selectedTab)
         .animation(.notchSpring, value: vm.activity?.id)
@@ -40,7 +44,7 @@ struct NotchRootView: View {
     @ViewBuilder private var content: some View {
         switch vm.state {
         case .collapsed: CollapsedView(vm: vm)
-        case .expanded: ExpandedView(vm: vm).transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+        case .expanded: ExpandedView(vm: vm).transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
         case .dropping: DropView(vm: vm).transition(.opacity)
         case .overlay:
             VStack(spacing: 0) {
@@ -96,40 +100,66 @@ struct ExpandedView: View {
         }
     }
 
+    private static let controlSize: CGFloat = 22
+    private static let controlSpacing: CGFloat = 4
+
     private var header: some View {
-        // Tabs fill the space left of the camera housing first, then continue right of it.
+        // Tabs fill the space left of the camera housing first, then continue right of it;
+        // whatever does not fit goes into the "…" menu.
+        let tabWidth: CGFloat = AppSettings.shared.compactTabs ? 22 : 26
+        let pitch = tabWidth + 2
         let side = (vm.expandedSize.width - vm.notchSize.width - 8) / 2 - 12
-        let perSide = max(1, Int(side / 28))
+        let controls = CGFloat(vm.currentModule == nil ? 2 : 3) * (Self.controlSize + Self.controlSpacing)
         let tabs = vm.tabs
-        let left = Array(tabs.prefix(perSide))
-        let right = Array(tabs.dropFirst(perSide).prefix(max(0, perSide - 2)))
-        let overflow = Array(tabs.dropFirst(perSide + right.count))
+        let split = TabStripLayout.split(count: tabs.count, side: side, pitch: pitch, rightReserved: controls + 4, overflowWidth: 28)
+        let left = Array(tabs.prefix(split.left))
+        let right = Array(tabs.dropFirst(split.left).prefix(split.right))
+        let overflow = Array(tabs.dropFirst(split.left + split.right))
+        let currentID = vm.currentModule?.id
+        let overflowSelected = overflow.contains { $0.id == currentID }
         return HStack(spacing: 4) {
             HStack(spacing: 2) {
-                ForEach(left, id: \.id) { m in TabButton(module: m, selected: vm.currentModule?.id == m.id) { vm.select(m.id) } }
+                ForEach(left, id: \.id) { m in TabButton(module: m, selected: currentID == m.id, width: tabWidth) { vm.select(m.id) } }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Color.clear.frame(width: vm.notchSize.width + 8)
-            HStack(spacing: 2) {
-                ForEach(right, id: \.id) { m in TabButton(module: m, selected: vm.currentModule?.id == m.id) { vm.select(m.id) } }
-                if !overflow.isEmpty {
-                    Menu {
-                        ForEach(overflow, id: \.id) { m in Button { vm.select(m.id) } label: { Label(m.title, systemImage: m.symbol) } }
-                    } label: {
-                        Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).frame(width: 26, height: 22)
-                            .background(Capsule().fill(overflow.contains { $0.id == vm.currentModule?.id } ? Theme.accent.opacity(0.35) : .clear))
+            HStack(spacing: Self.controlSpacing) {
+                HStack(spacing: 2) {
+                    ForEach(right, id: \.id) { m in TabButton(module: m, selected: currentID == m.id, width: tabWidth) { vm.select(m.id) } }
+                    if !overflow.isEmpty {
+                        Menu {
+                            ForEach(overflow, id: \.id) { m in
+                                Button { vm.select(m.id) } label: {
+                                    Label(m.title, systemImage: currentID == m.id ? "checkmark" : m.symbol)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: overflowSelected ? (vm.currentModule?.symbol ?? "ellipsis") : "ellipsis")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(overflowSelected ? Theme.onAccent : Theme.secondary)
+                                .frame(width: 26, height: 22)
+                                .background(Capsule().fill(overflowSelected ? Theme.accent : .clear))
+                        }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .help(overflowSelected ? "\(vm.currentModule?.title ?? "") · More tabs" : "More tabs")
+                        .accessibilityLabel("More tabs, \(overflow.count) more")
                     }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 }
                 Spacer(minLength: 0)
-                if right.isEmpty {
+                if right.isEmpty && overflow.isEmpty {
                     Text(vm.currentModule?.title ?? "").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary).lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
                 }
                 if let m = vm.currentModule {
-                    NotchIconButton(symbol: "macwindow", size: 22, help: "Open in window") { ModuleWindow.toggle(m) }
+                    let windowOpen = ModuleWindow.isOpen(m.id)
+                    NotchIconButton(symbol: "macwindow", size: Self.controlSize,
+                                    help: windowOpen ? "Close the \(m.title) window" : "Open \(m.title) in a window",
+                                    tint: windowOpen ? Theme.accent : .white) { ModuleWindow.toggle(m) }
                 }
-                NotchIconButton(symbol: vm.pinned ? "pin.fill" : "pin", size: 22, help: "Keep open", tint: vm.pinned ? Theme.accent : .white) { vm.pinned.toggle() }
-                NotchIconButton(symbol: "gearshape.fill", size: 22, help: "Settings") { SettingsWindow.show(module: vm.currentModule?.id) }
+                NotchIconButton(symbol: vm.pinned ? "pin.fill" : "pin", size: Self.controlSize, help: vm.pinned ? "Unpin (close when the pointer leaves)" : "Keep open",
+                                tint: vm.pinned ? Theme.accent : .white) { vm.pinned.toggle() }
+                    .accessibilityAddTraits(vm.pinned ? .isSelected : [])
+                NotchIconButton(symbol: "gearshape.fill", size: Self.controlSize, help: "Settings") { SettingsWindow.show(module: vm.currentModule?.id) }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
@@ -138,30 +168,39 @@ struct ExpandedView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 8) {
-            Text("Nothing installed yet").font(.headline)
-            Button("Open Features") { SettingsWindow.show(module: nil) }.buttonStyle(.borderedProminent)
+        VStack(spacing: 6) {
+            Image(systemName: "square.grid.2x2").font(.system(size: 20, weight: .semibold)).foregroundStyle(Theme.accent)
+            Text(registry.enabled.isEmpty ? "No features installed" : "No notch tabs installed").font(.system(size: 13, weight: .semibold))
+            Text("Pick the tools you want in Features. Anything off never runs.")
+                .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+            Button("Open Features") { SettingsWindow.show(page: "features") }
+                .buttonStyle(.borderedProminent).controlSize(.small).padding(.top, 2)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, 14)
     }
 }
 
 struct TabButton: View {
     let module: NotchModule
     let selected: Bool
+    var width: CGFloat = 26
     let action: () -> Void
     @State private var hover = false
     var body: some View {
         Button(action: action) {
             Image(systemName: module.symbol)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(selected ? Color.black : (hover ? .white : Theme.secondary))
-                .frame(width: 26, height: 22)
+                .font(.system(size: width < 26 ? 11 : 12, weight: .semibold))
+                .foregroundStyle(selected ? Theme.onAccent : (hover ? .white : Theme.secondary))
+                .frame(width: width, height: 22)
                 .background(Capsule().fill(selected ? Theme.accent : (hover ? Theme.cardHover : .clear)))
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .help(module.title)
+        .accessibilityLabel(module.title)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 }
 
@@ -171,12 +210,18 @@ struct DropView: View {
     @ObservedObject var vm: NotchViewModel
     var body: some View {
         VStack(spacing: 8) {
-            Color.clear.frame(height: vm.notchSize.height - 6)
-            HStack(spacing: 10) {
-                ForEach(ModuleRegistry.shared.dropZones, id: \.id) { z in z.dropZoneView() }
+            Color.clear.frame(height: max(0, vm.notchSize.height - 6))
+            let zones = ModuleRegistry.shared.dropZones
+            if zones.isEmpty {
+                Text("No drop targets installed").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 10) {
+                    ForEach(zones, id: \.id) { z in z.dropZoneView() }
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 14)
         }
     }
 }

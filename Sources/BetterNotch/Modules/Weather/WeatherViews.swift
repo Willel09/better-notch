@@ -28,6 +28,7 @@ struct WeatherTabView: View {
                     Text(err).font(.system(size: 11)).foregroundStyle(Theme.secondary)
                         .multilineTextAlignment(.center).lineLimit(2).frame(maxWidth: 320)
                     Button("Try again") { module.refresh() }.buttonStyle(.borderedProminent).controlSize(.small)
+                        .disabled(module.isLoading)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -93,6 +94,11 @@ struct WeatherTabView: View {
             HStack(spacing: 4) {
                 Text(s.place).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
                     .lineLimit(1).truncationMode(.tail).help(s.place)
+                if module.refreshFailed {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9)).foregroundStyle(.orange)
+                        .help("Couldn't refresh. Showing the last forecast.")
+                        .accessibilityLabel("Forecast may be out of date")
+                }
                 if let note = module.note {
                     Image(systemName: "location.slash").font(.system(size: 9)).foregroundStyle(Theme.tertiary).help(note)
                 }
@@ -141,7 +147,7 @@ struct WeatherTabView: View {
             WeatherHourRow(hours: Array(s.hours.prefix(count)), fahrenheit: fahrenheit)
                 .frame(maxHeight: .infinity)
         }
-        .frame(height: 56)
+        .frame(minHeight: 56, maxHeight: .infinity)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.22)))
     }
 
@@ -259,14 +265,14 @@ struct WeatherWidgetView: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .center) {
                 Image(systemName: cond.symbol(isDay: s.now.isDay))
-                    .font(.system(size: 22))
+                    .font(.system(size: 26))
                     .symbolRenderingMode(.multicolor)
                 Spacer(minLength: 0)
                 Text(WeatherFormat.temp(s.now.temperature, fahrenheit: fahrenheit))
-                    .font(.system(size: 26, weight: .semibold, design: .rounded))
+                    .font(.system(size: 30, weight: .semibold, design: .rounded))
                     .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 0).frame(maxHeight: 12)
             Text(s.place).font(.system(size: 11, weight: .semibold)).lineLimit(1).truncationMode(.tail)
             Text(WeatherCondition.text(for: s.now.code))
                 .font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
@@ -288,10 +294,12 @@ struct WeatherWidgetView: View {
             }
         } else {
             VStack(spacing: 6) {
-                ProgressView().controlSize(.small)
+                if module.errorText == nil { ProgressView().controlSize(.small) }
+                else { Image(systemName: "cloud.slash.fill").font(.system(size: 16)).foregroundStyle(Theme.tertiary) }
                 Text(module.errorText == nil ? "Loading…" : "Offline")
                     .font(.system(size: 10)).foregroundStyle(Theme.secondary)
             }
+            .help(module.errorText ?? "Loading the forecast")
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -315,6 +323,7 @@ struct WeatherSettingsView: View {
     @State private var results: [WeatherAPI.Place] = []
     @State private var searching = false
     @State private var searchError: String?
+    @State private var searchToken = 0
 
     var body: some View {
         Form {
@@ -349,15 +358,16 @@ struct WeatherSettingsView: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Use \(place.name)\(place.subtitle.map { ", \($0)" } ?? "")")
                 }
             }
             Section("Units") {
-                Picker("Temperature", selection: $fahrenheit) {
-                    Text("°C").tag(false)
-                    Text("°F").tag(true)
+                Picker("Units", selection: $fahrenheit) {
+                    Text("°C · km/h").tag(false)
+                    Text("°F · mph").tag(true)
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: fahrenheit) { module.reload(); module.updateLiveActivity() }
+                .onChange(of: fahrenheit) { module.updateLiveActivity() }
             }
             Section("Display") {
                 Toggle("Compact height", isOn: $compact)
@@ -381,12 +391,16 @@ struct WeatherSettingsView: View {
         guard !q.isEmpty else { return }
         searching = true
         searchError = nil
+        searchToken += 1
+        let token = searchToken
         Task {
             do {
                 let found = try await WeatherAPI.searchPlaces(q)
+                guard token == searchToken else { return }
                 results = found
                 if found.isEmpty { searchError = "No city found for \u{201C}\(q)\u{201D}." }
             } catch {
+                guard token == searchToken else { return }
                 results = []
                 searchError = "Search failed. Check your connection."
             }

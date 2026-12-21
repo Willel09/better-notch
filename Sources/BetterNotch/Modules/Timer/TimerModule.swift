@@ -46,6 +46,9 @@ final class TimerModule: NotchModule, ObservableObject {
     private var endDate: Date?
     private var ticker: Timer?
     private var doneTask: Task<Void, Never>?
+    private var wakeObserver: NSObjectProtocol?
+    private var clockObserver: NSObjectProtocol?
+    private var enabled = false
 
     private static let liveID = "timer"
     private static let overlayID = "timer.done"
@@ -57,21 +60,24 @@ final class TimerModule: NotchModule, ObservableObject {
 
     var progress: Double {
         guard total > 0 else { return 0 }
-        return min(1, max(0, 1 - remaining / total))
+        return min(1, max(0, 1 - secondsLeft / total))
     }
+
+    var secondsLeft: TimeInterval { endDate.map { max(0, $0.timeIntervalSinceNow) } ?? remaining }
+    var controlTitle: String { isRunning ? "Pause" : isActive ? "Resume" : "Start" }
 
     // MARK: Controls
 
     func setMode(_ newMode: TimerMode) {
         guard newMode != mode else { return }
-        reset()
         mode = newMode
         reset()
     }
 
     /// Starts or resumes the current phase.
     func startSession() {
-        guard !isRunning else { return }
+        guard enabled, !isRunning else { return }
+        dismissAlert()
         if !isActive {
             total = duration(phase)
             remaining = total
@@ -80,13 +86,18 @@ final class TimerModule: NotchModule, ObservableObject {
         guard remaining > 0 else { return }
         endDate = Date().addingTimeInterval(remaining)
         isRunning = true
-        scheduleTicker()
+        checkDeadline()
         refreshLive()
     }
 
     func pause() {
         guard isRunning else { return }
-        remaining = max(0, endDate?.timeIntervalSinceNow ?? remaining)
+        let left = secondsLeft
+        guard left > 0 else {
+            complete(notify: true)
+            return
+        }
+        remaining = left
         endDate = nil
         isRunning = false
         ticker?.invalidate()
@@ -104,20 +115,18 @@ final class TimerModule: NotchModule, ObservableObject {
     }
 
     func startCountdown(minutes: Int) {
+        guard enabled else { return }
         let m = min(max(minutes, 1), 240)
-        reset()
         mode = .countdown
         countdownTotal = TimeInterval(m * 60)
-        phase = .countdown
-        total = countdownTotal
-        remaining = total
+        reset()
         startSession()
     }
 
     /// Ends the current pomodoro phase early. Counts as done, no alert.
     func skip() {
         guard mode == .pomodoro, isActive else { return }
-        complete(notify: false)
+        complete(notify: isRunning && secondsLeft <= 0)
     }
 
     /// Stops everything and goes back to the first phase.
@@ -127,12 +136,8 @@ final class TimerModule: NotchModule, ObservableObject {
         endDate = nil
         isRunning = false
         isActive = false
-        if mode == .pomodoro {
-            completedFocus = 0
-            phase = .focus
-        } else {
-            phase = .countdown
-        }
+        completedFocus = 0
+        phase = mode == .pomodoro ? .focus : .countdown
         total = duration(phase)
         remaining = total
         removeLive()
@@ -157,22 +162,17 @@ final class TimerModule: NotchModule, ObservableObject {
         }
     }
 
-    private func scheduleTicker() {
-        ticker?.invalidate()
-        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
-        RunLoop.main.add(t, forMode: .common)
-        ticker = t
-    }
-
-    private func tick() {
+    private func checkDeadline() {
         guard isRunning, let endDate else { return }
-        let left = endDate.timeIntervalSinceNow
-        if left <= 0 {
+        ticker?.invalidate()
+        if endDate <= .now {
             complete(notify: true)
         } else {
-            remaining = left
+            let timer = Timer(fire: endDate, interval: 0, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.checkDeadline() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            ticker = timer
         }
     }
 
@@ -233,6 +233,7 @@ final class TimerModule: NotchModule, ObservableObject {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
             NotchOverlay.shared.dismiss(id: Self.overlayID)
+            self.doneTask = nil
         }
     }
 
@@ -261,8 +262,25 @@ final class TimerModule: NotchModule, ObservableObject {
 
     // MARK: NotchModule
 
+    func start() {
+        guard !enabled else { return }
+        enabled = true
+        settingsChanged()
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.checkDeadline() } }
+        clockObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemClockDidChange, object: nil, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.checkDeadline() } }
+    }
+
     func stop() {
+        enabled = false
         reset()
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        if let clockObserver { NotificationCenter.default.removeObserver(clockObserver) }
+        wakeObserver = nil
+        clockObserver = nil
     }
 
     func notchView() -> AnyView { AnyView(TimerTabView(module: self)) }
@@ -272,15 +290,21 @@ final class TimerModule: NotchModule, ObservableObject {
     func settingsView() -> AnyView? { AnyView(TimerSettingsView(module: self)) }
 
     func quickActions() -> [QuickAction] {
-        [
-            QuickAction(id: "timer.pomodoro", title: "Start Pomodoro", symbol: "timer",
-                        keywords: ["focus", "pomodoro", "work", "timer"]) { [weak self] in self?.startPomodoro() },
-            QuickAction(id: "timer.toggle", title: isRunning ? "Pause timer" : "Resume timer",
-                        symbol: isRunning ? "pause.fill" : "play.fill",
-                        keywords: ["timer", "pause", "resume"]) { [weak self] in self?.toggle() },
-            QuickAction(id: "timer.stop", title: "Stop timer", symbol: "stop.fill",
-                        keywords: ["timer", "stop", "cancel", "reset"]) { [weak self] in self?.reset() },
-        ]
+        let pause = isRunning
+        let primary = QuickAction(id: "timer.toggle",
+                                  title: isActive ? "\(controlTitle) timer" : "Start \(phase.label.lowercased()) timer",
+                                  symbol: isRunning ? "pause.fill" : "play.fill",
+                                  keywords: ["timer", "pause", "resume", "pomodoro"]) { [weak self] in
+            if pause { self?.pause() } else { self?.startSession() }
+        }
+        let pomodoro = QuickAction(id: "timer.pomodoro", title: "Start Pomodoro", symbol: "timer",
+                                   keywords: ["focus", "pomodoro", "work", "timer"]) { [weak self] in self?.startPomodoro() }
+        let stop = QuickAction(id: "timer.stop", title: "Stop timer", symbol: "stop.fill",
+                               keywords: ["timer", "stop", "cancel", "reset"]) { [weak self] in self?.reset() }
+        var actions = [primary]
+        if mode == .countdown { actions.append(pomodoro) }
+        if isActive { actions.append(stop) }
+        return actions
     }
 }
 

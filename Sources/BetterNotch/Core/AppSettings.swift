@@ -19,30 +19,69 @@ enum OpenTrigger: String, CaseIterable, Identifiable {
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
-    @AppStorage("core.displayMode") var displayMode: NotchDisplayMode = .builtIn { didSet { changed() } }
-    @AppStorage("core.openTrigger") var openTrigger: OpenTrigger = .hover
-    @AppStorage("core.hoverDelay") var hoverDelay: Double = 0.15
-    @AppStorage("core.expandedWidth") var expandedWidth: Double = 660
-    @AppStorage("core.accentHex") var accentHex: String = "#5BE3B0" { didSet { objectWillChange.send() } }
-    @AppStorage("core.haptics") var haptics: Bool = true
-    @AppStorage("core.showLiveActivities") var showLiveActivities: Bool = true
-    @AppStorage("core.hideInFullscreen") var hideInFullscreen: Bool = true
+    // `willSet` publishes so every open view (notch, settings) re-renders on change.
+    @AppStorage("core.displayMode") var displayMode: NotchDisplayMode = .builtIn { willSet { objectWillChange.send() } didSet { layoutChanged() } }
+    @AppStorage("core.openTrigger") var openTrigger: OpenTrigger = .hover { willSet { objectWillChange.send() } }
+    @AppStorage("core.hoverDelay") var hoverDelay: Double = 0.15 { willSet { objectWillChange.send() } }
+    @AppStorage("core.expandedWidth") var expandedWidth: Double = 660 { willSet { objectWillChange.send() } }
+    @AppStorage("core.accentHex") var accentHex: String = "#5BE3B0" { willSet { objectWillChange.send() } }
+    @AppStorage("core.haptics") var haptics: Bool = true { willSet { objectWillChange.send() } }
+    @AppStorage("core.showLiveActivities") var showLiveActivities: Bool = true { willSet { objectWillChange.send() } }
+    @AppStorage("core.hideInFullscreen") var hideInFullscreen: Bool = true { willSet { objectWillChange.send() } didSet { FullscreenWatcher.shared.refresh() } }
     @AppStorage("core.lastTab") var lastTab: String = "dashboard"
-    @AppStorage("core.simulatedNotchWidth") var simulatedNotchWidth: Double = 190
-    @AppStorage("core.compactTabs") var compactTabs: Bool = false
+    @AppStorage("core.simulatedNotchWidth") var simulatedNotchWidth: Double = 190 { willSet { objectWillChange.send() } didSet { layoutChanged() } }
+    @AppStorage("core.compactTabs") var compactTabs: Bool = false { willSet { objectWillChange.send() } }
+
+    static let defaultAccentHex = "#5BE3B0"
 
     var accentNSColor: NSColor { NSColor(hex: accentHex) ?? .systemTeal }
+
+    // MARK: Launch at login
+
+    /// Last error from registering the login item (shown in Settings).
+    @Published private(set) var launchAtLoginError: String?
 
     var launchAtLogin: Bool {
         get { SMAppService.mainApp.status == .enabled }
         set {
-            do { newValue ? try SMAppService.mainApp.register() : try SMAppService.mainApp.unregister() } catch {}
             objectWillChange.send()
+            do {
+                if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                launchAtLoginError = nil
+            } catch {
+                launchAtLoginError = error.localizedDescription
+            }
         }
     }
 
-    private func changed() {
+    /// The user must approve the login item in System Settings > General > Login Items.
+    var launchAtLoginNeedsApproval: Bool { SMAppService.mainApp.status == .requiresApproval }
+
+    func openLoginItemsSettings() { SMAppService.openSystemSettingsLoginItems() }
+
+    /// Restores the look-and-behaviour defaults (does not touch installed features or their settings).
+    func resetToDefaults() {
         objectWillChange.send()
+        displayMode = .builtIn
+        openTrigger = .hover
+        hoverDelay = 0.15
+        expandedWidth = 660
+        accentHex = Self.defaultAccentHex
+        haptics = true
+        showLiveActivities = true
+        hideInFullscreen = true
+        simulatedNotchWidth = 190
+        compactTabs = false
+    }
+
+    /// Re-read everything after an import.
+    func reload() {
+        objectWillChange.send()
+        layoutChanged()
+        FullscreenWatcher.shared.refresh()
+    }
+
+    private func layoutChanged() {
         NotificationCenter.default.post(name: .notchLayoutChanged, object: nil)
     }
 }
@@ -51,18 +90,17 @@ extension Notification.Name {
     static let notchLayoutChanged = Notification.Name("bn.notchLayoutChanged")
     static let notchOpenTab = Notification.Name("bn.notchOpenTab") // object: module id String
     static let notchCollapse = Notification.Name("bn.notchCollapse")
+    static let notchToggle = Notification.Name("bn.notchToggle")
 }
 
 extension NSColor {
     convenience init?(hex: String) {
-        var s = hex.trimmingCharacters(in: .whitespaces)
-        if s.hasPrefix("#") { s.removeFirst() }
-        guard s.count == 6, let v = UInt32(s, radix: 16) else { return nil }
-        self.init(srgbRed: CGFloat((v >> 16) & 0xff) / 255, green: CGFloat((v >> 8) & 0xff) / 255, blue: CGFloat(v & 0xff) / 255, alpha: 1)
+        guard let c = HexColor.parse(hex) else { return nil }
+        self.init(srgbRed: CGFloat(c.r), green: CGFloat(c.g), blue: CGFloat(c.b), alpha: 1)
     }
     var hexString: String {
         guard let c = usingColorSpace(.sRGB) else { return "#FFFFFF" }
-        return String(format: "#%02X%02X%02X", Int(c.redComponent * 255), Int(c.greenComponent * 255), Int(c.blueComponent * 255))
+        return HexColor.format(r: Double(c.redComponent), g: Double(c.greenComponent), b: Double(c.blueComponent))
     }
 }
 
@@ -71,4 +109,6 @@ extension NSColor {
 enum Notch {
     static func open(tab id: String) { NotificationCenter.default.post(name: .notchOpenTab, object: id) }
     static func collapse() { NotificationCenter.default.post(name: .notchCollapse, object: nil) }
+    /// Opens the notch on the last used tab, or collapses it when it is open.
+    static func toggle() { NotificationCenter.default.post(name: .notchToggle, object: nil) }
 }

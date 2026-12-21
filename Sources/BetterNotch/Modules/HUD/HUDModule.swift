@@ -33,6 +33,7 @@ final class HUDModule: NotchModule, ObservableObject {
     }
 
     func start() {
+        guard deviceListener == nil else { return }
         if mirrorNotifications { HUDNotificationCenter.shared.start() }
         var addr = Self.address(kAudioHardwarePropertyDefaultOutputDevice, scope: kAudioObjectPropertyScopeGlobal)
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
@@ -50,7 +51,9 @@ final class HUDModule: NotchModule, ObservableObject {
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main, b)
         }
         deviceListener = nil
+        lastVolume = -1; lastMuted = false
         LiveActivityCenter.shared.remove("hud")
+        LiveActivityCenter.shared.remove("hud.notifications")
         HUDNotificationCenter.shared.stop()
     }
 
@@ -72,7 +75,11 @@ final class HUDModule: NotchModule, ObservableObject {
     }
 
     func quickActions() -> [QuickAction] {
-        var list = [QuickAction(id: "hud.mirror", title: "Notification Mirroring", symbol: "bell.badge",
+        var list = [QuickAction(id: "hud.volume", title: "Volume HUD", symbol: "speaker.wave.2.fill",
+                                keywords: ["volume", "hud", "overlay"],
+                                isOn: { [weak self] in self?.volumeHUD ?? false },
+                                perform: { [weak self] in guard let self else { return }; self.volumeHUD.toggle(); self.objectWillChange.send() }),
+                    QuickAction(id: "hud.mirror", title: "Notification Mirroring", symbol: "bell.badge",
                                 keywords: ["notifications", "banners", "hud"],
                                 isOn: { [weak self] in self?.mirrorNotifications ?? false },
                                 perform: { [weak self] in guard let self else { return }; self.setMirroring(!self.mirrorNotifications) })]
@@ -128,7 +135,7 @@ final class HUDModule: NotchModule, ObservableObject {
         }
         lastVolume = readVolume(dev) ?? -1
         lastMuted = readMute(dev)
-        if announce { flashDevice(dev) }
+        if announce, volumeHUD { flashDevice(dev) }
     }
 
     private func readVolume(_ dev: AudioObjectID) -> Float? {
@@ -214,6 +221,10 @@ private struct HUDSettingsView: View {
             }
             Section {
                 Toggle("Mirror notification banners", isOn: Binding(get: { mirror }, set: { module.setMirroring($0) }))
+                if !mirror, !Permissions.isGranted(.accessibility) {
+                    Text("Turning this on asks for Accessibility access. If the switch stays off, allow Better Notch in System Settings › Privacy & Security › Accessibility, then try again.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if mirror {
                     Toggle("Show a Notifications tab", isOn: $showTab)
                     LabeledContent("Status", value: center.status)

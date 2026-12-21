@@ -45,6 +45,8 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
         var alternate: (() -> Void)? = nil
         /// Score adjustment so broad sources (menus, files) rank below exact apps and actions.
         var bias = 0
+        /// Toggle actions: current state, read only for rows on screen.
+        var isOn: (() -> Bool)? = nil
         let perform: () -> Void
     }
 
@@ -56,7 +58,11 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
         }
     }
     @Published fileprivate private(set) var results: [Result] = []
-    @Published fileprivate private(set) var selection = 0
+    @Published fileprivate var selection = 0
+    /// True when the saved shortcut could not be registered (another app owns it).
+    @Published fileprivate private(set) var shortcutConflict = false
+    /// True while the installed-app scan runs, so the empty state can say so.
+    @Published fileprivate private(set) var indexing = false
 
     private var running = false
     private var shortcut: HotKey?
@@ -90,8 +96,12 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
     func stop() {
         running = false
         shortcut = nil
+        shortcutConflict = false
         indexTask?.cancel()
         indexTask = nil
+        indexing = false
+        emojiTask?.cancel()
+        emojiTask = nil
         apps = []
         lastAppScan = nil
         dismiss()
@@ -99,20 +109,29 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
 
     fileprivate func bindShortcut() {
         shortcut = nil
+        shortcutConflict = false
         guard running, let choice = Shortcut.load(Self.shortcutKey, default: Self.defaultShortcut) else { return }
         shortcut = HotKey(keyCode: choice.keyCode, modifiers: choice.flags) { [weak self] in
             guard let self, self.running else { return }
-            if self.panel == nil { self.show() } else { self.dismiss() }
+            self.toggle()
         }
+        shortcutConflict = shortcut == nil
+    }
+
+    fileprivate func toggle() {
+        guard running else { return }
+        if panel == nil { show() } else { dismiss() }
     }
 
     private func refreshApps() {
         guard searchApps, indexTask == nil, lastAppScan.map({ Date().timeIntervalSince($0) > 60 }) ?? true else { return }
+        indexing = apps.isEmpty
         indexTask = Task { [weak self] in
             let scan = Task.detached(priority: .utility) { CommandBarApp.findInstalled() }
             let apps = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
             guard !Task.isCancelled, let self else { return }
             self.indexTask = nil
+            self.indexing = false
             self.apps = apps
             self.lastAppScan = Date()
             self.refresh()
@@ -197,6 +216,7 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
             emojiTask = Task { [weak self] in
                 let index = await Task.detached(priority: .utility) { CommandBarEmojiIndex.build() }.value
                 Self.emojiIndex = index
+                guard !Task.isCancelled else { return }
                 self?.emojiTask = nil
                 self?.refresh()
             }
@@ -229,10 +249,17 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
                     return false
                 }
                 guard panel.isKeyWindow, (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+                let control = event.modifierFlags.intersection([.command, .option, .control, .shift]) == .control
                 switch keyCode {
-                case kVK_Escape: self.dismiss()
+                case kVK_Escape:
+                    // First Escape clears a typed query, the second closes.
+                    if self.query.isEmpty { self.dismiss() } else { self.query = "" }
                 case kVK_UpArrow: self.moveSelection(by: -1)
                 case kVK_DownArrow: self.moveSelection(by: 1)
+                case kVK_ANSI_P where control: self.moveSelection(by: -1)
+                case kVK_ANSI_N where control: self.moveSelection(by: 1)
+                case kVK_PageUp: self.moveSelection(by: -8)
+                case kVK_PageDown: self.moveSelection(by: 8)
                 case kVK_Return, kVK_ANSI_KeypadEnter:
                     guard self.results.indices.contains(self.selection) else { break }
                     let result = self.results[self.selection]
@@ -382,10 +409,12 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
         let registry = ModuleRegistry.shared
         if searchActions {
             var actionIDs = Set<String>()
-            candidates += registry.allQuickActions.filter { actionIDs.insert($0.id).inserted }.map { action in
-                Result(id: "action:\(action.id)", title: action.title, source: "Quick Action", symbol: action.symbol,
-                       terms: action.keywords, perform: action.perform)
-            }
+            candidates += registry.allQuickActions
+                .filter { $0.id != "commandbar.open" && actionIDs.insert($0.id).inserted }
+                .map { action in
+                    Result(id: "action:\(action.id)", title: action.title, source: "Quick Action",
+                           symbol: action.symbol, terms: action.keywords, isOn: action.isOn, perform: action.perform)
+                }
         }
         if searchClipboard, registry.isEnabled("clipboard"), let clipboard = registry.module("clipboard") as? ClipboardModule,
            !clipboard.isLocked {
@@ -530,6 +559,20 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
     }
 
     func settingsView() -> AnyView? { AnyView(CommandBarSettings(module: self)) }
+
+    func quickActions() -> [QuickAction] {
+        // Lets the menu bar panel open the bar; inside the bar itself the row is left out (see candidates()).
+        [QuickAction(id: "commandbar.open", title: "Open Command Bar", symbol: symbol,
+                     keywords: ["search", "launcher", "spotlight"]) { [weak self] in
+            // Defer one turn so a menu or panel that triggered this has closed and focus is back.
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.running, self.panel == nil else { return }
+                    self.show()
+                }
+            }
+        }]
+    }
 }
 
 private final class CommandBarPanel: NSPanel {
@@ -569,6 +612,18 @@ private struct CommandBarApp: Sendable {
 private struct CommandBarView: View {
     @ObservedObject var module: CommandBarModule
     @FocusState private var searchFocused: Bool
+    @State private var hovered: String?
+
+    private var emptyTitle: String {
+        if !module.query.isEmpty { return "No results" }
+        return module.indexing ? "Indexing apps…" : "Type to search"
+    }
+
+    private var emptyDetail: String {
+        module.query.isEmpty
+            ? "Apps, files, windows, menu commands, snippets, clipboard and actions. Try “2*21” or “5 km to mi”."
+            : "Nothing matches “\(module.query)”. Check the enabled sources in Command Bar settings."
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -590,9 +645,15 @@ private struct CommandBarView: View {
             Divider()
 
             if module.results.isEmpty {
-                ContentUnavailableView(module.query.isEmpty ? "No sources available" : "No results",
-                                       systemImage: "magnifyingglass")
-                    .frame(maxHeight: .infinity)
+                VStack(spacing: 6) {
+                    Image(systemName: module.query.isEmpty ? "command" : "magnifyingglass")
+                        .font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+                    Text(emptyTitle).font(.system(size: 13, weight: .semibold))
+                    Text(emptyDetail).font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 40)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -610,16 +671,30 @@ private struct CommandBarView: View {
                                         }
                                         Text(result.title).lineLimit(1).truncationMode(.middle)
                                         Spacer(minLength: 10)
+                                        if let isOn = result.isOn {
+                                            let on = isOn()
+                                            Text(on ? "On" : "Off")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(on ? Color.black : Theme.secondary)
+                                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                                .background(Capsule().fill(on ? Theme.accent : Theme.card))
+                                        }
                                         Text(result.source).font(.system(size: 11)).lineLimit(1).truncationMode(.head)
                                             .foregroundStyle(Theme.secondary)
                                     }
                                     .font(.system(size: 13, weight: .medium))
                                     .padding(.horizontal, 11)
                                     .frame(height: 38)
-                                    .background(selected ? Theme.cardHover : .clear, in: RoundedRectangle(cornerRadius: 7))
+                                    .background(selected ? Theme.cardHover : (hovered == result.id ? Theme.card : .clear),
+                                                in: RoundedRectangle(cornerRadius: 7))
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .help(result.title)
+                                .onHover { inside in
+                                    if inside { hovered = result.id } else if hovered == result.id { hovered = nil }
+                                }
+                                .accessibilityLabel("\(result.title), \(result.source)")
                                 .accessibilityAddTraits(selected ? .isSelected : [])
                                 .id(result.id)
                             }
@@ -663,9 +738,16 @@ private struct CommandBarSettings: View {
 
     var body: some View {
         Form {
-            LabeledContent("Open Command Bar") {
-                ShortcutRecorder(key: CommandBarModule.shortcutKey, defaultShortcut: CommandBarModule.defaultShortcut) { _ in
-                    module.bindShortcut()
+            Section("Shortcut") {
+                LabeledContent("Open Command Bar") {
+                    ShortcutRecorder(key: CommandBarModule.shortcutKey, defaultShortcut: CommandBarModule.defaultShortcut) { _ in
+                        module.bindShortcut()
+                    }
+                }
+                if module.shortcutConflict {
+                    Label("This shortcut is already used by another app or feature. Record a different one.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.orange)
                 }
             }
             Section("Sources") {
@@ -682,7 +764,7 @@ private struct CommandBarSettings: View {
                 Toggle("Emoji", isOn: $module.searchEmoji)
             }
             Section("Tips") {
-                Text("Start with “:” to search emoji only, or “>” to search the menus of the app you were using. ⌘↩ runs the secondary action: reveal a file in Finder, or copy a snippet or emoji instead of typing it.")
+                Text("Start with “:” to search emoji only, or “>” to search the menus of the app you were using. ⌘↩ runs the secondary action: reveal a file in Finder, or copy a snippet or emoji instead of typing it. Use ↑↓ or ⌃P/⌃N to move; Esc clears the query, then closes. The calculator handles + − × ÷ ^ %, parentheses and km, m, cm, mm, mi, ft, in, kg, g, lb, oz, L, mL, gal, °C/°F conversions (“5 km to mi”). Start with “=” to evaluate a bare number.")
                     .font(.caption).foregroundStyle(.secondary)
                 if !Permissions.isGranted(.accessibility) {
                     Button("Grant Accessibility for windows, menus and typing") { Permissions.request(.accessibility) }

@@ -89,6 +89,20 @@ protocol NotchDropZoneProvider: NotchModule {
     func dropZoneView() -> AnyView
 }
 
+// MARK: - Presets
+
+/// Shared feature sets used by first launch, onboarding and the Features hub.
+@MainActor
+enum ModulePresets {
+    static let essentials = ["dashboard", "media", "calendar", "weather", "shelf", "dropactions", "hud", "battery",
+                             "clipboard", "toggles", "timer", "system", "mixer"]
+    static let developerExtras = ["aiagents", "codehosting", "commandbar", "scratchpad", "utilities", "homebrew", "snippets"]
+    static var developer: [String] { essentials + developerExtras }
+    /// Modules that switch on hardware (camera light) are never part of "everything".
+    static let excludedFromEverything: Set<String> = ["camera"]
+    static var everything: [String] { ModuleRegistry.shared.all.map(\.id).filter { !excludedFromEverything.contains($0) } }
+}
+
 // MARK: - Registry
 
 @MainActor
@@ -101,32 +115,60 @@ final class ModuleRegistry: ObservableObject {
 
     private let enabledKey = "core.enabledModules"
     private let orderKey = "core.tabOrder"
+    private var started: Set<String> = []
 
     private init() {
         all = ModuleList.make()
+        let ids = all.map { $0.id }
         if let saved = UserDefaults.standard.array(forKey: enabledKey) as? [String] {
-            enabledIDs = Set(saved)
+            enabledIDs = Set(saved).intersection(ids)
         } else {
             // First launch: a calm starter set. Everything else is one toggle away in Features.
-            let starter: Set<String> = ["dashboard", "media", "calendar", "weather", "shelf", "dropactions", "hud", "battery",
-                                        "clipboard", "toggles", "timer", "system", "mixer"]
+            let starter = Set(ModulePresets.essentials)
             enabledIDs = Set(all.filter { starter.contains($0.id) && $0.defaultEnabled }.map { $0.id })
         }
-        let savedOrder = UserDefaults.standard.array(forKey: orderKey) as? [String] ?? []
-        let ids = all.map { $0.id }
-        tabOrder = savedOrder.filter { ids.contains($0) } + ids.filter { !savedOrder.contains($0) }
+        tabOrder = TabOrdering.merge(saved: UserDefaults.standard.array(forKey: orderKey) as? [String] ?? [], all: ids)
     }
 
     func startEnabled() {
-        for m in all where enabledIDs.contains(m.id) { m.start() }
+        for m in all where enabledIDs.contains(m.id) && !started.contains(m.id) { started.insert(m.id); m.start() }
+    }
+
+    /// Stops every running module (app quit): timers, hotkeys and live activities go away cleanly.
+    func stopAll() {
+        for m in all where started.contains(m.id) { m.stop() }
+        started.removeAll()
     }
 
     func isEnabled(_ id: String) -> Bool { enabledIDs.contains(id) }
 
     func setEnabled(_ id: String, _ on: Bool) {
         guard let m = module(id), on != isEnabled(id) else { return }
-        if on { enabledIDs.insert(id); m.start() } else { enabledIDs.remove(id); m.stop(); ModuleWindow.closeDisabled() }
-        UserDefaults.standard.set(Array(enabledIDs), forKey: enabledKey)
+        if on {
+            enabledIDs.insert(id)
+            if started.insert(id).inserted { m.start() }
+        } else {
+            enabledIDs.remove(id)
+            if started.remove(id) != nil { m.stop() }
+            ModuleWindow.closeDisabled()
+        }
+        UserDefaults.standard.set(Array(enabledIDs).sorted(), forKey: enabledKey)
+    }
+
+    /// Enables exactly `ids` (presets, onboarding).
+    func apply(preset ids: [String]) {
+        let wanted = Set(ids)
+        for m in all { setEnabled(m.id, wanted.contains(m.id)) }
+    }
+
+    /// Re-read enabled features and tab order from UserDefaults (after a settings import).
+    func reloadFromDefaults() {
+        let ids = all.map { $0.id }
+        if let saved = UserDefaults.standard.array(forKey: enabledKey) as? [String] {
+            let wanted = Set(saved).intersection(ids)
+            for m in all where wanted.contains(m.id) != isEnabled(m.id) { setEnabled(m.id, wanted.contains(m.id)) }
+        }
+        tabOrder = TabOrdering.merge(saved: UserDefaults.standard.array(forKey: orderKey) as? [String] ?? [], all: ids)
     }
 
     func module(_ id: String) -> NotchModule? { all.first { $0.id == id } }
@@ -140,6 +182,19 @@ final class ModuleRegistry: ObservableObject {
     func moveTab(from: IndexSet, to: Int) {
         tabOrder.move(fromOffsets: from, toOffset: to)
         UserDefaults.standard.set(tabOrder, forKey: orderKey)
+    }
+
+    /// Moves within the visible (installed, tabbed) subset, leaving hidden modules in place.
+    func moveVisibleTabs(from: IndexSet, to: Int) {
+        tabOrder = TabOrdering.moveVisible(order: tabOrder, isVisible: { [self] id in
+            module(id).map { $0.hasNotchTab && isEnabled(id) } ?? false
+        }, from: from, to: to)
+        UserDefaults.standard.set(tabOrder, forKey: orderKey)
+    }
+
+    func resetTabOrder() {
+        tabOrder = all.map(\.id)
+        UserDefaults.standard.removeObject(forKey: orderKey)
     }
 
     var dropZones: [NotchDropZoneProvider] {

@@ -52,7 +52,9 @@ enum DeviceBatteryScanner {
         }
         guard let value = value as? String else { return nil }
         let normalized = value.filter { $0 != ":" && $0 != "-" }.uppercased()
-        return normalized.count == 12 && normalized.allSatisfy(\.isHexDigit) ? normalized : nil
+        return normalized.utf8.count == 12 && normalized.utf8.allSatisfy {
+            (48...57).contains($0) || (65...70).contains($0)
+        } ? normalized : nil
     }
 
     private static func profileReadings(_ text: String) -> [DeviceBatteryReading]? {

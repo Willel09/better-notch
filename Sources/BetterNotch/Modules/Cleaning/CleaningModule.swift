@@ -7,6 +7,11 @@ private let cleaningKeyEscape: Int64 = 53            // kVK_Escape
 private let cleaningHoldSeconds: CFTimeInterval = 2  // hold Esc this long to leave
 private let cleaningSystemDefinedType: UInt64 = 14   // NX_SYSDEFINED: media and special keys
 
+private func cleaningTimeout(_ setting: Int, lockClicks: Bool) -> Int? {
+    if setting == 0 { return lockClicks ? 600 : nil }
+    return min(600, max(30, setting))
+}
+
 private func cleaningTapCallback(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event: CGEvent, _ refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
     guard let refcon else { return Unmanaged.passUnretained(event) }
     let module = Unmanaged<CleaningModule>.fromOpaque(refcon).takeUnretainedValue()
@@ -23,6 +28,10 @@ private final class CleaningOverlayState: ObservableObject {
     var onDone: () -> Void = {}
 }
 
+private final class CleaningOverlayHost<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor
 final class CleaningModule: NotchModule, ObservableObject {
     let id = "cleaning"
@@ -36,7 +45,7 @@ final class CleaningModule: NotchModule, ObservableObject {
     /// Live preferences, read when a session starts.
     @AppStorage(prefKey("cleaning", "lockClicks")) var lockClicks = false
     @AppStorage(prefKey("cleaning", "blackScreen")) var blackScreen = true
-    /// Seconds until the session exits on its own. 0 = never.
+    /// Zero disables auto-exit unless clicks are also locked.
     @AppStorage(prefKey("cleaning", "timeoutSeconds")) var timeoutSeconds = 60
 
     @Published private(set) var isActive = false
@@ -44,27 +53,33 @@ final class CleaningModule: NotchModule, ObservableObject {
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var tickTimer: Timer?
-    private var screenObserver: NSObjectProtocol?
+    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var overlayWindows: [NSWindow] = []
     private let overlayState = CleaningOverlayState()
 
     // Session snapshot (taken at start so settings changes don't affect a running session)
     private var sessionBlack = true
     private var sessionLockClicks = false
-    private var endAt: CFTimeInterval?
+    private var endAt: Date?
+    private var uptimeDeadline: CFTimeInterval?
     private var escDownAt: CFTimeInterval?
+    private var tapFailed = false
+    private var escapeReleasePending = false
+    private var enabled = false
 
     // MARK: lifecycle
 
-    /// Nothing runs until the user starts a session.
-    func start() {}
+    func start() { enabled = true }
 
-    func stop() { stopCleaning() }
+    func stop() {
+        enabled = false
+        stopCleaning()
+    }
 
     // MARK: session
 
     func startCleaning() {
-        guard !isActive else { return }
+        guard enabled, !isActive else { return }
         guard Permissions.isGranted(.accessibility) else {
             explainAccessibility()
             return
@@ -81,53 +96,80 @@ final class CleaningModule: NotchModule, ObservableObject {
 
         sessionBlack = blackScreen
         sessionLockClicks = lock
+        tapFailed = false
+        escapeReleasePending = false
         escDownAt = nil
-        let timeout = timeoutSeconds
-        endAt = timeout > 0 ? CACurrentMediaTime() + TimeInterval(timeout) : nil
+        let timeout = cleaningTimeout(timeoutSeconds, lockClicks: lock)
+        endAt = timeout.map { Date().addingTimeInterval(TimeInterval($0)) }
+        uptimeDeadline = timeout.map { CACurrentMediaTime() + TimeInterval($0) }
         overlayState.progress = 0
-        overlayState.secondsLeft = timeout > 0 ? timeout : nil
+        overlayState.secondsLeft = timeout
+        overlayState.showDone = !lock
         overlayState.onDone = { [weak self] in self?.stopCleaning() }
         isActive = true
 
         rebuildOverlays()
+        guard isActive else { return }
 
-        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
         }
-        screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.rebuildOverlays() }
+        RunLoop.main.add(timer, forMode: .common)
+        tickTimer = timer
+        observe(.default, NSApplication.didChangeScreenParametersNotification) { [weak self] in self?.rebuildOverlays() }
+        let workspace = NSWorkspace.shared.notificationCenter
+        for event in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
+                      NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            observe(workspace, event) { [weak self] in self?.stopCleaning() }
         }
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(sessionLocked(_:)),
+            name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+    }
+
+    @objc private func sessionLocked(_ notification: Notification) { stopCleaning() }
+
+    private func observe(_ center: NotificationCenter, _ name: Notification.Name, action: @escaping @MainActor () -> Void) {
+        let token = center.addObserver(forName: name, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { action() }
+        }
+        observers.append((center, token))
     }
 
     func stopCleaning() {
         guard isActive || tap != nil || !overlayWindows.isEmpty else { return }
         isActive = false
         tickTimer?.invalidate(); tickTimer = nil
-        if let o = screenObserver { NotificationCenter.default.removeObserver(o); screenObserver = nil }
+        for (center, token) in observers { center.removeObserver(token) }
+        observers.removeAll()
+        DistributedNotificationCenter.default().removeObserver(self)
         removeTap()
         closeOverlays()
         escDownAt = nil
         endAt = nil
+        uptimeDeadline = nil
     }
 
     private func tick() {
         guard isActive else { return }
-        // The system can disable a tap that is slow to answer; turn it back on.
-        if let t = tap, !CGEvent.tapIsEnabled(tap: t) { CGEvent.tapEnable(tap: t, enable: true) }
+        // A disabled tap is a loss of control, so exit rather than re-locking input.
+        guard !tapFailed, let tap, CGEvent.tapIsEnabled(tap: tap) else {
+            stopCleaning()
+            return
+        }
 
-        let now = CACurrentMediaTime()
         if let down = escDownAt {
-            let p = min(1, (now - down) / cleaningHoldSeconds)
+            let p = min(1, (CACurrentMediaTime() - down) / cleaningHoldSeconds)
             overlayState.progress = p
-            if p >= 1 { stopCleaning(); return }
+            if p >= 1 { escapeReleasePending = true }
         } else if overlayState.progress != 0 {
             overlayState.progress = 0
         }
 
-        if let endAt {
-            let left = endAt - now
+        if let endAt, let uptimeDeadline {
+            let left = min(endAt.timeIntervalSinceNow, uptimeDeadline - CACurrentMediaTime())
             if left <= 0 { stopCleaning(); return }
-            overlayState.secondsLeft = Int(ceil(left))
+            let seconds = Int(ceil(min(600, left)))
+            if overlayState.secondsLeft != seconds { overlayState.secondsLeft = seconds }
         }
     }
 
@@ -140,14 +182,18 @@ final class CleaningModule: NotchModule, ObservableObject {
             | (1 << cleaningSystemDefinedType)
         if lockClicks {
             let mouse: [CGEventType] = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
-                                        .otherMouseDown, .otherMouseUp, .scrollWheel]
+                                        .otherMouseDown, .otherMouseUp, .scrollWheel,
+                                        .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
             for t in mouse { mask |= (1 << t.rawValue) }
         }
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                         eventsOfInterest: mask, callback: cleaningTapCallback, userInfo: refcon) else { return false }
+        guard let s = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0) else {
+            CFMachPortInvalidate(t)
+            return false
+        }
         tap = t
-        let s = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
         source = s
         CFRunLoopAddSource(CFRunLoopGetMain(), s, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
@@ -164,10 +210,10 @@ final class CleaningModule: NotchModule, ObservableObject {
     /// Returns true to swallow the event. Every event the tap listens to is swallowed while a session runs.
     fileprivate func handleTap(type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
+            tapFailed = true
             return false
         }
-        guard isActive else { return false }
+        guard isActive, !tapFailed else { return false }
 
         switch type {
         case .keyDown:
@@ -178,6 +224,10 @@ final class CleaningModule: NotchModule, ObservableObject {
             }
         case .keyUp:
             if event.getIntegerValueField(.keyboardEventKeycode) == cleaningKeyEscape {
+                if escapeReleasePending || escDownAt.map({ CACurrentMediaTime() - $0 >= cleaningHoldSeconds }) == true {
+                    // Finish on key-up so Escape repeats never reach the app underneath.
+                    tapFailed = true
+                }
                 escDownAt = nil
             }
         default:
@@ -204,19 +254,24 @@ final class CleaningModule: NotchModule, ObservableObject {
                                y: screen.visibleFrame.maxY - height - 8,
                                width: width, height: height)
             overlayWindows.append(makeWindow(frame: frame, level: .statusBar, opaque: false,
-                                             content: CleaningPillView(state: overlayState)))
+                                              content: CleaningPillView(state: overlayState)))
         }
+        if overlayWindows.isEmpty { stopCleaning() }
     }
 
     private func makeWindow<V: View>(frame: NSRect, level: NSWindow.Level, opaque: Bool, content: V) -> NSWindow {
-        let w = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        let w = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+        w.hidesOnDeactivate = false
+        w.becomesKeyOnlyIfNeeded = true
         w.level = level
         w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         w.isOpaque = opaque
         w.backgroundColor = opaque ? .black : .clear
         w.hasShadow = !opaque
         w.isReleasedWhenClosed = false
-        w.contentView = NSHostingView(rootView: content)
+        w.ignoresMouseEvents = sessionLockClicks
+        w.contentView = CleaningOverlayHost(rootView: content)
         w.orderFrontRegardless()
         return w
     }
@@ -247,7 +302,7 @@ final class CleaningModule: NotchModule, ObservableObject {
 
     func quickActions() -> [QuickAction] {
         if isActive {
-            return [QuickAction(id: "cleaning.stop", title: "Stop Cleaning Mode", symbol: symbol,
+            return [QuickAction(id: "cleaning.stop", title: "Stop Cleaning Mode", symbol: "stop.circle",
                                 keywords: ["cleaning", "unlock", "exit"],
                                 perform: { [weak self] in self?.stopCleaning() })]
         }
@@ -266,16 +321,19 @@ private struct CleaningBlackView: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Text("Cleaning — hold Esc for 2 seconds to exit")
-                .font(.system(size: 20, weight: .semibold))
+            Text("Cleaning Mode").font(.system(size: 13, weight: .semibold))
+            Text("Hold Esc for 2 seconds, then release to exit.")
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white.opacity(0.85))
             if let s = state.secondsLeft {
                 Text("Auto-exit in \(s)s")
-                    .font(.system(size: 14, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.5))
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Theme.secondary)
             }
             NotchBar(value: state.progress, tint: .white.opacity(0.8), height: 4)
-                .frame(width: 240)
+                 .frame(width: 240)
+                 .accessibilityLabel("Escape hold")
+                 .accessibilityValue(state.progress.formatted(.percent.precision(.fractionLength(0))))
             if state.showDone {
                 Button("Done") { state.onDone() }
                     .buttonStyle(.bordered)
@@ -298,7 +356,7 @@ private struct CleaningPillView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.accent)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Cleaning · hold Esc 2s to exit")
+                Text("Hold Esc 2s, then release")
                     .font(.system(size: 12, weight: .semibold))
                 if let s = state.secondsLeft {
                     Text("Auto-exit in \(s)s")
@@ -309,6 +367,8 @@ private struct CleaningPillView: View {
             if state.progress > 0 {
                 NotchBar(value: state.progress, height: 3)
                     .frame(width: 60)
+                    .accessibilityLabel("Escape hold")
+                    .accessibilityValue(state.progress.formatted(.percent.precision(.fractionLength(0))))
             }
             Spacer(minLength: 0)
             if state.showDone {
@@ -336,7 +396,8 @@ private struct CleaningSettings: View {
         Form {
             if !granted {
                 Section {
-                    PermissionNeededView(kind: .accessibility)
+                    PermissionNeededView(kind: .accessibility).notchStyle()
+                        .background(RoundedRectangle(cornerRadius: Theme.radius).fill(.black))
                         .frame(height: 150)
                 }
             }
@@ -349,7 +410,7 @@ private struct CleaningSettings: View {
                 Toggle("Lock mouse clicks and scrolling", isOn: $module.lockClicks)
                 Toggle("Black screen on every display", isOn: $module.blackScreen)
                 Picker("Auto-exit after", selection: $module.timeoutSeconds) {
-                    Text("Never").tag(0)
+                    Text(module.lockClicks ? "10 minutes (safety limit)" : "Never").tag(0)
                     Text("30 seconds").tag(30)
                     Text("1 minute").tag(60)
                     Text("2 minutes").tag(120)
@@ -357,13 +418,14 @@ private struct CleaningSettings: View {
                 }
             }
             Section {
-                Text("The keyboard and media keys are always locked. Hold Esc for 2 seconds to exit. With clicks unlocked, use the Done button to exit.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.secondary)
+                Text("Hold Esc for 2 seconds and release to exit. If clicks are unlocked, you can also click Done. Cleaning Mode ends when the Mac locks or sleeps. Settings apply to the next session.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+        .onAppear { granted = Permissions.isGranted(.accessibility) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             granted = Permissions.isGranted(.accessibility)
         }
     }

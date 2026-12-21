@@ -18,7 +18,11 @@ final class SnippetsModule: NotchModule, ObservableObject {
     let permissions: [PermissionKind] = [.accessibility]
 
     @Published private(set) var snippets: [SnippetItem] = []
-    private(set) var isLoaded = false
+    @Published private(set) var isLoaded = false
+    /// Shown in the tab and settings when the file could not be read or written.
+    @Published private(set) var storageError: String?
+    /// True when the unreadable file could not be moved aside: editing would overwrite it, so it is blocked.
+    @Published private(set) var storageBlocked = false
     private var loading = false
     private let expander = SnippetExpander()
 
@@ -46,9 +50,16 @@ final class SnippetsModule: NotchModule, ObservableObject {
                         self.snippets = items
                     case .missing:
                         self.snippets = SnippetItem.examples
+                        self.isLoaded = true
                         self.persist()
-                    case .failed:
+                    case .failed(let movedTo):
                         self.snippets = []
+                        if let movedTo {
+                            self.storageError = "snippets.json could not be read. It was kept as \((movedTo as NSString).lastPathComponent) next to it; new snippets start a fresh file."
+                        } else {
+                            self.storageBlocked = true
+                            self.storageError = "snippets.json could not be read or moved aside. Editing is off so the file is not overwritten."
+                        }
                     }
                     self.isLoaded = true
                     self.loading = false
@@ -58,11 +69,28 @@ final class SnippetsModule: NotchModule, ObservableObject {
     }
 
     private func persist() {
+        guard isLoaded, !storageBlocked else { return }
         let items = snippets
-        SnippetStore.queue.async { SnippetStore.write(items) }
+        SnippetStore.queue.async { [weak self] in
+            let failure = SnippetStore.write(items)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, !self.storageBlocked else { return }
+                    if let failure {
+                        self.storageError = "Couldn’t save snippets: \(failure)"
+                    } else if self.storageError?.hasPrefix("Couldn’t save") == true {
+                        self.storageError = nil
+                    }
+                }
+            }
+        }
     }
 
+    /// Editing is possible once the file is loaded and safe to overwrite.
+    var canEdit: Bool { isLoaded && !storageBlocked }
+
     func save(_ item: SnippetItem) {
+        guard canEdit else { return }
         if let index = snippets.firstIndex(where: { $0.id == item.id }) {
             snippets[index] = item
         } else {
@@ -71,19 +99,15 @@ final class SnippetsModule: NotchModule, ObservableObject {
         persist()
     }
 
-    func confirmDelete(_ item: SnippetItem) {
-        let alert = NSAlert()
-        alert.messageText = "Delete this snippet?"
-        alert.informativeText = "\u{201C}\(item.trigger)\u{201D} will be removed permanently."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Delete")
-        alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn { delete(item.id) }
-    }
-
     func delete(_ id: UUID) {
+        guard canEdit else { return }
         snippets.removeAll { $0.id == id }
         persist()
+    }
+
+    /// Triggers other than `id`'s, for validation in the editor.
+    func otherTriggers(excluding id: UUID, enabledOnly: Bool) -> [String] {
+        snippets.filter { $0.id != id && (!enabledOnly || $0.enabled) }.map(\.trigger)
     }
 
     // MARK: - Exclusions
@@ -133,17 +157,58 @@ final class SnippetsModule: NotchModule, ObservableObject {
     }
 }
 
+/// Re-checks Accessibility trust once a second while a snippets view is on screen,
+/// so the permission banner disappears as soon as access is granted.
+@MainActor
+private final class SnippetsTrustWatcher: ObservableObject {
+    @Published private(set) var trusted = Permissions.isGranted(.accessibility)
+    private var timer: Timer?
+
+    func begin() {
+        guard timer == nil else { return }
+        trusted = Permissions.isGranted(.accessibility)
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let now = Permissions.isGranted(.accessibility)
+                if now != self.trusted { self.trusted = now }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func end() {
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
+private struct SnippetsStorageBanner: View {
+    @ObservedObject var module: SnippetsModule
+    var body: some View {
+        if let error = module.storageError {
+            Label(error, systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+                .help(error)
+        }
+    }
+}
+
 // MARK: - Tab
 
 private struct SnippetsTab: View {
     @ObservedObject var module: SnippetsModule
+    @StateObject private var trust = SnippetsTrustWatcher()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if !Permissions.isGranted(.accessibility) {
+            if !trust.trusted {
                 HStack(spacing: 6) {
-                    Image(systemName: "lock.shield")
-                    Text("Accessibility lets snippets expand as you type and paste on click.")
+                    Image(systemName: "lock.shield").foregroundStyle(Theme.accent)
+                    Text("Grant Accessibility so snippets expand as you type and paste on click.")
                         .lineLimit(2)
                     Spacer(minLength: 4)
                     Button("Grant") { Permissions.request(.accessibility) }
@@ -152,10 +217,17 @@ private struct SnippetsTab: View {
                 .font(.system(size: 10))
                 .foregroundStyle(Theme.secondary)
             }
-            ScrollView(.vertical, showsIndicators: false) {
-                SnippetListView(module: module, insertOnTap: true)
+            SnippetsStorageBanner(module: module)
+            if module.isLoaded {
+                ScrollView(.vertical, showsIndicators: false) {
+                    SnippetListView(module: module, insertOnTap: true)
+                }
+            } else {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .onAppear { trust.begin() }
+        .onDisappear { trust.end() }
     }
 }
 
@@ -167,12 +239,19 @@ private struct SnippetsSettings: View {
     var body: some View {
         Form {
             Section("Snippets") {
+                SnippetsStorageBanner(module: module)
                 SnippetListView(module: module, insertOnTap: false)
             }
             Section("Variables") {
                 Text("{date}, {time} and {clipboard} are filled in when the snippet is used. {cursor} sets where the caret stops.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Text("A trigger expands the moment its last character is typed, in any app, as long as Accessibility is granted. Expansion pastes the text and then restores your clipboard. Snippets never expand inside Better Notch or in password fields.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if !Permissions.isGranted(.accessibility) {
+                    Button("Grant Accessibility") { Permissions.request(.accessibility) }
+                }
             }
             Section("Excluded apps") {
                 ExcludedAppsEditor()
@@ -265,23 +344,25 @@ private struct SnippetListView: View {
                     editing = SnippetItem(trigger: "", text: "")
                     creating = true
                 }
+                .accessibilityLabel("New snippet")
+                .disabled(!module.canEdit)
             }
 
             if creating, let draft = editing {
-                SnippetEditorRow(item: draft, isNew: true, onSave: finish, onCancel: cancel)
+                SnippetEditorRow(item: draft, isNew: true, module: module, onSave: finish, onCancel: cancel)
             }
 
             ForEach(shown) { item in
                 if editing?.id == item.id && !creating {
-                    SnippetEditorRow(item: item, isNew: false, onSave: finish, onCancel: cancel)
+                    SnippetEditorRow(item: item, isNew: false, module: module, onSave: finish, onCancel: cancel)
                 } else {
-                    SnippetRow(item: item, insertOnTap: insertOnTap,
+                    SnippetRow(item: item, insertOnTap: insertOnTap, canEdit: module.canEdit,
                                onInsert: { module.insert(item) },
                                onEdit: {
                                    creating = false
                                    editing = item
                                },
-                               onDelete: { module.confirmDelete(item) },
+                               onDelete: { module.delete(item.id) },
                                onToggle: { on in
                                    var updated = item
                                    updated.enabled = on
@@ -291,7 +372,7 @@ private struct SnippetListView: View {
             }
 
             if shown.isEmpty {
-                Text(module.snippets.isEmpty ? "No snippets yet. Tap + to add one." : "No snippets match.")
+                Text(module.snippets.isEmpty ? "No snippets yet. Click + to add one." : "No snippets match.")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -315,12 +396,15 @@ private struct SnippetListView: View {
 private struct SnippetRow: View {
     let item: SnippetItem
     let insertOnTap: Bool
+    let canEdit: Bool
     let onInsert: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
     let onToggle: (Bool) -> Void
 
     @State private var hover = false
+    /// Two-step delete: the first click arms it, the second (within a few seconds) deletes.
+    @State private var confirmingDelete = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -333,16 +417,29 @@ private struct SnippetRow: View {
                     .font(.system(size: 10))
                     .foregroundStyle(Theme.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
+            .help(item.text)
             Spacer(minLength: 6)
-            if hover || !insertOnTap {
+            if confirmingDelete {
+                Button("Delete") { onDelete() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                    .accessibilityLabel("Confirm delete \(item.trigger)")
+                Button("Cancel") { confirmingDelete = false }
+                    .controlSize(.small)
+            } else if canEdit && (hover || !insertOnTap) {
                 Toggle("", isOn: Binding(get: { item.enabled }, set: onToggle))
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .labelsHidden()
                     .help(item.enabled ? "Disable expansion" : "Enable expansion")
+                    .accessibilityLabel("Expand \(item.trigger)")
                 NotchIconButton(symbol: "pencil", size: 22, help: "Edit", action: onEdit)
-                NotchIconButton(symbol: "trash", size: 22, help: "Delete", tint: .red, action: onDelete)
+                    .accessibilityLabel("Edit \(item.trigger)")
+                NotchIconButton(symbol: "trash", size: 22, help: "Delete", tint: .red) { confirmingDelete = true }
+                    .accessibilityLabel("Delete \(item.trigger)")
             }
         }
         .padding(.horizontal, 10)
@@ -351,27 +448,50 @@ private struct SnippetRow: View {
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .onTapGesture {
-            if insertOnTap { onInsert() } else { onEdit() }
+            guard !confirmingDelete else { return }
+            if insertOnTap { onInsert() } else if canEdit { onEdit() }
         }
-        .help(insertOnTap ? "Click to paste into the app in front" : "")
+        .task(id: confirmingDelete) {
+            guard confirmingDelete else { return }
+            try? await Task.sleep(for: .seconds(4))
+            if !Task.isCancelled { confirmingDelete = false }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAction(named: insertOnTap ? "Paste" : "Edit") {
+            if insertOnTap { onInsert() } else if canEdit { onEdit() }
+        }
     }
 }
 
 private struct SnippetEditorRow: View {
     @State private var draft: SnippetItem
     let isNew: Bool
+    @ObservedObject var module: SnippetsModule
     let onSave: (SnippetItem) -> Void
     let onCancel: () -> Void
 
-    init(item: SnippetItem, isNew: Bool, onSave: @escaping (SnippetItem) -> Void, onCancel: @escaping () -> Void) {
+    init(item: SnippetItem, isNew: Bool, module: SnippetsModule,
+         onSave: @escaping (SnippetItem) -> Void, onCancel: @escaping () -> Void) {
         _draft = State(initialValue: item)
         self.isNew = isNew
+        self.module = module
         self.onSave = onSave
         self.onCancel = onCancel
     }
 
+    private var trigger: String { draft.trigger.trimmingCharacters(in: .whitespaces) }
+
+    private var problem: String? {
+        SnippetTriggerCheck.error(trigger, others: module.otherTriggers(excluding: draft.id, enabledOnly: false))
+    }
+
+    private var warning: String? {
+        guard draft.enabled else { return nil }
+        return SnippetTriggerCheck.warning(trigger, others: module.otherTriggers(excluding: draft.id, enabledOnly: true))
+    }
+
     private var valid: Bool {
-        !draft.trigger.trimmingCharacters(in: .whitespaces).isEmpty
+        !trigger.isEmpty && problem == nil
             && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -381,21 +501,32 @@ private struct SnippetEditorRow: View {
                 TextField("Trigger, e.g. ;sig", text: $draft.trigger)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11, design: .monospaced))
+                    .accessibilityLabel("Trigger")
                 Toggle("On", isOn: $draft.enabled)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
+                    .help("Expand this trigger while typing")
             }
             TextField("Expands to… {date} {time} {clipboard} {cursor}", text: $draft.text, axis: .vertical)
                 .lineLimit(1...4)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11))
+                .accessibilityLabel("Expansion text")
+            if let message = problem ?? warning {
+                Label(message, systemImage: problem != nil ? "xmark.octagon" : "exclamationmark.triangle")
+                    .font(.system(size: 10))
+                    .foregroundStyle(problem != nil ? .red : .orange)
+                    .lineLimit(2)
+                    .help(message)
+            }
             HStack {
                 Spacer()
                 Button("Cancel", action: onCancel)
                     .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
                 Button(isNew ? "Add" : "Save") {
                     var out = draft
-                    out.trigger = out.trigger.trimmingCharacters(in: .whitespaces)
+                    out.trigger = trigger
                     onSave(out)
                 }
                 .buttonStyle(.borderedProminent)

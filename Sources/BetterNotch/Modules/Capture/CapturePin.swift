@@ -7,9 +7,11 @@ enum CapturePinManager {
 
     static var count: Int { panels.count }
 
-    static func pin(image: NSImage, source: URL? = nil) {
-        let screen = NSScreen.main ?? NSScreen.screens[0]
+    @discardableResult
+    static func pin(image: NSImage, source: URL? = nil) -> Bool {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return false }
         var size = image.size
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return false }
         // Retina screenshots report pixel size / backing scale; shrink very large ones to fit comfortably.
         let maxSide = min(screen.visibleFrame.width, screen.visibleFrame.height) * 0.7
         if max(size.width, size.height) > maxSide { let f = maxSide / max(size.width, size.height); size = NSSize(width: size.width * f, height: size.height * f) }
@@ -18,22 +20,20 @@ enum CapturePinManager {
         let panel = CapPinPanel(image: image, source: source, frame: NSRect(origin: origin, size: size))
         panels.append(panel)
         panel.orderFrontRegardless()
-    }
-
-    static func pin(url: URL) {
-        if let image = NSImage(contentsOf: url) { pin(image: image, source: url) }
+        return true
     }
 
     @discardableResult
     static func pinClipboard() -> Bool {
         guard let image = CaptureStore.clipboardImage() else { return false }
-        pin(image: image)
-        return true
+        return pin(image: image)
     }
 
     static func remove(_ panel: CapPinPanel) { panels.removeAll { $0 === panel } }
 
     static func closeAll() { panels.forEach { $0.close() }; panels.removeAll() }
+
+    static func restoreInteraction() { panels.forEach { $0.ignoresMouseEvents = false } }
 }
 
 final class CapPinPanel: NSPanel {
@@ -62,11 +62,15 @@ final class CapPinPanel: NSPanel {
 
     override func close() {
         super.close()
-        Task { @MainActor in CapturePinManager.remove(self) }
+        CapturePinManager.remove(self)
     }
 
     func resize(by factor: CGFloat) {
-        let new = NSSize(width: max(60, frame.width * factor), height: max(60, frame.height * factor))
+        guard factor.isFinite, let screen = screen ?? NSScreen.main else { return }
+        let current = max(frame.width, frame.height)
+        let maxSide = min(screen.visibleFrame.width, screen.visibleFrame.height) * 0.9
+        let scale = min(maxSide, max(60, current * factor)) / current
+        let new = NSSize(width: frame.width * scale, height: frame.height * scale)
         let center = NSPoint(x: frame.midX, y: frame.midY)
         setFrame(NSRect(x: center.x - new.width / 2, y: center.y - new.height / 2, width: new.width, height: new.height), display: true)
     }
@@ -74,13 +78,13 @@ final class CapPinPanel: NSPanel {
     func resetSize() {
         let center = NSPoint(x: frame.midX, y: frame.midY)
         setFrame(NSRect(x: center.x - originalSize.width / 2, y: center.y - originalSize.height / 2,
-                        width: originalSize.width, height: originalSize.height), display: true, animate: true)
+                        width: originalSize.width, height: originalSize.height), display: true,
+                 animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     }
 }
 
 private final class CapPinView: NSView {
     unowned let panel: CapPinPanel
-    private var clickThrough = false
 
     init(panel: CapPinPanel) {
         self.panel = panel
@@ -90,9 +94,13 @@ private final class CapPinView: NSView {
         layer?.masksToBounds = true
         layer?.borderColor = NSColor.white.withAlphaComponent(0.25).cgColor
         layer?.borderWidth = 0.5
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+        setAccessibilityLabel("Pinned image")
+        setAccessibilityHelp("Press Escape to close, or open the context menu for image actions.")
     }
 
-    required init?(coder: NSCoder) { fatalError() }
+    required init?(coder: NSCoder) { nil }
 
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -140,9 +148,9 @@ private final class CapPinView: NSView {
         }
         opacity.submenu = sub
         m.addItem(opacity)
-        add("Actual Size", #selector(actualSize))
+        add("Reset Size", #selector(actualSize))
         let click = NSMenuItem(title: "Click-through", action: #selector(toggleClickThrough), keyEquivalent: "")
-        click.target = self; click.state = clickThrough ? .on : .off
+        click.target = self
         m.addItem(click)
         m.addItem(.separator())
         add("Close Pin", #selector(closePin))
@@ -156,16 +164,20 @@ private final class CapPinView: NSView {
     @objc private func closePin() { panel.close() }
     @objc private func setOpacity(_ item: NSMenuItem) { panel.alphaValue = CGFloat((item.representedObject as? Int) ?? 100) / 100 }
     @objc private func toggleClickThrough() {
-        clickThrough.toggle()
-        panel.ignoresMouseEvents = clickThrough
-        if clickThrough { panel.alphaValue = min(panel.alphaValue, 0.7) } // visual cue; use "Pin Clipboard"/close-all to dismiss
+        let confirmation = NSAlert()
+        confirmation.messageText = "Make this pin click-through?"
+        confirmation.informativeText = "Choose Restore Pin Interaction in Capture to use this pin again."
+        confirmation.addButton(withTitle: "Enable Click-through")
+        confirmation.addButton(withTitle: "Cancel")
+        if confirmation.runModal() == .alertFirstButtonReturn { panel.ignoresMouseEvents = true }
     }
 
     @objc private func saveCopy() {
-        guard let data = CaptureStore.pngData(panel.pinImage) else { return }
+        let image = panel.pinImage
         Task {
             do {
                 let url = try await Task.detached {
+                    guard let data = CaptureStore.pngData(image) else { throw CocoaError(.fileWriteUnknown) }
                     let url = CaptureStore.newURL(prefix: "Pinned", ext: "png", in: CaptureStore.screenshotFolder)
                     try data.write(to: url, options: .withoutOverwriting)
                     return url

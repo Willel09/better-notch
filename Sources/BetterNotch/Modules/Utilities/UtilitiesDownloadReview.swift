@@ -39,7 +39,7 @@ struct UtilitiesDownload: Identifiable, Equatable, Sendable {
 
     static func scan(folders: [URL], olderThan days: Int) -> (downloads: [Self], unavailable: Int) {
         let cutoff = cutoff(days: days)
-        var downloads: [Self] = []
+        var downloads: [URL: Self] = [:]
         var unavailable = 0
         for folder in folders {
             guard !Task.isCancelled else { break }
@@ -54,10 +54,10 @@ struct UtilitiesDownload: Identifiable, Equatable, Sendable {
                 guard !Task.isCancelled else { break }
                 guard !forbiddenExtensions.contains(url.pathExtension.lowercased()),
                       let download = Self(url: url, cutoff: cutoff) else { continue }
-                downloads.append(download)
+                downloads[download.url] = download
             }
         }
-        return (downloads.sorted { ($0.activity, $0.url.path) < ($1.activity, $1.url.path) }, unavailable)
+        return (downloads.values.sorted { ($0.activity, $0.url.path) < ($1.activity, $1.url.path) }, unavailable)
     }
 
     static func stillMatches(_ downloads: [Self], olderThan days: Int) -> Bool {
@@ -92,7 +92,9 @@ final class UtilitiesDownloadPreferences: ObservableObject {
 
     var folders: [URL] {
         let paths = (try? JSONDecoder().decode([String].self, from: pathsData)) ?? []
-        return paths.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        return Array(Set(paths.filter { $0.hasPrefix("/") }.map {
+            URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL
+        })).sorted { $0.path < $1.path }
     }
 
     func addFolders() {

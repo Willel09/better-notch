@@ -93,7 +93,7 @@ final class TasksModule: NotchModule, ObservableObject {
                 self.refreshReminders()
             }
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
         refreshReminders()
@@ -152,11 +152,14 @@ final class TasksModule: NotchModule, ObservableObject {
                     self.error = "Couldn’t load this Reminders list."
                     return
                 }
+                self.error = nil
                 self.recentlyCompleted = Set(completed.map(\.id))
                 self.reminderItems = entries + completed
             }
         }
     }
+
+    fileprivate func accessChanged() { refreshReminders() }
 
     fileprivate func load() {
         guard !busy else { return }
@@ -386,14 +389,14 @@ private struct TasksNotchView: View {
                         .controlSize(.small)
                 }
                 if let error = module.error {
-                    Text(error).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(2)
+                    Text(error).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(2).help(error)
                     if !module.ready { Button("Retry loading tasks") { module.load() }.controlSize(.small) }
                 }
                 if showTrash {
                     Text("Deleted tasks are kept for 7 days.").foregroundStyle(Theme.secondary)
                     taskList(module.trash, empty: "Trash is empty.")
                 } else if !module.listID.isEmpty && !module.hasReminderAccess {
-                    PermissionNeededView(kind: .reminders)
+                    EventKitAccessView(type: .reminder) { module.accessChanged() }
                 } else if !module.listID.isEmpty && module.list == nil {
                     Text("Choose an available Reminders list in Tasks settings.").foregroundStyle(Theme.secondary)
                 } else {
@@ -470,11 +473,13 @@ private struct TasksNotchView: View {
                             .disabled(!editable)
                         }
                         Text(item.title).strikethrough(item.completed).opacity(item.completed ? 0.55 : 1).lineLimit(1)
+                            .help(item.title)
                         Spacer(minLength: 0)
                         if let due = item.dueDate {
                             Text(due.formatted(.dateTime.month(.abbreviated).day()))
                                 .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(Theme.secondary)
+                                .foregroundStyle(!item.completed && !showTrash && due < Calendar.current.startOfDay(for: Date())
+                                                 ? Color.orange : Theme.secondary)
                                 .padding(.horizontal, 6).padding(.vertical, 3)
                                 .background(Theme.card, in: Capsule())
                                 .accessibilityLabel("Due \(due.formatted(date: .abbreviated, time: .omitted))")
@@ -513,6 +518,7 @@ private struct TasksWidget: View {
                 ForEach(Array(open.prefix(3))) { item in
                     Text(item.title).foregroundStyle(Theme.secondary).lineLimit(1)
                 }
+                if open.isEmpty && module.ready { Text("All done").foregroundStyle(Theme.secondary) }
             }
         }
         .font(.system(size: 11))
@@ -539,7 +545,7 @@ private struct TasksSettings: View {
                 Text("Choose a Reminders list to edit it from the notch. Local tasks stay on this Mac.")
                     .foregroundStyle(.secondary)
                 if !module.hasReminderAccess {
-                    PermissionNeededView(kind: .reminders)
+                    EventKitAccessView(type: .reminder, compact: true) { module.accessChanged() }
                 }
             }
         }

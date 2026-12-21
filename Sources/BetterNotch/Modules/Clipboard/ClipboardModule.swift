@@ -58,8 +58,15 @@ public final class ClipboardModule: NotchModule, ObservableObject {
     let hasNotchTab = true
     let preferredHeight: CGFloat = 240
 
-    @Published public private(set) var items: [Item] = []
+    @Published public private(set) var items: [Item] = [] { didSet { revision &+= 1 } }
+    /// Bumped on every history change so views can cache filtered lists cheaply.
+    @Published fileprivate private(set) var revision = 0
     @AppStorage(prefKey("clipboard", "limit")) fileprivate var limit = 200
+    /// Shortcut registration results, shown in settings when another app already owns the combo.
+    @Published fileprivate private(set) var openShortcutConflict = false
+    @Published fileprivate private(set) var plainShortcutConflict = false
+    /// Texts larger than this are not recorded (they stay on the clipboard) so history memory stays bounded.
+    fileprivate static let maxTextBytes = 2 * 1024 * 1024
     @AppStorage(prefKey("clipboard", "autoClean")) fileprivate var autoClean = false
     @AppStorage(prefKey("clipboard", "autoClearMinutes")) fileprivate var autoClearMinutes = 0
     @AppStorage(prefKey("clipboard", "pasteOnClick")) fileprivate var pasteOnClick = false
@@ -160,6 +167,8 @@ public final class ClipboardModule: NotchModule, ObservableObject {
         timer = nil
         openHotKey = nil
         plainHotKey = nil
+        openShortcutConflict = false
+        plainShortcutConflict = false
         pasteWork?.cancel()
         pasteWork = nil
         session = nil
@@ -356,18 +365,30 @@ public final class ClipboardModule: NotchModule, ObservableObject {
     fileprivate func bindShortcuts() {
         openHotKey = nil
         plainHotKey = nil
+        openShortcutConflict = false
+        plainShortcutConflict = false
         guard session != nil else { return }
         if let shortcut = Shortcut.load(Self.openKey, default: Self.defaultOpen) {
             openHotKey = HotKey(keyCode: shortcut.keyCode, modifiers: shortcut.flags) { [weak self] in
                 guard let self, self.session != nil else { return }
                 Notch.open(tab: self.id)
             }
+            openShortcutConflict = openHotKey == nil
         }
         if let shortcut = Shortcut.load(Self.plainKey, default: Self.defaultPlain) {
             plainHotKey = HotKey(keyCode: shortcut.keyCode, modifiers: shortcut.flags) { [weak self] in
+                guard self?.session != nil else { return }
                 self?.pastePlainText()
             }
+            plainShortcutConflict = plainHotKey == nil
         }
+    }
+
+    /// Unpinned items that a new limit would delete right away.
+    fileprivate func itemsDropped(byLimit newLimit: Int) -> Int {
+        let pinned = items.lazy.filter(\.isPinned).count
+        let unpinned = items.count - pinned
+        return max(0, unpinned - max(0, min(newLimit, 500) - pinned))
     }
 
     private func isIgnored(_ pasteboard: NSPasteboard) -> Bool {
@@ -414,6 +435,7 @@ public final class ClipboardModule: NotchModule, ObservableObject {
                 }
             }
         } else if let text = pasteboard.string(forType: .string) ?? pasteboard.string(forType: .URL),
+                  text.utf8.count <= Self.maxTextBytes,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   pasteboard.changeCount == count {
             let cleaned = autoClean ? Self.cleanURL(text) : text
@@ -704,31 +726,77 @@ private enum ClipboardHistoryStore {
     }
 }
 
+private struct ClipboardFilterKey: Equatable {
+    let query: String
+    let revision: Int
+}
+
 private struct ClipboardHistoryView: View {
     @ObservedObject var module: ClipboardModule
     @State private var search = ""
-    @State private var hovered: UUID?
+    /// Row under the pointer or picked with the arrow keys; drives the highlight and the preview.
+    @State private var current: UUID?
+    /// Filtered, pinned-first list. Cached so hovering does not re-scan the whole history.
+    @State private var ordered: [ClipboardModule.Item]
+
+    init(module: ClipboardModule) {
+        self.module = module
+        _ordered = State(initialValue: Self.filter(module.items, query: ""))
+    }
 
     var body: some View {
         if module.isLocked {
             ClipboardLockedView(module: module)
         } else {
             content
+                .task(id: ClipboardFilterKey(query: search.trimmingCharacters(in: .whitespacesAndNewlines),
+                                             revision: module.revision)) {
+                    let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+                    // Debounce typing; history changes with an empty query apply at once.
+                    if !query.isEmpty {
+                        try? await Task.sleep(for: .milliseconds(120))
+                        guard !Task.isCancelled else { return }
+                    }
+                    ordered = Self.filter(module.items, query: query)
+                    if let current, !ordered.contains(where: { $0.id == current }) { self.current = nil }
+                }
         }
     }
 
+    private static func filter(_ items: [ClipboardModule.Item], query: String) -> [ClipboardModule.Item] {
+        let matches = query.isEmpty ? items : items.filter { $0.matches(query) }
+        return matches.filter(\.isPinned) + matches.filter { !$0.isPinned }
+    }
+
+    private func move(_ step: Int) {
+        guard !ordered.isEmpty else { return }
+        let index = ordered.firstIndex { $0.id == current }.map { $0 + step } ?? (step > 0 ? 0 : ordered.count - 1)
+        current = ordered[max(0, min(ordered.count - 1, index))].id
+    }
+
+    private var emptyText: String {
+        if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "No matching items." }
+        return module.paused ? "Recording is paused. New copies are not saved." : "Copied items appear here."
+    }
+
     private var content: some View {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = query.isEmpty ? module.items : module.items.filter { $0.matches(query) }
-        let ordered = matches.filter(\.isPinned) + matches.filter { !$0.isPinned }
-        let focused = ordered.first { $0.id == hovered } ?? ordered.first
+        let focused = ordered.first { $0.id == current } ?? ordered.first
         return HStack(alignment: .top, spacing: 8) {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Theme.secondary)
+                        .accessibilityHidden(true)
                     TextField("Search clipboard history", text: $search)
                         .textFieldStyle(.plain)
                         .accessibilityLabel("Search clipboard history")
+                        .onSubmit { if let focused { module.copy(focused, allowPaste: true) } }
+                        .onKeyPress(.downArrow) { move(1); return .handled }
+                        .onKeyPress(.upArrow) { move(-1); return .handled }
+                        .onKeyPress(.escape) {
+                            guard !search.isEmpty else { return .ignored }
+                            search = ""
+                            return .handled
+                        }
                     if module.paused {
                         Button { module.paused = false } label: {
                             Label("Paused", systemImage: "pause.circle.fill").font(.system(size: 10, weight: .semibold))
@@ -745,37 +813,22 @@ private struct ClipboardHistoryView: View {
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 9))
 
                 if ordered.isEmpty {
-                    Text(query.isEmpty ? "Copied items appear here." : "No matching items.")
+                    Text(emptyText)
                         .foregroundStyle(Theme.secondary)
+                        .multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 3) {
-                            ForEach(ordered) { item in
-                                HStack(spacing: 6) {
-                                    Button { module.copy(item, allowPaste: true) } label: {
-                                        ClipboardHistoryLabel(item: item)
-                                            .lineLimit(1)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .padding(7)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("Copy \(item.title)")
-                                    NotchIconButton(symbol: item.isPinned ? "pin.fill" : "pin",
-                                                    help: item.isPinned ? "Unpin" : "Pin",
-                                                    tint: item.isPinned ? Theme.accent : .white) { module.togglePin(item) }
-                                        .accessibilityLabel(item.isPinned ? "Unpin item" : "Pin item")
-                                    NotchIconButton(symbol: "trash", help: "Delete") { module.delete(item) }
-                                        .accessibilityLabel("Delete item")
-                                }
-                                .padding(.trailing, 4)
-                                .background(item.id == focused?.id && module.showPreview ? Theme.cardHover : Theme.card,
-                                            in: RoundedRectangle(cornerRadius: 8))
-                                .onHover { inside in
-                                    if inside { hovered = item.id }
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 3) {
+                                ForEach(ordered) { item in
+                                    row(item, highlighted: item.id == (current ?? focused?.id))
+                                        .id(item.id)
                                 }
                             }
+                        }
+                        .onChange(of: current) {
+                            if let current { proxy.scrollTo(current) }
                         }
                     }
                 }
@@ -787,6 +840,33 @@ private struct ClipboardHistoryView: View {
             }
         }
         .font(.system(size: 12))
+    }
+
+    private func row(_ item: ClipboardModule.Item, highlighted: Bool) -> some View {
+        HStack(spacing: 6) {
+            Button { module.copy(item, allowPaste: true) } label: {
+                ClipboardHistoryLabel(item: item)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(7)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(module.pasteOnClick ? "Paste \(item.title)" : "Copy \(item.title)")
+            .accessibilityLabel("\(module.pasteOnClick ? "Paste" : "Copy") \(item.title)")
+            NotchIconButton(symbol: item.isPinned ? "pin.fill" : "pin",
+                            help: item.isPinned ? "Unpin" : "Pin",
+                            tint: item.isPinned ? Theme.accent : .white) { module.togglePin(item) }
+                .accessibilityLabel(item.isPinned ? "Unpin item" : "Pin item")
+            NotchIconButton(symbol: "trash", help: "Delete") { module.delete(item) }
+                .accessibilityLabel("Delete item")
+        }
+        .padding(.trailing, 4)
+        .background(highlighted ? Theme.cardHover : Theme.card, in: RoundedRectangle(cornerRadius: 8))
+        .onHover { inside in
+            if inside { current = item.id }
+        }
     }
 }
 
@@ -879,7 +959,12 @@ private struct ClipboardPreviewPane: View {
             let lines = t.split(separator: "\n", omittingEmptySubsequences: false).count
             return lines > 1 ? "\(t.count) chars · \(lines) lines" : "\(t.count) chars"
         case .image(let data):
-            if let rep = NSBitmapImageRep(data: data) { return "\(rep.pixelsWide)×\(rep.pixelsHigh)" }
+            // Header-only read: no full decode on every hover.
+            if let source = CGImageSourceCreateWithData(data as CFData, nil),
+               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int {
+                return "\(w)×\(h)"
+            }
             return ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
         case .files(let urls): return urls.count == 1 ? "1 file" : "\(urls.count) files"
         }
@@ -899,10 +984,16 @@ private struct ClipboardHistoryWidget: View {
             NotchLabel(text: module.title)
             if module.isLocked {
                 Button { module.unlock() } label: {
-                    Label("Locked — tap to unlock", systemImage: "lock.fill")
+                    Label("Locked · Unlock", systemImage: "lock.fill")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(Theme.secondary)
+                .help("Unlock clipboard history with Touch ID or your password")
+                if let error = module.lockError {
+                    Text(error).font(.system(size: 9)).foregroundStyle(.orange).lineLimit(2).help(error)
+                }
             } else {
                 if module.items.isEmpty {
                     Text(module.paused ? "Recording paused" : "No copied items").foregroundStyle(Theme.secondary)
@@ -945,13 +1036,47 @@ private struct ClipboardHistorySettings: View {
     @ObservedObject var module: ClipboardModule
     @State private var confirmClear = false
     @State private var confirmDiskDelete = false
+    /// A lower limit that would delete items right away waits here for confirmation.
+    @State private var pendingLimit: Int?
+
+    private var limitChoices: [Int] {
+        Array(Set([25, 50, 100, 200, 300, 500, module.limit])).sorted()
+    }
+
+    private var limitBinding: Binding<Int> {
+        Binding(get: { module.limit }, set: { newValue in
+            if module.itemsDropped(byLimit: newValue) > 0 {
+                pendingLimit = newValue
+            } else {
+                module.limit = newValue
+                module.trimHistory()
+            }
+        })
+    }
 
     var body: some View {
         Form {
             Section("History") {
-                Stepper("History limit: \(module.limit)", value: $module.limit, in: 1...500)
-                    .onChange(of: module.limit) { module.trimHistory() }
-                Text("Pinned items are kept when history is trimmed.")
+                Picker("Keep up to", selection: limitBinding) {
+                    ForEach(limitChoices, id: \.self) { Text("\($0) items").tag($0) }
+                }
+                .confirmationDialog("Lower the history limit?",
+                                    isPresented: Binding(get: { pendingLimit != nil }, set: { if !$0 { pendingLimit = nil } })) {
+                    Button("Delete Oldest Items", role: .destructive) {
+                        if let value = pendingLimit {
+                            module.limit = value
+                            module.trimHistory()
+                        }
+                        pendingLimit = nil
+                    }
+                    Button("Cancel", role: .cancel) { pendingLimit = nil }
+                } message: {
+                    if let value = pendingLimit {
+                        let n = module.itemsDropped(byLimit: value)
+                        Text("\(n) oldest unpinned \(n == 1 ? "item" : "items") will be deleted now.")
+                    }
+                }
+                Text("Pinned items are kept when history is trimmed. Texts over 2 MB are not recorded.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Pause recording", isOn: $module.paused)
                 Toggle("Automatically remove tracking parameters from copied links", isOn: $module.autoClean)
@@ -967,6 +1092,8 @@ private struct ClipboardHistorySettings: View {
                 Button("Clear unpinned history…") { confirmClear = true }
                     .confirmationDialog("Remove all unpinned items?", isPresented: $confirmClear) {
                         Button("Clear History", role: .destructive) { module.clearHistory(keepPinned: true) }
+                    } message: {
+                        Text("Pinned items stay. This can’t be undone.")
                     }
             }
             Section("Privacy") {
@@ -1025,7 +1152,12 @@ private struct ClipboardHistorySettings: View {
                         module.bindShortcuts()
                     }
                 }
-                Text("Pasting as plain text replaces the current clipboard with its text representation.")
+                if module.openShortcutConflict || module.plainShortcutConflict {
+                    Label("\(module.openShortcutConflict && module.plainShortcutConflict ? "Both shortcuts are" : "A shortcut is") already used by another app or feature. Record a different one.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                Text("Pasting as plain text replaces the current clipboard with its text representation and needs Accessibility.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

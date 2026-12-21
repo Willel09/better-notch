@@ -106,6 +106,7 @@ final class DisplaysModule: NotchModule, ObservableObject {
     private var pollID: UUID?
     private var revision = 0
     private var lastHUDLevel: Double?
+    private var tick = 0
 
     fileprivate var dimLimit: Double { min(max(maxDim, 0), 0.85) }
     fileprivate var builtIn: DisplaysScreen? { screens.first(where: \.builtIn) }
@@ -124,8 +125,14 @@ final class DisplaysModule: NotchModule, ObservableObject {
             }
         }
         let timer = Timer(timeInterval: 0.3, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.pollBrightness() }
+            Task { @MainActor in
+                guard let self else { return }
+                // Fast polling only feeds the HUD; without it a relaxed rate keeps the views current.
+                self.tick &+= 1
+                if self.showHUD || self.tick % 4 == 0 { self.pollBrightness() }
+            }
         }
+        timer.tolerance = 0.1
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
         updateScreens()
@@ -326,10 +333,12 @@ final class DisplaysModule: NotchModule, ObservableObject {
         [
             QuickAction(id: "displays.dimExternal", title: "Dim all external displays", symbol: "sun.min", keywords: ["brightness", "monitor"]) { [weak self] in
                 guard let self else { return }
-                for screen in self.screens where !screen.builtIn { self.dim(screen, to: self.dimLimit) }
+                for screen in self.screens where !screen.builtIn { self.dim(screen, to: min(self.dimLimit, 0.5)) }
             },
             QuickAction(id: "displays.resetDimming", title: "Reset display dimming", symbol: "sun.max", keywords: ["brightness", "monitor"]) { [weak self] in
-                self?.resetDimming()
+                guard let self, self.timer != nil else { return }
+                self.resetDimming()
+                self.persistDimming()
             }
         ]
     }
@@ -350,6 +359,7 @@ private struct DisplaysNotchView: View {
                             Label(module.displayName(screen), systemImage: screen.builtIn ? "laptopcomputer" : "display")
                                 .fontWeight(.semibold)
                                 .lineLimit(1)
+                                .help(module.displayName(screen))
                             if screen.builtIn {
                                 if let brightness = module.brightness {
                                     control("Brightness", value: brightness, range: 0...1) {
@@ -379,13 +389,14 @@ private struct DisplaysNotchView: View {
                          set: @escaping (Double) -> Void) -> some View {
         let fixed = range.lowerBound == range.upperBound
         return HStack(spacing: 8) {
-            Text(label).foregroundStyle(Theme.secondary).frame(width: 118, alignment: .leading)
+            Text(label).foregroundStyle(Theme.secondary).lineLimit(1).frame(width: 118, alignment: .leading)
             Slider(value: Binding(get: { value }, set: set), in: fixed ? 0...1 : range) {
                 Text(label)
             }
             .labelsHidden()
             .disabled(fixed)
             .tint(Theme.accent)
+            .accessibilityValue(value.formatted(.percent.precision(.fractionLength(0))))
             Text(value.formatted(.percent.precision(.fractionLength(0))))
                 .monospacedDigit()
                 .frame(width: 33, alignment: .trailing)
@@ -405,8 +416,15 @@ private struct DisplaysWidget: View {
                 Label(value.formatted(.percent.precision(.fractionLength(0))), systemImage: "sun.max.fill")
                     .foregroundStyle(Theme.accent)
                 NotchBar(value: value)
+            } else if module.builtIn == nil, let screen = module.screens.first {
+                Text(module.displayName(screen)).lineLimit(1).help(module.displayName(screen))
+                let level = 1 - module.dimLevel(for: screen.id)
+                Label(level.formatted(.percent.precision(.fractionLength(0))), systemImage: "sun.min.fill")
+                    .foregroundStyle(Theme.accent)
+                NotchBar(value: level)
+                Text("Software dimming").font(.system(size: 9)).foregroundStyle(Theme.tertiary)
             } else {
-                Text(module.builtIn == nil ? "No built-in display" : "Brightness unavailable")
+                Text(module.screens.isEmpty ? "No displays" : "Brightness unavailable")
                     .foregroundStyle(Theme.secondary)
             }
         }
@@ -434,10 +452,13 @@ private struct DisplaysSettings: View {
                 LabeledContent("Brightness down") {
                     ShortcutRecorder(key: DisplaysModule.downKey) { module.registerShortcut(DisplaysModule.downKey, direction: -1, shortcut: .some($0)) }
                 }
-                if !module.shortcutUnavailable.isEmpty {
-                    Text("A shortcut couldn’t be registered. Try another combination.").foregroundStyle(.secondary)
+                if module.shortcutUnavailable.contains(DisplaysModule.upKey) {
+                    Text("“Brightness up” couldn’t be registered. It may be in use by macOS or another app.").foregroundStyle(.secondary)
                 }
-                Text("Shortcuts act on the display under the pointer. External monitors use software dimming only (no DDC without private APIs).")
+                if module.shortcutUnavailable.contains(DisplaysModule.downKey) {
+                    Text("“Brightness down” couldn’t be registered. It may be in use by macOS or another app.").foregroundStyle(.secondary)
+                }
+                Text("Shortcuts act on the display under the pointer. The built-in panel uses the system brightness service (not a public API; if macOS changes it, only hardware brightness goes missing) and continues into software dimming at the minimum. External monitors use software dimming only: a black overlay, no hardware (DDC) control. Overlays disappear if Better Notch quits.")
                     .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("Maximum software dimming") {
                     Slider(value: $module.maxDim, in: 0...0.85)
@@ -449,6 +470,9 @@ private struct DisplaysSettings: View {
             Section("Display names") {
                 ForEach(module.screens) { screen in
                     TextField(screen.name, text: module.nameBinding(for: screen), prompt: Text(screen.name))
+                }
+                if module.screens.isEmpty {
+                    Text("Connected displays appear here while the module is enabled.").foregroundStyle(.secondary)
                 }
             }
         }

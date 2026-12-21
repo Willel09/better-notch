@@ -20,10 +20,13 @@ final class UpdatesModule: NotchModule, ObservableObject {
     @Published fileprivate private(set) var scanning = false
     @Published fileprivate private(set) var upgrading: Set<String> = []
     @Published fileprivate private(set) var status: String?
+    @Published fileprivate private(set) var scanNotes: [String] = []
+    @Published fileprivate private(set) var hasScanned = false
 
     private var running = false
     private var timer: Timer?
-    private var scanTask: Task<[UpdatesEntry], Never>?
+    private var scanTask: Task<UpdatesScanner.Report, Never>?
+    private let brewRunner = BrewRunner()
 
     fileprivate var ignored: [String: String] {
         (try? JSONDecoder().decode([String: String].self, from: ignoredData)) ?? [:]
@@ -48,6 +51,9 @@ final class UpdatesModule: NotchModule, ObservableObject {
         scanTask?.cancel()
         scanTask = nil
         scanning = false
+        brewRunner.cancelAll()
+        upgrading = []
+        operationID = nil
         status = nil
         LiveActivityCenter.shared.remove(id)
     }
@@ -69,11 +75,14 @@ final class UpdatesModule: NotchModule, ObservableObject {
             let result = await task.value
             guard let self, !task.isCancelled else { return }
             let previous = Set(updates.map(\.releaseKey))
-            updates = result
+            let hadScan = hasScanned
+            updates = result.entries
+            scanNotes = result.notes
+            hasScanned = true
             scanning = false
             scanTask = nil
             let newCount = visible.filter { !previous.contains($0.releaseKey) }.count
-            if newCount > 0 { flash("\(newCount) new") }
+            if hadScan && newCount > 0 { flash("\(newCount) new") }
         }
     }
 
@@ -87,32 +96,39 @@ final class UpdatesModule: NotchModule, ObservableObject {
 
     fileprivate func act(on update: UpdatesEntry) {
         switch update.source {
-        case .brew: upgrade([update])
+        case .brew: break // Brew actions go through the list’s confirmation.
         case .store:
             if let url = URL(string: "macappstore://showUpdatesPage") { NSWorkspace.shared.open(url) }
         case .sparkle:
-            if let url = update.appURL { NSWorkspace.shared.open(url) }
+            if let url = update.appURL, !NSWorkspace.shared.open(url) { status = "Couldn’t open \(update.name)." }
         }
     }
 
+    private var operationID: UUID?
+
     fileprivate func upgrade(_ entries: [UpdatesEntry]) {
-        guard running, !scanning, upgrading.isEmpty, !entries.isEmpty else { return }
+        guard running, !scanning, upgrading.isEmpty, !entries.isEmpty,
+              entries.allSatisfy({ $0.source == .brew && BrewParse.isPackageName($0.sourceID) }) else { return }
         upgrading = Set(entries.map(\.id))
+        let jobID = UUID()
+        operationID = jobID
         status = nil
-        let tokens = entries.map(\.sourceID)
-        // Let an active installation finish even if the module is disabled.
-        let task = Task.detached(priority: .userInitiated) {
-            UpdatesScanner.brew(["upgrade", "--cask"] + tokens).status == 0
-        }
-        Task { [weak self] in
-            let success = await task.value
-            guard let self else { return }
-            upgrading = []
-            guard running else { return }
-            status = success ? "Homebrew upgrade finished." : "Homebrew couldn’t complete the upgrade."
-            flash(success ? "Finished" : "Failed")
-            refresh()
-        }
+        brewRunner.enqueue(BrewRunner.Job(label: "Upgrading casks…",
+            steps: [.init(args: ["upgrade", "--cask", "--greedy", "--"] + entries.map(\.sourceID), echo: true)],
+            onLine: { [weak self] line in
+                guard let self, self.operationID == jobID else { return }
+                self.status = line
+            },
+            onDone: { [weak self] outputs in
+                guard let self, self.running, self.operationID == jobID else { return }
+                self.operationID = nil
+                self.upgrading = []
+                let success = outputs.first?.status == 0
+                self.status = success ? "Homebrew upgrade finished." :
+                    (outputs.first?.failureDetail ?? "Homebrew couldn’t complete the upgrade.")
+                self.flash(success ? "Finished" : "Failed")
+                self.refresh()
+            }))
     }
 
     private func flash(_ text: String) {
@@ -126,10 +142,16 @@ final class UpdatesModule: NotchModule, ObservableObject {
     func notchView() -> AnyView { AnyView(UpdatesList(module: self)) }
     func widgetView() -> AnyView? { AnyView(UpdatesWidget(module: self)) }
     func settingsView() -> AnyView? { AnyView(UpdatesSettings(module: self)) }
+    func quickActions() -> [QuickAction] {
+        [QuickAction(id: "updates.open", title: "Open App Updates", symbol: symbol) { Notch.open(tab: "updates") },
+         QuickAction(id: "updates.refresh", title: "Check for App Updates", symbol: "arrow.clockwise") { [weak self] in self?.refresh() }]
+    }
 }
 
 private struct UpdatesList: View {
     @ObservedObject var module: UpdatesModule
+    @State private var pending: [UpdatesEntry] = []
+    @State private var confirming = false
 
     var body: some View {
         let entries = module.visible
@@ -143,7 +165,7 @@ private struct UpdatesList: View {
                 }
                 Spacer()
                 if !casks.isEmpty {
-                    Button("Update all brew casks") { module.upgrade(casks) }
+                    Button("Update all casks") { confirm(casks) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(busy)
@@ -152,14 +174,16 @@ private struct UpdatesList: View {
                     .accessibilityLabel("Check for updates")
                     .disabled(busy)
             }
-            if let status = module.status {
+            if let status = module.status ?? module.scanNotes.first {
                 Text(status)
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.secondary)
+                    .lineLimit(1)
+                    .help(([status] + module.scanNotes.filter { $0 != status }).joined(separator: "\n"))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if entries.isEmpty {
-                Text(module.scanning ? "Checking for updates…" : "No available updates")
+                Text(module.scanning ? "Checking for updates…" : (module.scanNotes.isEmpty ? "No available updates" : "No updates found on the sources checked"))
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -172,7 +196,16 @@ private struct UpdatesList: View {
             }
         }
         .padding(.horizontal, 10)
+        .alert("Upgrade Homebrew casks?", isPresented: $confirming) {
+            Button("Upgrade", role: .destructive) { module.upgrade(pending); pending = [] }
+            Button("Cancel", role: .cancel) { pending = [] }
+        } message: {
+            Text(pending.count == 1 ? "Upgrade \(pending.first?.name ?? "this cask") on this Mac?"
+                 : "Upgrade \(pending.count) Homebrew casks on this Mac?")
+        }
     }
+
+    private func confirm(_ entries: [UpdatesEntry]) { pending = entries; confirming = true }
 
     private func row(_ entry: UpdatesEntry, busy: Bool) -> some View {
         HStack(spacing: 8) {
@@ -184,11 +217,12 @@ private struct UpdatesList: View {
             .frame(width: 26, height: 26)
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(entry.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                Text(entry.name).font(.system(size: 12, weight: .medium)).lineLimit(1).help(entry.name)
                 Text("\(entry.installed) → \(entry.available)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Theme.secondary)
                     .lineLimit(1)
+                    .help("\(entry.installed) → \(entry.available)")
             }
             Spacer()
             Text(entry.source.rawValue)
@@ -200,17 +234,20 @@ private struct UpdatesList: View {
             if module.upgrading.contains(entry.id) {
                 ProgressView().controlSize(.small).accessibilityLabel("Updating \(entry.name)")
             } else {
-                Button(entry.source == .brew ? "Update" : "Open") { module.act(on: entry) }
+                Button(entry.source == .brew ? "Update" : "Open") {
+                    if entry.source == .brew { confirm([entry]) } else { module.act(on: entry) }
+                }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .accessibilityLabel(entry.source == .store ? "Open App Store updates" :
                         "\(entry.source == .brew ? "Update" : "Open") \(entry.name)")
-                    .disabled(entry.source == .brew && busy)
+                    .disabled((entry.source == .brew && busy) || (entry.source == .sparkle && entry.appURL == nil))
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 8))
+        .contextMenu { Button("Ignore \(entry.name)") { module.setIgnored(entry.appKey, name: entry.name) } }
     }
 }
 
@@ -219,14 +256,15 @@ private struct UpdatesWidget: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("App Updates", systemImage: module.symbol).font(.system(size: 11, weight: .semibold))
-            Text(module.visible.count, format: .number)
+            Text("App Updates").font(.system(size: 11, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.75)
+            Text(module.hasScanned ? module.visible.count.formatted() : "—")
                 .font(.system(size: 26, weight: .semibold, design: .rounded))
                 .foregroundStyle(Theme.accent)
-            Text(module.scanning ? "Checking…" : "Available")
+            Text(module.scanning ? "Checking…" : (module.scanNotes.isEmpty ? "Available" : "Partial check"))
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.secondary)
         }
+        .help(module.scanNotes.joined(separator: "\n"))
     }
 }
 
@@ -236,16 +274,23 @@ private struct UpdatesSettings: View {
     var body: some View {
         let ignored = module.ignored
         Form {
-            Picker("Check for updates every", selection: $module.intervalHours) {
-                ForEach([1, 3, 6, 12, 24], id: \.self) { hours in
-                    Text(hours == 1 ? "1 hour" : "\(hours) hours").tag(hours)
+            Section("Update checks") {
+                Picker("Check for updates every", selection: $module.intervalHours) {
+                    ForEach([1, 3, 6, 12, 24], id: \.self) { hours in
+                        Text(hours == 1 ? "1 hour" : "\(hours) hours").tag(hours)
+                    }
                 }
+                Button("Check Now") { module.refresh() }.disabled(module.scanning || !module.upgrading.isEmpty)
+                Text("App Store checks use mas when installed. Sparkle checks use HTTPS feeds; open the app to install a Sparkle update.")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(module.scanNotes, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }
             }
             Section("Ignore apps") {
                 if module.visible.isEmpty && ignored.isEmpty {
                     Text("Apps appear here when an update is found.").foregroundStyle(.secondary)
                 }
-                ForEach(module.visible) { entry in
+                ForEach(Dictionary(grouping: module.visible, by: \.appKey).values.compactMap(\.first)
+                    .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) { entry in
                     Toggle(entry.name, isOn: Binding(get: { module.ignored[entry.appKey] != nil },
                                                      set: { module.setIgnored(entry.appKey, name: $0 ? entry.name : nil) }))
                 }

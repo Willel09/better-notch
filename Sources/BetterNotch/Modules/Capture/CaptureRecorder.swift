@@ -15,16 +15,19 @@ final class CaptureRecorder: ObservableObject {
     @Published private(set) var isRecording = false
     @Published private(set) var elapsed: TimeInterval = 0
     @Published private(set) var countdown = 0
+    @Published private(set) var finishing = false
 
     private var process: Process?
     private var timer: Timer?
-    private var startedAt = Date()
+    private var startedAt = ContinuousClock.now
+    private let processQueue = DispatchQueue(label: "bn.capture.recorder")
+    private var preparation: Task<Void, Never>?
     @Published private var preparing = false
     private var token = UUID()
     private var onFinish: ((URL?, String?) -> Void)?
     private let liveID = "capture.recording"
 
-    var busy: Bool { preparing || isRecording || countdown > 0 }
+    var busy: Bool { preparing || isRecording || finishing }
 
     func start(target: CaptureRecordTarget, microphone: Bool, systemAudio: Bool, showClicks: Bool,
                delay: Int, finish: @escaping (URL?, String?) -> Void) {
@@ -42,9 +45,9 @@ final class CaptureRecorder: ObservableObject {
         }
         Notch.collapse()
         if target == .area {
-            Task { [weak self] in
+            preparation = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(380))
-                guard self?.token == t else { return }
+                guard !Task.isCancelled, self?.token == t else { return }
                 CaptureRegionSelector.select(begin)
             }
         } else {
@@ -56,11 +59,11 @@ final class CaptureRecorder: ObservableObject {
         guard seconds > 0 else { go(); return }
         countdown = seconds
         publishCountdown()
-        Task { [weak self] in
+        preparation = Task { [weak self] in
             var remaining = seconds
             while remaining > 0 {
                 try? await Task.sleep(for: .seconds(1))
-                guard let self, self.token == t, self.countdown > 0 else { return }
+                guard !Task.isCancelled, let self, self.token == t, self.countdown > 0 else { return }
                 remaining -= 1
                 self.countdown = remaining
                 self.publishCountdown()
@@ -80,24 +83,35 @@ final class CaptureRecorder: ObservableObject {
     }
 
     private func launch(rect: CGRect?, microphone: Bool, systemAudio: Bool, showClicks: Bool, token t: UUID) {
-        Task {
-            let file = await Task.detached {
-                CaptureStore.newURL(prefix: "Screen Recording", ext: "mov", in: CaptureStore.recordingFolder)
-            }.value
-            guard token == t else { return }
-            run(file: file, rect: rect, microphone: microphone, systemAudio: systemAudio, showClicks: showClicks, token: t)
+        preparation = Task {
+            do {
+                let directory = try await Task.detached { try MediaVideoModel.makeWorkDir() }.value
+                guard !Task.isCancelled, token == t else {
+                    Self.removeWorkDirectory(directory)
+                    return
+                }
+                preparation = nil
+                run(file: directory.appendingPathComponent("recording.mov"), folder: CaptureStore.recordingFolder,
+                    rect: rect, microphone: microphone, systemAudio: systemAudio, showClicks: showClicks, token: t)
+            } catch {
+                guard token == t else { return }
+                complete(nil, "Could not prepare recording: \(error.localizedDescription)")
+            }
         }
     }
 
-    private func run(file: URL, rect: CGRect?, microphone: Bool, systemAudio: Bool, showClicks: Bool, token t: UUID) {
+    private func run(file: URL, folder: URL, rect: CGRect?, microphone: Bool, systemAudio: Bool, showClicks: Bool, token t: UUID) {
         var args = ["-v", "-x"]
         if microphone { args.append("-g") }
-        if systemAudio { args.append("-A") }
+        // `screencapture` has no system-audio option (only -g/-G for an input device), so systemAudio is intentionally unused.
+        _ = systemAudio
         if showClicks { args.append("-k") }
         if let rect, let primary = NSScreen.screens.first {
             // screencapture wants top-left-origin global coordinates.
             let y = primary.frame.maxY - rect.maxY
             args.append("-R\(Int(rect.minX)),\(Int(y)),\(Int(rect.width)),\(Int(rect.height))")
+        } else {
+            args.append("-D1")
         }
         args.append(file.path)
 
@@ -109,26 +123,24 @@ final class CaptureRecorder: ObservableObject {
         p.terminationHandler = { [weak self] proc in
             let status = proc.terminationStatus
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.finished(status: status, file: file, token: t) }
+                MainActor.assumeIsolated { self?.finished(status: status, file: file, folder: folder, token: t) }
             }
         }
         process = p
-        Task {
+        processQueue.async { [weak self] in
             do {
-                try await Task.detached { try p.run() }.value
+                try p.run()
+                Task { @MainActor in
+                    guard let self, self.token == t, self.process === p, !self.finishing else { return }
+                    self.didStart()
+                }
             } catch {
-                guard token == t, process === p else { return }
-                process = nil
-                preparing = false
-                onFinish?(nil, "Could not start recording: \(error.localizedDescription)")
-                onFinish = nil
-                return
+                Self.removeWorkDirectory(file.deletingLastPathComponent())
+                Task { @MainActor in
+                    guard let self, self.token == t, self.process === p else { return }
+                    self.complete(nil, "Could not start recording: \(error.localizedDescription)")
+                }
             }
-            guard token == t, process === p else {
-                if p.isRunning { p.interrupt() }
-                return
-            }
-            didStart()
         }
     }
 
@@ -136,7 +148,7 @@ final class CaptureRecorder: ObservableObject {
         preparing = false
         countdown = 0
         isRecording = true
-        startedAt = Date()
+        startedAt = .now
         elapsed = 0
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -145,7 +157,8 @@ final class CaptureRecorder: ObservableObject {
     }
 
     private func tick() {
-        elapsed = Date().timeIntervalSince(startedAt)
+        let duration = startedAt.duration(to: .now).components
+        elapsed = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
         let text = CaptureRecorder.format(elapsed)
         LiveActivityCenter.shared.set(LiveActivity(
             id: liveID, priority: 90,
@@ -155,47 +168,74 @@ final class CaptureRecorder: ObservableObject {
 
     func shutdown() {
         onFinish = nil
-        timer?.invalidate()
-        timer = nil
-        LiveActivityCenter.shared.remove(liveID)
         stop()
     }
 
     func stop() {
-        if preparing || countdown > 0 {
-            token = UUID()
+        guard busy, !finishing else { return }
+        if let process {
+            finishing = true
             preparing = false
-            process = nil
+            isRecording = false
+            clearIndicator()
+            processQueue.async { if process.isRunning { process.interrupt() } }
+        } else {
+            token = UUID()
+            preparation?.cancel()
             CaptureRegionSelector.cancel()
-            countdown = 0
-            LiveActivityCenter.shared.remove(liveID)
-            onFinish?(nil, "Recording canceled.")
-            onFinish = nil
-            return
+            complete(nil, "Recording canceled.")
         }
-        guard let process, process.isRunning else { return }
-        process.interrupt() // SIGINT: screencapture finalizes the movie file
     }
 
-    private func finished(status: Int32, file: URL, token t: UUID) {
-        guard token == t else { return }
-        preparing = false
+    private func clearIndicator() {
+        countdown = 0
         timer?.invalidate()
         timer = nil
+        LiveActivityCenter.shared.remove(liveID)
+    }
+
+    private func complete(_ file: URL?, _ message: String?) {
+        preparation = nil
+        process = nil
+        preparing = false
+        finishing = false
+        isRecording = false
+        clearIndicator()
+        let callback = onFinish
+        onFinish = nil
+        callback?(file, message)
+    }
+
+    private func finished(status: Int32, file: URL, folder: URL, token t: UUID) {
+        guard token == t else { return }
+        preparing = false
+        finishing = true
         process = nil
         isRecording = false
-        LiveActivityCenter.shared.remove(liveID)
+        clearIndicator()
         Task {
-            let size = await Task.detached {
-                (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            let result = await Task.detached { () -> (URL?, String?) in
+                let work = file.deletingLastPathComponent()
+                guard (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0 > 0 else {
+                    try? FileManager.default.removeItem(at: work)
+                    return (nil, status == 0 ? "Nothing was recorded." : "Recording failed. Check Screen Recording and audio access.")
+                }
+                let output = CaptureStore.newURL(prefix: "Screen Recording", ext: "mov", in: folder)
+                do {
+                    let saved = try MediaVideoModel.moveWithoutOverwriting(file, to: output)
+                    try? FileManager.default.removeItem(at: work)
+                    return (saved, nil)
+                } catch {
+                    return (file, "Could not save to the capture folder. A recovery copy is at \(file.path).")
+                }
             }.value
-            guard token == t else { return }
-            if size > 0 {
-                onFinish?(file, nil)
-            } else {
-                onFinish?(nil, status == 0 ? "Nothing was recorded." : "Recording failed. Check Screen Recording access.")
-            }
-            onFinish = nil
+            if token == t { complete(result.0, result.1) }
+        }
+    }
+
+    nonisolated private static func removeWorkDirectory(_ directory: URL) {
+        Task.detached {
+            try? FileManager.default.removeItem(at: directory)
         }
     }
 

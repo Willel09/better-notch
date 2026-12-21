@@ -33,6 +33,8 @@ final class SwitcherModule: NotchModule, ObservableObject {
     private var tap: CFMachPort?
     private var tapSource: CFRunLoopSource?
     private var permissionTimer: Timer?
+    private var started = false
+    private var outsideClickMonitor: Any?
     private var lifecycle = 0
     private var takingInput = false
     private var heldModifier: SwitcherModifier?
@@ -46,15 +48,24 @@ final class SwitcherModule: NotchModule, ObservableObject {
     }
 
     func start() {
-        guard permissionTimer == nil else { return }
+        guard !started else { return }
+        started = true
         installTap()
-        permissionTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.installTap() }
+        // Only poll while the tap is missing (permission not granted yet); no idle polling afterwards.
+        guard tap == nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.installTap()
+                if self.tap != nil { self.permissionTimer?.invalidate(); self.permissionTimer = nil }
+            }
         }
-        if let permissionTimer { RunLoop.main.add(permissionTimer, forMode: .common) }
+        permissionTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func stop() {
+        started = false
         lifecycle += 1
         permissionTimer?.invalidate()
         permissionTimer = nil
@@ -293,6 +304,16 @@ final class SwitcherModule: NotchModule, ObservableObject {
         panel.contentView = background
         panel.orderFrontRegardless()
         self.panel = panel
+        if let m = outsideClickMonitor { NSEvent.removeMonitor(m) }
+        // Clicking anywhere outside the switcher (other app) cancels it, also when opened from the command bar.
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.panel != nil else { return }
+                self.takingInput = false
+                self.heldModifier = nil
+                self.finish(activate: false)
+            }
+        }
     }
 
     func choose(_ window: SwitcherWindow) {
@@ -304,6 +325,7 @@ final class SwitcherModule: NotchModule, ObservableObject {
 
     private func finish(activate: Bool) {
         let target = activate ? results.first { $0.id == selection } : nil
+        if let m = outsideClickMonitor { NSEvent.removeMonitor(m); outsideClickMonitor = nil }
         panel?.orderOut(nil)
         panel = nil
         thumbnailTask?.cancel()
@@ -450,6 +472,12 @@ private struct SwitcherSettings: View {
                 }
                 TextField("Excluded apps", text: $module.excludedApps, prompt: Text("Safari, com.apple.finder"))
                 Text("Separate app names or bundle identifiers with commas.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("How it works") {
+                Text("Hold \(module.modifier.symbol) and press Tab (with ⇧ to go backwards) to open the switcher. Release \(module.modifier.symbol) to switch, or use ←/→, Return to open, Esc to cancel. Type letters to search by app or window title.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("Accessibility is needed to catch the shortcut and raise windows. Screen Recording is only needed for live previews; without it, app icons are shown.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

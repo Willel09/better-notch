@@ -127,6 +127,7 @@ final class DockTools: ObservableObject {
     private var tapSource: CFRunLoopSource?
     private var swallowingClick = false
     private var cycleOrder = DockToolsCycleOrder()
+    private var lastPolledMouse = CGPoint(x: -1, y: -1)
 
     func start(windowSnap: WindowSnapModule) {
         self.windowSnap = windowSnap
@@ -185,9 +186,11 @@ final class DockTools: ObservableObject {
         if click != .native { installClickTap() }
         guard !manual else { return }
         let mouse = NSEvent.mouseLocation
+        // Idle: nothing shown, nothing pending and the pointer has not moved, so there is nothing to look up.
+        defer { lastPolledMouse = mouse }
+        if panel == nil, tile == nil, mouse == lastPolledMouse, !lookupPending { return }
         if let panel, panel.frame.contains(mouse) { return }
-        guard let screen = NSScreen.screens.first(where: { $0.frame.insetBy(dx: -1, dy: -1).contains(mouse) }),
-              let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
+        guard let screen = NSScreen.screens.first(where: { $0.frame.insetBy(dx: -1, dy: -1).contains(mouse) }) else {
             dismiss()
             return
         }
@@ -201,6 +204,10 @@ final class DockTools: ObservableObject {
             panel.frame.maxX <= anchor.minX && mouse.x < anchor.minX) { return }
         guard mouse.y - frame.minY < 150 || mouse.x - frame.minX < 150 || frame.maxX - mouse.x < 150 else {
             if panel != nil || tile != nil { dismiss() }
+            return
+        }
+        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
+            dismiss()
             return
         }
         guard !lookupPending else { return }
@@ -267,6 +274,7 @@ final class DockTools: ObservableObject {
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
+        panel.onCancel = { [weak self] in self?.dismiss() }
         panel.contentView = DockToolsHost(rootView: DockToolsPreview(tools: self))
         self.panel = panel
         panel.orderFrontRegardless()
@@ -422,7 +430,9 @@ final class DockTools: ObservableObject {
 }
 
 private final class DockToolsPanel: NSPanel {
+    var onCancel: (() -> Void)?
     override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { onCancel?() }
 }
 
 private final class DockToolsHost: NSHostingView<DockToolsPreview> {
@@ -439,9 +449,11 @@ struct DockToolsSettings: View {
                 Picker("Click on an active Dock app", selection: $tools.click) {
                     ForEach(DockToolsClick.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
+                Text("Applies only when you click the Dock icon of the app that is already in front, without modifier keys. Other clicks always behave as in macOS.")
+                    .font(.caption).foregroundStyle(.secondary)
                 if !Permissions.isGranted(.screenRecording) {
                     Button("Allow Screen Recording for Thumbnails") { Permissions.request(.screenRecording) }
-                    Text("Window titles and controls work without thumbnails.").foregroundStyle(.secondary)
+                    Text("Window titles and controls work without thumbnails.").font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -484,7 +496,7 @@ private struct DockToolsPreview: View {
                                             }
                                             .frame(width: 74, height: 44)
                                             .accessibilityHidden(true)
-                                            Text(row.title).lineLimit(2)
+                                            Text(row.title).lineLimit(2).truncationMode(.middle).help(row.title)
                                             Spacer(minLength: 0)
                                         }
                                         .contentShape(Rectangle())

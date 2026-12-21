@@ -13,19 +13,21 @@ final class CameraModule: NotchModule, ObservableObject {
     let summary = "Check your camera or watch a selected window in the notch."
     let hasNotchTab = true
     let defaultEnabled = false
-    var permissions: [PermissionKind] { watchMode ? [.screenRecording] : [.camera] }
+    let permissions: [PermissionKind] = [.camera, .screenRecording]
     @Published var watchMode = false
     let preferredHeight: CGFloat = 170
 
     @Published private(set) var authorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
     @Published private(set) var running = false
     @Published private(set) var noCamera = false
+    @Published private(set) var cameraFailed = false
+    @Published private(set) var requestingAccess = false
 
     let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "bn.camera.session")
     private var enabled = false
     private var visiblePreviews = 0
-    private var authorizationPending = false
+    private var sessionGeneration = 0
 
     func start() {
         enabled = true
@@ -37,27 +39,28 @@ final class CameraModule: NotchModule, ObservableObject {
         if visiblePreviews == 1 { startPreviewIfNeeded() }
     }
 
-    private func startPreviewIfNeeded() {
-        guard enabled, visiblePreviews > 0 else { return }
+    fileprivate func startPreviewIfNeeded() {
+        guard enabled, visiblePreviews > 0, !watchMode else { return }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             authorized = true
             startSession()
         case .notDetermined:
-            guard !authorizationPending else { return }
-            authorizationPending = true
+            guard !requestingAccess else { return }
+            requestingAccess = true
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self else { return }
-                        self.authorizationPending = false
+                        self.requestingAccess = false
                         self.authorized = granted
-                        if granted, self.enabled, self.visiblePreviews > 0 { self.startSession() }
+                        if granted { self.startPreviewIfNeeded() }
                     }
                 }
             }
         default:
             authorized = false
+            if running { stopSession() }
         }
     }
 
@@ -74,11 +77,13 @@ final class CameraModule: NotchModule, ObservableObject {
     }
 
     private func startSession() {
+        sessionGeneration += 1
+        let generation = sessionGeneration
         let session = self.session
         sessionQueue.async { [weak self] in
             if session.inputs.isEmpty {
                 session.beginConfiguration()
-                session.sessionPreset = .medium
+                if session.canSetSessionPreset(.medium) { session.sessionPreset = .medium }
                 if let device = AVCaptureDevice.default(for: .video),
                    let input = try? AVCaptureDeviceInput(device: device),
                    session.canAddInput(input) {
@@ -91,31 +96,56 @@ final class CameraModule: NotchModule, ObservableObject {
             let isRunning = session.isRunning
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.enabled, self.visiblePreviews > 0 else { return }
+                    guard let self, self.sessionGeneration == generation else { return }
                     self.running = isRunning
                     self.noCamera = !hasCamera
+                    self.cameraFailed = hasCamera && !isRunning
                 }
             }
         }
     }
 
     private func stopSession() {
+        sessionGeneration += 1
+        running = false
+        noCamera = false
+        cameraFailed = false
         let session = self.session
-        sessionQueue.async { [weak self] in
+        sessionQueue.async {
             if session.isRunning { session.stopRunning() }
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.running = false }
-            }
+            session.beginConfiguration()
+            session.inputs.forEach { session.removeInput($0) }
+            session.commitConfiguration()
         }
     }
 
     func notchView() -> AnyView { AnyView(MirrorSwitcher(module: self)) }
 
     func quickActions() -> [QuickAction] {
-        [QuickAction(id: "camera.watch", title: "Watch a Window", symbol: "macwindow") { [weak self] in
-            self?.watchMode = true
-            Notch.open(tab: "camera")
+        [QuickAction(id: "camera.mirror", title: "Open Camera Mirror", symbol: "camera") { [weak self] in
+            self?.show(watch: false)
+        }, QuickAction(id: "camera.watch", title: "Watch a Window", symbol: "macwindow") { [weak self] in
+            self?.show(watch: true)
         }]
+    }
+
+    private func show(watch: Bool) {
+        guard enabled else { return }
+        watchMode = watch
+        Notch.open(tab: id)
+    }
+
+    func settingsView() -> AnyView? {
+        AnyView(Form {
+            Section("Mirror") {
+                Text("The camera runs only while the mirror is visible.")
+                Button("Open Camera Privacy Settings") { Permissions.openPane("Privacy_Camera") }
+            }
+            Section("Watch a Window") {
+                Text("Choose a window to see a still preview that refreshes every two seconds while this tab is visible.")
+                Button("Manage Screen Recording Access") { Permissions.request(.screenRecording) }
+            }
+        }.formStyle(.grouped))
     }
 }
 
@@ -123,17 +153,13 @@ private struct MirrorSwitcher: View {
     @ObservedObject var module: CameraModule
     var body: some View {
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach([false, true], id: \.self) { watch in
-                    Button {
-                        module.watchMode = watch
-                    } label: {
-                        Label(watch ? "Watch" : "Mirror", systemImage: watch ? "macwindow" : "camera")
-                            .frame(width: 92, alignment: .leading).padding(8)
-                            .background(module.watchMode == watch ? Theme.cardHover : .clear, in: RoundedRectangle(cornerRadius: 9))
-                    }.buttonStyle(.plain)
-                }
+            Picker("Preview mode", selection: $module.watchMode) {
+                Text("Mirror").tag(false)
+                Text("Watch").tag(true)
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 130)
             if module.watchMode { WatchWindowView() }
             else { CameraNotchView(module: module) }
         }
@@ -146,25 +172,39 @@ private struct CameraNotchView: View {
     var body: some View {
         NotchCard(padding: 0) {
             ZStack {
-                if !module.authorized {
-                    PermissionNeededView(kind: .camera).padding(10)
-                } else if module.noCamera {
+                if module.requestingAccess {
+                    ProgressView("Waiting for Camera access…").controlSize(.small)
+                } else if !module.authorized {
+                    VStack(spacing: 4) {
+                        PermissionNeededView(kind: .camera)
+                        Button("Open Camera Privacy Settings") { Permissions.openPane("Privacy_Camera") }
+                            .controlSize(.small)
+                    }.padding(8)
+                } else if module.noCamera || module.cameraFailed {
                     VStack(spacing: 6) {
                         Image(systemName: "video.slash")
                             .font(.system(size: 22))
                             .foregroundStyle(Theme.tertiary)
-                        Text("No camera found")
+                        Text(module.noCamera ? "No usable camera found" : "Camera could not start")
                             .font(.system(size: 12))
                             .foregroundStyle(Theme.secondary)
+                        Button("Try Again") { module.startPreviewIfNeeded() }.controlSize(.small)
                     }
-                } else {
+                } else if module.running {
                     CameraPreview(session: module.session, running: module.running)
                         .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                } else {
+                    ProgressView("Starting camera…").controlSize(.small)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .font(.system(size: 12))
         }
         .onAppear { module.previewAppeared() }
         .onDisappear { module.previewDisappeared() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            module.startPreviewIfNeeded()
+        }
     }
 }
 

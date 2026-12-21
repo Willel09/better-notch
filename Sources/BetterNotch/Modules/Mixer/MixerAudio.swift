@@ -281,7 +281,11 @@ final class MixerAudio {
     func adjustOutputVolume(by delta: Double) {
         update { audio in
             guard let device = audio.state.output, audio.isCurrent(device, direction: .output),
-                  audio.outputBackup[device.uid] == nil, let level = device.level else { return }
+                  audio.outputBackup[device.uid] == nil else { return }
+            guard let level = device.level else {
+                audio.state.error = "This output has no software volume control."
+                return
+            }
             var target = min(1, max(0, level + delta))
             if device.wirelessOrHeadphones, let limit = audio.config.headphoneLimit, audio.config.enforceHeadphoneLimit {
                 target = min(target, limit)
@@ -347,6 +351,12 @@ final class MixerAudio {
             let device = direction == .output ? audio.state.output : audio.state.inputs.first { $0.id == audio.state.inputID }
             guard let device, device.id == deviceID, audio.isCurrent(device, direction: direction),
                   direction == .output ? audio.outputBackup[device.uid] == nil : !audio.state.micMuted else { return }
+            var value = min(1, max(0, value))
+            // Respect the headphone cap before the level is written, not only afterwards.
+            if direction == .output, device.wirelessOrHeadphones, let limit = audio.config.headphoneLimit,
+               audio.config.enforceHeadphoneLimit {
+                value = min(value, limit)
+            }
             if !audio.writeVolume(value, device: device) { audio.state.error = "Couldn’t change volume." }
         }
     }

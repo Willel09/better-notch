@@ -80,6 +80,7 @@ final class DashboardModule: NotchModule, ObservableObject {
         timer?.invalidate()
         timer = nil
         LiveActivityCenter.shared.remove("dashboard.profile")
+        LiveActivityCenter.shared.remove("dashboard.shortcut")
     }
 
     private func loadConfig() {
@@ -177,22 +178,9 @@ final class DashboardModule: NotchModule, ObservableObject {
 
     /// Next schedule start/end, or tomorrow at 04:00 when nothing is scheduled.
     func nextBoundary(after now: Date) -> Date {
+        if let d = DashSchedule.nextBoundary(of: schedules, after: now) { return d }
         let cal = Calendar.current
-        let today = cal.startOfDay(for: now)
-        var best: Date?
-        for s in schedules where s.enabled {
-            for dayOffset in 0...7 {
-                guard let day = cal.date(byAdding: .day, value: dayOffset, to: today) else { continue }
-                let wd = cal.component(.weekday, from: day)
-                guard s.weekdays.contains(wd) else { continue }
-                for m in [s.start, s.end] {
-                    var date = day.addingTimeInterval(TimeInterval(m * 60))
-                    if m == s.end && s.end < s.start { date = date.addingTimeInterval(86400) }
-                    if date > now, best.map({ date < $0 }) ?? true { best = date }
-                }
-            }
-        }
-        return best ?? cal.date(byAdding: .hour, value: 28, to: today) ?? now.addingTimeInterval(86400)
+        return cal.date(byAdding: .hour, value: 28, to: cal.startOfDay(for: now)) ?? now.addingTimeInterval(86400)
     }
 
     private func announce() {
@@ -207,6 +195,8 @@ final class DashboardModule: NotchModule, ObservableObject {
     /// The notch reads `preferredHeight` when it re-renders; nudge it after a height change.
     private func relayout() {
         objectWillChange.send()
+        // init() runs inside ModuleRegistry.shared's initializer; touching it there deadlocks (crash at launch).
+        guard started else { return }
         ModuleRegistry.shared.objectWillChange.send()
     }
 
@@ -317,7 +307,7 @@ final class DashboardModule: NotchModule, ObservableObject {
         list.append(QuickAction(id: "dashboard.profile.auto", title: "Dashboard profile: automatic", symbol: "clock.arrow.2.circlepath",
                                 keywords: ["profile", "schedule", "focus"]) { [weak self] in self?.clearManual() })
         for set in launchers {
-            for item in set.items {
+            for item in set.items where item.exists {
                 list.append(QuickAction(id: "dashboard.launch.\(item.id)", title: "Open \(item.displayName)", symbol: "arrow.up.forward.app",
                                         keywords: ["launch", "open", set.name.lowercased()]) {
                     NSWorkspace.shared.open(URL(fileURLWithPath: item.path))

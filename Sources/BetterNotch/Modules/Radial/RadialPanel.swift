@@ -154,6 +154,11 @@ final class RadialPanelController {
         switch e.type {
         case .keyDown:
             if e.keyCode == UInt16(kVK_Escape) { close(restoreFocus: true); return nil }
+            // Keyboard access: 1…8 pick a slice, Return picks the hovered one, Delete goes back.
+            let digits: [UInt16: Int] = [18: 0, 19: 1, 20: 2, 21: 3, 23: 4, 22: 5, 26: 6, 28: 7]
+            if let i = digits[e.keyCode], model.items.indices.contains(i) { select(i); return nil }
+            if e.keyCode == UInt16(kVK_Return), let h = model.hover { select(h); return nil }
+            if e.keyCode == UInt16(kVK_Delete) { back(); return nil }
             return e
         default:
             let (dist, idx) = distanceAndIndex()
@@ -186,13 +191,15 @@ enum RadialRunner {
         case .app:
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = true
-            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: item.value), configuration: cfg)
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: item.value), configuration: cfg) { _, error in
+                if error != nil { DispatchQueue.main.async { NSSound.beep() } }
+            }
         case .file:
-            NSWorkspace.shared.open(URL(fileURLWithPath: item.value))
+            if !NSWorkspace.shared.open(URL(fileURLWithPath: item.value)) { NSSound.beep() }
         case .url:
             var s = item.value.trimmingCharacters(in: .whitespaces)
             if !s.contains("://") { s = "https://" + s }
-            if let u = URL(string: s) { NSWorkspace.shared.open(u) }
+            if let u = URL(string: s), NSWorkspace.shared.open(u) {} else { NSSound.beep() }
         case .action:
             guard let a = ModuleRegistry.shared.allQuickActions.first(where: { $0.id == item.value }) else { NSSound.beep(); return }
             previousApp?.activate()
@@ -232,6 +239,7 @@ private struct RadialWedge: Shape {
 }
 
 struct RadialRingView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: RadialRingModel
     var back: () -> Void
 
@@ -244,7 +252,7 @@ struct RadialRingView: View {
                     .fill(hovered ? Theme.accent.opacity(0.85) : Color.black.opacity(0.78), style: FillStyle(eoFill: n == 1))
                     .overlay(RadialWedge(index: i, count: n, inner: radialInner + 4, outer: radialOuter)
                         .stroke(Color.white.opacity(0.1), lineWidth: 1))
-                    .animation(.easeOut(duration: 0.1), value: hovered)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: hovered)
                 let mid = (-90 + Double(i) * 360.0 / Double(n)) * .pi / 180
                 let r = (radialInner + radialOuter) / 2 + 2
                 iconView(item, hovered: hovered)
@@ -278,8 +286,9 @@ struct RadialRingView: View {
                 Image(systemName: symbol(for: item)).font(.system(size: 22, weight: .medium)).foregroundStyle(fg)
             }
         }
-        .scaleEffect(hovered ? 1.15 : 1)
-        .animation(.easeOut(duration: 0.1), value: hovered)
+        .scaleEffect(hovered && !reduceMotion ? 1.15 : 1)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: hovered)
+        .accessibilityLabel(item.title)
     }
 
     private func symbol(for item: RadialItem) -> String {

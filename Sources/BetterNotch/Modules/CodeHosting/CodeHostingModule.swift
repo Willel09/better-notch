@@ -29,10 +29,16 @@ final class CodeHostingModule: NotchModule, ObservableObject {
     private var started = false
     private var known: Set<String>?
     private var refreshTask: Task<Void, Never>?
+    private var configurationTask: Task<Void, Never>?
+    private var viewCount = 0
+    @Published private(set) var savedTokens: Set<CHProvider> = []
+    @Published private(set) var editingTokens: Set<CHProvider> = []
+    private let keychainQueue = DispatchQueue(label: "betternotch.codehosting.keychain", qos: .utility)
 
     func start() {
         guard !started else { return }
         started = true
+        readTokenStatus()
         refresh()
         restartTimer()
     }
@@ -41,15 +47,20 @@ final class CodeHostingModule: NotchModule, ObservableObject {
         started = false
         timer?.invalidate(); timer = nil
         refreshTask?.cancel(); refreshTask = nil
+        configurationTask?.cancel(); configurationTask = nil
         loading = false
+        known = nil
         LiveActivityCenter.shared.remove("codehosting.new")
     }
 
     private func restartTimer() {
         timer?.invalidate()
         guard started else { return }
-        let t = Timer(timeInterval: TimeInterval(max(1, intervalMinutes) * 60), repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
+        let t = Timer(timeInterval: TimeInterval(max(1, intervalMinutes)) * 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.viewCount > 0 || self.notifyNew else { return }
+                self.refresh()
+            }
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
@@ -61,43 +72,69 @@ final class CodeHostingModule: NotchModule, ObservableObject {
     /// Keychain problems are kept apart from fetch errors so a refresh never hides them.
     private var keychainProblems: [CHProvider: String] = [:]
 
-    var storedToken: String { secret(.github) }
-    func saveToken(_ t: String) { saveSecret(.github, t) }
-
-    /// For the settings field only. Never sent anywhere from here.
-    func secret(_ p: CHProvider) -> String {
-        switch CHKeychain.read(p) {
-        case .value(let s): return s.secret
-        case .none: return ""
-        case .failure(let st):
-            reportKeychain(p, "couldn't read the saved token: \(CHKeychain.describe(st)).")
-            return ""
+    func appear() {
+        viewCount += 1
+        if !loading, lastRefresh.map({ Date().timeIntervalSince($0) > TimeInterval(max(1, intervalMinutes)) * 60 }) ?? true {
+            refresh()
         }
     }
 
-    /// Saves (or, when empty, removes) a secret bound to the origin configured right now.
-    func saveSecret(_ p: CHProvider, _ s: String) {
-        let value = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.isEmpty {
-            if case .failure = CHKeychain.read(p) {
-                reportKeychain(p, "the Keychain couldn't be read, so nothing was removed.")
-                return
+    func disappear() { viewCount = max(0, viewCount - 1) }
+
+    func readTokenStatus() {
+        keychainQueue.async { [weak self] in
+            let states = CHProvider.allCases.map { ($0, CHKeychain.presence($0)) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                for (provider, result) in states {
+                    switch result {
+                    case .success(true): self.savedTokens.insert(provider)
+                    case .success(false): self.savedTokens.remove(provider)
+                    case .failure(let error): self.reportKeychain(provider, error.message)
+                    }
+                }
             }
-            let st = CHKeychain.delete(p)
-            if st == errSecSuccess { keychainProblems[p] = nil } else { reportKeychain(p, "couldn't remove the token: \(CHKeychain.describe(st)).") }
-        } else {
-            guard !value.contains(where: { $0.isNewline || $0 == "\0" }) else {
+        }
+    }
+
+    @discardableResult
+    func editToken(_ p: CHProvider, replacement: String?) async -> Bool {
+        guard !editingTokens.contains(p) else { return false }
+        let stored: CHKeychain.Stored?
+        if let replacement {
+            let value = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, value.utf8.allSatisfy({ (33...126).contains($0) }) else {
                 reportKeychain(p, "the token contains invalid characters and was not saved.")
-                return
+                return false
             }
             guard let origin = config.origin(for: p) else {
                 reportKeychain(p, "set a valid https URL before saving the token. Nothing was saved.")
-                return
+                return false
             }
-            let st = CHKeychain.write(p, CHKeychain.Stored(secret: value, origin: origin))
-            if st == errSecSuccess { keychainProblems[p] = nil } else { reportKeychain(p, "couldn't save the token: \(CHKeychain.describe(st)). The previous token was kept.") }
+            stored = CHKeychain.Stored(secret: value, origin: origin)
+        } else {
+            stored = nil
         }
+        editingTokens.insert(p)
+        invalidateRefresh()
+        let status = await withCheckedContinuation { continuation in
+            keychainQueue.async {
+                let result = stored.map { CHKeychain.write(p, $0) } ?? CHKeychain.delete(p)
+                continuation.resume(returning: result)
+            }
+        }
+        editingTokens.remove(p)
+        guard status == errSecSuccess else {
+            reportKeychain(p, "couldn't \(stored == nil ? "remove" : "save") the token: \(CHKeychain.describe(status)).")
+            refresh()
+            return false
+        }
+        if stored != nil { savedTokens.insert(p) } else { savedTokens.remove(p) }
+        if keychainProblems.removeValue(forKey: p) != nil { problems[p] = nil }
+        items.removeAll { $0.provider == p }
+        if p == .github { tokenSource = "" }
         refresh()
+        return true
     }
 
     private func reportKeychain(_ p: CHProvider, _ msg: String) {
@@ -111,26 +148,48 @@ final class CodeHostingModule: NotchModule, ObservableObject {
 
     var reviewCount: Int { items.filter { $0.provider != .jira && !$0.mine }.count }
 
+    private func invalidateRefresh() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        loading = false
+    }
+
+    func configurationChanged() {
+        invalidateRefresh()
+        configurationTask?.cancel()
+        let enabled = config.enabled
+        // Rows and Jira actions must not keep pointing at a previous account or host.
+        items = []
+        problems = keychainProblems
+        known = nil
+        lastRefresh = nil
+        tokenSource = ""
+        if let filter, !enabled.contains(filter) { self.filter = nil }
+        configurationTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            self?.configurationTask = nil
+            self?.refresh()
+        }
+    }
+
     func refresh() {
-        guard !loading else { return }
+        guard started, !loading, editingTokens.isEmpty else { return }
+        configurationTask?.cancel(); configurationTask = nil
         let cfg = config
         guard !cfg.enabled.isEmpty else {
-            items = []; status = "Turn on a provider in Settings → Code Hosting."; return
+            items = []; problems = keychainProblems
+            status = "Turn on a provider in Settings → Code Hosting."; return
         }
         loading = true
-        // Secrets are resolved here, bound to the configured origin; mismatches become errors, never requests.
-        var secrets: [CHProvider: Result<String?, CHError>] = [:]
-        for p in cfg.enabled { secrets[p] = cfg.boundSecret(p) }
         refreshTask = Task { [weak self] in
-            let result = await Task.detached(priority: .utility) { () -> ([PRItem], [CHProvider: String], String) in
-                await CodeHostingModule.fetchAll(cfg: cfg, secrets: secrets)
-            }.value
+            let result = await CodeHostingModule.fetchAll(cfg: cfg)
             guard let self, !Task.isCancelled else { return }
+            guard self.config == cfg else { self.configurationChanged(); return }
             self.finish(result.0, result.1, result.2)
         }
     }
 
-    nonisolated private static func fetchAll(cfg: CHConfig, secrets: [CHProvider: Result<String?, CHError>]) async -> ([PRItem], [CHProvider: String], String) {
+    nonisolated private static func fetchAll(cfg: CHConfig) async -> ([PRItem], [CHProvider: String], String) {
         var problems: [CHProvider: String] = [:]
         var all: [PRItem] = []
         var ghSource = ""
@@ -138,7 +197,7 @@ final class CodeHostingModule: NotchModule, ObservableObject {
             for p in cfg.enabled {
                 group.addTask {
                     var secret: String
-                    switch secrets[p] ?? .success(nil) {
+                    switch cfg.boundSecret(p) {
                     case .failure(let e): return (p, .failure(e), "")
                     case .success(let v): secret = v ?? ""
                     }
@@ -155,6 +214,7 @@ final class CodeHostingModule: NotchModule, ObservableObject {
                         return (p, .failure(CHError(message: "\(p.title): \(hint)")), source)
                     }
                     do {
+                        try Task.checkCancellation()
                         let list: [PRItem]
                         switch p {
                         case .github: list = try await CHAPI.github(token: secret, cfg: cfg)
@@ -186,17 +246,20 @@ final class CodeHostingModule: NotchModule, ObservableObject {
     }
 
     private func finish(_ list: [PRItem], _ problems: [CHProvider: String], _ ghSource: String) {
-        let reviews = Set(list.filter { $0.provider != .jira && !$0.mine }.map(\.id))
+        let stale = items.filter { problems[$0.provider] != nil }
+        let combined = list + stale
+        let reviews = Set(combined.filter { $0.provider != .jira && !$0.mine }.map(\.id))
         if let known, notifyNew {
             let fresh = reviews.subtracting(known)
             if !fresh.isEmpty { announce(fresh.count, list.first { fresh.contains($0.id) }) }
         }
         known = reviews
-        items = list
+        items = combined
         self.problems = problems.merging(keychainProblems) { _, keychain in keychain }
         tokenSource = ghSource
         lastRefresh = Date()
         loading = false
+        refreshTask = nil
         status = list.isEmpty ? (problems.isEmpty ? "Nothing waiting on you" : problems.values.sorted().joined(separator: "\n")) : ""
     }
 
@@ -212,7 +275,7 @@ final class CodeHostingModule: NotchModule, ObservableObject {
     // MARK: Jira actions
 
     /// Jira secret for the configured site, or an error (never sent to another host).
-    private func jiraToken(_ cfg: CHConfig) -> Result<String, CHError> {
+    nonisolated private static func jiraToken(_ cfg: CHConfig) async -> Result<String, CHError> {
         switch cfg.boundSecret(.jira) {
         case .failure(let e): return .failure(e)
         case .success(let v):
@@ -224,40 +287,34 @@ final class CodeHostingModule: NotchModule, ObservableObject {
     func transitions(for key: String) async -> Result<[JiraTransition], Error> {
         let cfg = config
         let token: String
-        switch jiraToken(cfg) { case .success(let t): token = t; case .failure(let e): return .failure(e) }
-        return await Task.detached { () -> Result<[JiraTransition], Error> in
-            do { return .success(try await CHAPI.jiraTransitions(key: key, token: token, cfg: cfg)) } catch { return .failure(error) }
-        }.value
+        switch await Self.jiraToken(cfg) { case .success(let t): token = t; case .failure(let e): return .failure(e) }
+        do { return .success(try await CHAPI.jiraTransitions(key: key, token: token, cfg: cfg)) }
+        catch { return .failure(error) }
     }
 
     func move(_ key: String, to t: JiraTransition) async -> String? {
         let cfg = config
+        guard started, cfg.enabled.contains(.jira), !editingTokens.contains(.jira) else { return "Jira is unavailable." }
         let token: String
-        switch jiraToken(cfg) { case .success(let v): token = v; case .failure(let e): return e.localizedDescription }
-        let err = await Task.detached { () -> String? in
-            do { try await CHAPI.jiraTransition(key: key, transitionID: t.id, token: token, cfg: cfg); return nil } catch { return error.localizedDescription }
-        }.value
-        if err == nil {
+        switch await Self.jiraToken(cfg) { case .success(let v): token = v; case .failure(let e): return e.localizedDescription }
+        guard started, config.jiraBase == cfg.jiraBase, config.jiraEmail == cfg.jiraEmail,
+              config.enabled.contains(.jira), !editingTokens.contains(.jira) else { return "Jira settings changed. Reopen this issue." }
+        do {
+            try await CHAPI.jiraTransition(key: key, transitionID: t.id, token: token, cfg: cfg)
+            guard started, !Task.isCancelled, config.jiraBase == cfg.jiraBase else { return nil }
             if let i = items.firstIndex(where: { $0.issueKey == key }) { items[i].status = t.to }
-            refreshSoon()
-        }
-        return err
+            invalidateRefresh()
+            refresh()
+            return nil
+        } catch { return error.localizedDescription }
     }
 
     func detail(_ key: String) async -> Result<JiraDetail, Error> {
         let cfg = config
         let token: String
-        switch jiraToken(cfg) { case .success(let t): token = t; case .failure(let e): return .failure(e) }
-        return await Task.detached { () -> Result<JiraDetail, Error> in
-            do { return .success(try await CHAPI.jiraDetail(key: key, token: token, cfg: cfg)) } catch { return .failure(error) }
-        }.value
-    }
-
-    private func refreshSoon() {
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            self?.refresh()
-        }
+        switch await Self.jiraToken(cfg) { case .success(let t): token = t; case .failure(let e): return .failure(e) }
+        do { return .success(try await CHAPI.jiraDetail(key: key, token: token, cfg: cfg)) }
+        catch { return .failure(error) }
     }
 
     // MARK: NotchModule
@@ -271,7 +328,7 @@ final class CodeHostingModule: NotchModule, ObservableObject {
     func quickActions() -> [QuickAction] {
         var list = [QuickAction(id: "codehosting.refresh", title: "Refresh code reviews", symbol: "arrow.triangle.pull",
                                 keywords: ["github", "gitlab", "bitbucket", "jira", "review", "pull request", "merge request"]) { [weak self] in self?.refresh() }]
-        list.append(QuickAction(id: "codehosting.window", title: "Open Code Hosting window", symbol: "macwindow",
+        list.append(QuickAction(id: "codehosting.window", title: "Toggle Code Hosting window", symbol: "macwindow",
                                 keywords: ["reviews", "window"]) { [weak self] in if let self { ModuleWindow.toggle(self) } })
         for item in items.prefix(10) {
             list.append(QuickAction(id: "codehosting.open.\(item.id)", title: "\(item.ref) \(item.title)", symbol: item.provider == .jira ? "checklist" : "arrow.triangle.pull",

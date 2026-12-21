@@ -666,12 +666,13 @@ private struct WSLayoutRow: View {
 
 private struct WindowSnapSettings: View {
     let module: WindowSnapModule
+    @StateObject private var trust = InputTrustWatcher()
     @AppStorage(prefKey("windowsnap", "gap")) private var gap: Double = 6
     @AppStorage(prefKey("windowsnap", "showOverlay")) private var showOverlay = true
 
     var body: some View {
         Form {
-            if !Permissions.isGranted(.accessibility) {
+            if !trust.trusted {
                 Section { PermissionNeededView(kind: .accessibility).frame(height: 150) }
             }
             Section("Dragging") {
@@ -681,6 +682,8 @@ private struct WindowSnapSettings: View {
                     Slider(value: $gap, in: 0...30, step: 1)
                     Text("\(Int(gap)) pt").monospacedDigit().foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
                 }
+                Text("Drag a window to the top edge of a display and release over a layout. The gap is the space between tiled windows and the screen edge. Windows in full screen, or ones that refuse to be moved, are left alone (you hear a beep).")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Layouts & shortcuts") {
                 ForEach(WindowSnapLayout.allCases) { l in WSLayoutRow(layout: l, module: module) }
@@ -689,6 +692,8 @@ private struct WindowSnapSettings: View {
                     Spacer()
                     ShortcutRecorder(key: wsRestoreShortcutKey, defaultShortcut: wsRestoreDefault) { _ in module.reloadHotkeys() }
                 }
+                Text("Shortcuts apply to the focused window of the frontmost app. Turn a layout off to remove it from the drag overlay and the command bar.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Displays") {
                 ForEach(WSDisplayMove.allCases) { move in
@@ -711,7 +716,7 @@ private struct WSGreenButtonSettings: View {
 
     var body: some View {
         Toggle("Maximize using the green window button", isOn: $control.enabled)
-        Text("A normal click fills the usable display without entering full screen. Hover and modifier clicks keep macOS behavior.")
-            .foregroundStyle(.secondary)
+        Text("A normal click fills the usable display without entering full screen. Hover and modifier clicks keep macOS behavior. Click again to return to the previous size.")
+            .font(.caption).foregroundStyle(.secondary)
     }
 }

@@ -53,6 +53,7 @@ final class CalendarModule: NotchModule, ObservableObject {
 
     @Published fileprivate private(set) var hasAccess = false
     @Published fileprivate private(set) var hasReminderAccess = false
+    @Published fileprivate private(set) var loaded = false
     @Published fileprivate private(set) var calendars: [EKCalendar] = []
     @Published fileprivate private(set) var selectedDay = Calendar.autoupdatingCurrent.startOfDay(for: Date())
     @Published fileprivate private(set) var now = Date()
@@ -90,7 +91,7 @@ final class CalendarModule: NotchModule, ObservableObject {
                                                           object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
         refresh()
@@ -103,7 +104,13 @@ final class CalendarModule: NotchModule, ObservableObject {
         observer = nil
         cancelFetches()
         clearActivity()
+        loaded = false
+        events = []
+        reminders = []
+        upcoming = []
     }
+
+    fileprivate func accessChanged() { refresh() }
 
     fileprivate func selectDay(_ date: Date) {
         let previousWeek = week
@@ -158,6 +165,7 @@ final class CalendarModule: NotchModule, ObservableObject {
             events = []
             reminders = []
             upcoming = []
+            loaded = true
             clearActivity()
             return
         }
@@ -194,6 +202,7 @@ final class CalendarModule: NotchModule, ObservableObject {
             guard let self, self.generation == generation else { return }
             self.events = events
             self.upcoming = upcoming
+            self.loaded = true
             self.updateActivity()
         }
         if showReminders, hasReminderAccess {
@@ -259,6 +268,25 @@ final class CalendarModule: NotchModule, ObservableObject {
         ))
     }
 
+    private var joinableEntry: CalendarEntry? {
+        let soon = now.addingTimeInterval(3600)
+        return (events + upcoming).filter { $0.joinURL != nil && !$0.allDay && $0.end > now && $0.start <= soon }
+            .min { $0.start < $1.start }
+    }
+
+    func quickActions() -> [QuickAction] {
+        [
+            QuickAction(id: "calendar.open", title: "Open Calendar tab", symbol: "calendar", keywords: ["agenda", "events"]) {
+                Notch.open(tab: "calendar")
+            },
+            QuickAction(id: "calendar.join", title: "Join next meeting", symbol: "video", keywords: ["zoom", "meet", "teams"]) { [weak self] in
+                guard let self else { return }
+                if let url = self.joinableEntry?.joinURL { NSWorkspace.shared.open(url) }
+                else { Notch.open(tab: "calendar") }
+            },
+        ]
+    }
+
     func notchView() -> AnyView { AnyView(CalendarNotchView(module: self)) }
     func widgetView() -> AnyView? { AnyView(CalendarWidget(module: self)) }
     func settingsView() -> AnyView? { AnyView(CalendarSettings(module: self)) }
@@ -287,7 +315,7 @@ private struct CalendarNotchView: View {
             }
             .font(.system(size: 12))
         } else {
-            PermissionNeededView(kind: .calendars)
+            EventKitAccessView(type: .event) { module.accessChanged() }
         }
     }
 
@@ -349,7 +377,10 @@ private struct CalendarNotchView: View {
                 Text(module.selectedDay.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
                     .font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
                 if entries.isEmpty {
-                    Text(query.isEmpty ? "Nothing scheduled." : "No matching events.").foregroundStyle(Theme.secondary)
+                    Text(!module.loaded ? "Loading…" :
+                            module.selection?.isEmpty == true ? "No calendars selected. Choose some in Calendar settings." :
+                            query.isEmpty ? "Nothing scheduled." : "No matching events.")
+                        .foregroundStyle(Theme.secondary)
                 }
                 ForEach(entries) { entry in row(entry) }
             }
@@ -386,6 +417,8 @@ private struct CalendarNotchView: View {
                     .accessibilityLabel("Join \(entry.title)")
             }
         }
+        .opacity(!entry.allDay && entry.end < module.now ? 0.5 : 1)
+        .help([entry.title, entry.location].filter { !$0.isEmpty }.joined(separator: "\n"))
     }
 }
 
@@ -396,13 +429,14 @@ private struct CalendarWidget: View {
         VStack(alignment: .leading, spacing: 6) {
             NotchLabel(text: "Next event")
             if let event = module.nextEvent {
-                Text(event.title).fontWeight(.semibold).lineLimit(2)
+                Text(event.title).fontWeight(.semibold).lineLimit(2).help(event.title)
                 Text(event.allDay
                      ? event.start.formatted(.dateTime.month(.abbreviated).day()) + " · All day"
                      : event.start.formatted(.dateTime.month(.abbreviated).day().hour().minute()))
                     .foregroundStyle(Theme.secondary)
             } else {
-                Text(module.hasAccess ? "No upcoming events" : "Calendar access needed").foregroundStyle(Theme.secondary)
+                Text(module.hasAccess ? (module.loaded ? "No upcoming events" : "Loading…") : "Calendar access needed")
+                    .foregroundStyle(Theme.secondary)
             }
         }
         .font(.system(size: 12))
@@ -433,17 +467,21 @@ private struct CalendarSettings: View {
                         .disabled(module.selection == nil)
                     }
                 } else {
-                    PermissionNeededView(kind: .calendars)
+                    EventKitAccessView(type: .event, compact: true) { module.accessChanged() }
                 }
             }
-            Section("Agenda") {
+            Section {
                 Toggle("Show reminders with due dates", isOn: $module.showReminders)
                 if module.showReminders, !module.hasReminderAccess {
-                    PermissionNeededView(kind: .reminders)
+                    EventKitAccessView(type: .reminder, compact: true) { module.accessChanged() }
                 }
                 Stepper(value: $module.liveLeadMinutes, in: 0...60) {
                     Text(module.liveLeadMinutes == 0 ? "Live activity off" : "Live activity: \(module.liveLeadMinutes) min before")
                 }
+            } header: {
+                Text("Agenda")
+            } footer: {
+                Text("The live activity shows a countdown beside the notch shortly before your next timed event. Calendar and reminders stay on this Mac.")
             }
         }
         .formStyle(.grouped)

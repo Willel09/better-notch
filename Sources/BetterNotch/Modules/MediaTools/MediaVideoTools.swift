@@ -40,11 +40,14 @@ final class MediaVideoModel: ObservableObject {
     @Published var lastOutput: URL?
     @Published private(set) var hasAudio = false
     private(set) var player: AVPlayer?
+    private var loadTask: Task<Void, Never>?
     private var exportTask: Task<Void, Never>?
     private var activeSession: AVAssetExportSession?
+    private var exportID = UUID()
 
-    var trimmed: Bool { start > 0.05 || end < duration - 0.05 }
+    var trimmed: Bool { duration > 0 && (start > 0 || end < duration) }
     var clipLength: Double { max(0, end - start) }
+    var ready: Bool { url != nil && duration > 0 && !busy }
 
     func choose() {
         let p = NSOpenPanel()
@@ -54,24 +57,36 @@ final class MediaVideoModel: ObservableObject {
 
     func load(_ u: URL) {
         guard !busy else { status = "Wait for the current export to finish, or cancel it."; return }
+        loadTask?.cancel()
         lastOutput = nil
-        url = u
+        url = nil
+        duration = 0; start = 0; end = 0
+        hasAudio = false
         status = "Loading…"
         player?.pause()
+        player = nil
         let asset = AVURLAsset(url: u)
-        player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
-        Task {
+        loadTask = Task {
             do {
                 let d = try await asset.load(.duration).seconds
+                let video = try await asset.loadTracks(withMediaType: .video)
                 let audio = try await asset.loadTracks(withMediaType: .audio)
+                try Task.checkCancellation()
+                guard d.isFinite, d > 0, !video.isEmpty, try await asset.load(.isPlayable) else {
+                    throw NSError(domain: "MediaTools", code: 10, userInfo: [NSLocalizedDescriptionKey: "Select a playable file with a video track."])
+                }
+                try Task.checkCancellation()
+                url = u
+                player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
                 hasAudio = !audio.isEmpty
-                duration = d.isFinite ? d : 0
+                duration = d
                 start = 0; end = duration
                 status = "\(u.lastPathComponent) · \(MediaVideoModel.clock(duration))"
             } catch {
+                guard !Task.isCancelled else { return }
                 status = "Could not read video: \(error.localizedDescription)"
-                url = nil
             }
+            loadTask = nil
         }
     }
 
@@ -79,22 +94,33 @@ final class MediaVideoModel: ObservableObject {
         player?.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
-    func setStartToPlayhead() { if let t = player?.currentTime().seconds, t.isFinite { start = min(max(0, t), end - 0.1) } }
-    func setEndToPlayhead() { if let t = player?.currentTime().seconds, t.isFinite { end = max(min(duration, t), start + 0.1) } }
+    func setStart(_ t: Double) {
+        guard ready, t.isFinite else { return }
+        start = min(max(0, t), max(0, end - min(0.1, duration)))
+    }
+
+    func setEnd(_ t: Double) {
+        guard ready, t.isFinite else { return }
+        end = min(duration, max(t, start + min(0.1, duration)))
+    }
+
+    func setStartToPlayhead() { if let t = player?.currentTime().seconds { setStart(t) } }
+    func setEndToPlayhead() { if let t = player?.currentTime().seconds { setEnd(t) } }
 
     static func clock(_ t: Double) -> String {
-        let s = Int(t.rounded(.down)), f = Int((t - Double(s)) * 10)
-        return String(format: "%d:%02d.%d", s / 60, s % 60, f)
+        guard t.isFinite, t >= 0, t < Double(Int.max) / 10 else { return "—" }
+        let tenths = Int((t * 10).rounded(.down))
+        let seconds = tenths / 10
+        return "\(seconds / 60):" + String(format: "%02d.%d", seconds % 60, tenths % 10)
     }
 
     private var range: CMTimeRange {
         CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600), end: CMTime(seconds: end, preferredTimescale: 600))
     }
 
-    private func outputURL(suffix: String, ext: String) -> URL {
-        guard let url else { return CaptureStore.newURL(prefix: "Video", ext: ext, in: CaptureStore.recordingFolder) }
+    private func outputURL(for url: URL, suffix: String, ext: String) -> URL {
         let name = url.deletingPathExtension().lastPathComponent + suffix
-        return CaptureStore.unique(url.deletingLastPathComponent().appendingPathComponent(name).appendingPathExtension(ext))
+        return url.deletingLastPathComponent().appendingPathComponent(name).appendingPathExtension(ext)
     }
 
     // MARK: Operations
@@ -103,8 +129,7 @@ final class MediaVideoModel: ObservableObject {
     func trim() { export(presetName: AVAssetExportPresetPassthrough, suffix: " trimmed", mute: muteAudio, label: "Trimmed") }
 
     func compress() {
-        let ext = preset == .hevc1080 ? "mp4" : "mp4"
-        export(presetName: preset.avPreset, suffix: " compressed", mute: muteAudio, label: "Compressed", ext: ext, type: .mp4)
+        export(presetName: preset.avPreset, suffix: " compressed", mute: muteAudio, label: "Compressed", ext: "mp4", type: .mp4)
     }
 
     func extractAudio() {
@@ -113,6 +138,9 @@ final class MediaVideoModel: ObservableObject {
 
     /// Cancels any running export or GIF render and stops playback. Safe to call repeatedly.
     func shutdown() {
+        loadTask?.cancel()
+        loadTask = nil
+        exportID = UUID()
         exportTask?.cancel()
         exportTask = nil
         activeSession?.cancelExport()
@@ -121,6 +149,9 @@ final class MediaVideoModel: ObservableObject {
         player?.replaceCurrentItem(with: nil)
         player = nil
         url = nil
+        lastOutput = nil
+        duration = 0; start = 0; end = 0
+        hasAudio = false
         busy = false
         progress = 0
         status = "Choose or drop a video."
@@ -153,19 +184,21 @@ final class MediaVideoModel: ObservableObject {
     }
 
     private func export(presetName: String, suffix: String, mute: Bool, label: String, ext: String? = nil, type: AVFileType? = nil) {
-        guard let url, !busy else { return }
+        guard let url, ready else { return }
         busy = true; progress = 0; status = "Exporting…"
         let source = AVURLAsset(url: url)
         let fileExt = ext ?? (url.pathExtension.lowercased() == "mp4" ? "mp4" : "mov")
         let fileType = type ?? (fileExt == "mp4" ? .mp4 : .mov)
-        let desired = outputURL(suffix: suffix, ext: fileExt)
+        let desired = outputURL(for: url, suffix: suffix, ext: fileExt)
         let timeRange = range
         let wantsRange = trimmed
+        let id = UUID()
+        exportID = id
         exportTask = Task {
-            let work: URL
-            do { work = try Self.makeWorkDir() } catch { busy = false; status = "Failed: \(error.localizedDescription)"; return }
-            defer { try? FileManager.default.removeItem(at: work) } // only ever our own temp dir
             do {
+                let work = try await Self.prepareWork()
+                defer { Self.cleanup(work) }
+                try Task.checkCancellation()
                 var asset: AVAsset = source
                 var exportRange: CMTimeRange? = wantsRange ? timeRange : nil
                 if mute {
@@ -175,7 +208,11 @@ final class MediaVideoModel: ObservableObject {
                         throw NSError(domain: "MediaTools", code: 1, userInfo: [NSLocalizedDescriptionKey: "No video track."])
                     }
                     let fullDuration = try await source.load(.duration)
-                    let r = exportRange ?? CMTimeRange(start: .zero, duration: fullDuration)
+                    let trackRange = try await vt.load(.timeRange)
+                    let r = (exportRange ?? CMTimeRange(start: .zero, duration: fullDuration)).intersection(trackRange)
+                    guard r.isValid, !r.isEmpty else {
+                        throw NSError(domain: "MediaTools", code: 11, userInfo: [NSLocalizedDescriptionKey: "There are no video frames in the selected range."])
+                    }
                     try ct.insertTimeRange(r, of: vt, at: .zero)
                     ct.preferredTransform = try await vt.load(.preferredTransform)
                     asset = comp
@@ -187,59 +224,69 @@ final class MediaVideoModel: ObservableObject {
                 }
                 let temp = work.appendingPathComponent("export").appendingPathExtension(fileExt)
                 session.outputURL = temp
-                session.outputFileType = session.supportedFileTypes.contains(fileType) ? fileType : session.supportedFileTypes.first
+                guard session.supportedFileTypes.contains(fileType) else {
+                    throw NSError(domain: "MediaTools", code: 12, userInfo: [NSLocalizedDescriptionKey: "This video cannot be exported as \(fileExt.uppercased()) with the selected settings."])
+                }
+                session.outputFileType = fileType
                 if let exportRange { session.timeRange = exportRange }
                 session.shouldOptimizeForNetworkUse = true
                 activeSession = session
                 let poll = Task { @MainActor in
-                    while !Task.isCancelled { self.progress = Double(session.progress); try? await Task.sleep(for: .milliseconds(250)) }
+                    while !Task.isCancelled, self.exportID == id {
+                        self.progress = Double(session.progress)
+                        try? await Task.sleep(for: .milliseconds(250))
+                    }
                 }
                 await withTaskCancellationHandler {
                     await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in session.exportAsynchronously { c.resume() } }
                 } onCancel: { session.cancelExport() }
                 poll.cancel()
-                activeSession = nil
                 try Task.checkCancellation()
                 guard session.status == .completed else {
                     throw session.error ?? NSError(domain: "MediaTools", code: 3, userInfo: [NSLocalizedDescriptionKey: "Export failed."])
                 }
-                let final = try Self.moveWithoutOverwriting(temp, to: desired)
-                finish(final, label: label)
-            } catch is CancellationError {
-                busy = false; activeSession = nil; status = "Export canceled."
+                let output = try await Self.publish(temp, desired: desired, source: url)
+                guard exportID == id else { return }
+                finish(output.0, label: label, sizes: output.1)
             } catch {
-                busy = false; activeSession = nil
-                status = "Failed: \(error.localizedDescription)"
+                guard exportID == id else { return }
+                status = Task.isCancelled ? "Export canceled." : "Failed: \(error.localizedDescription)"
             }
+            busy = false
+            activeSession = nil
             exportTask = nil
         }
     }
 
     /// Streams frames one at a time (bounded memory) and refuses jobs that would not fit the memory budget.
     func exportGIF() {
-        guard let url, !busy, clipLength > 0.1 else { return }
+        guard let url, ready, clipLength > 0, clipLength <= 60 else { return }
         busy = true; progress = 0; status = "Rendering GIF…"
-        let desired = outputURL(suffix: "", ext: "gif")
+        let desired = outputURL(for: url, suffix: "", ext: "gif")
         let fps = gifFPS, width = gifWidth
-        let from = start, length = min(clipLength, 60)
+        let from = start, length = clipLength
+        let id = UUID()
+        exportID = id
         exportTask = Task {
-            let work: URL
-            do { work = try Self.makeWorkDir() } catch { busy = false; status = "Failed: \(error.localizedDescription)"; return }
-            defer { try? FileManager.default.removeItem(at: work) }
             do {
+                let work = try await Self.prepareWork()
+                defer { Self.cleanup(work) }
+                try Task.checkCancellation()
                 let temp = work.appendingPathComponent("clip.gif")
                 try await Self.renderGIF(source: url, to: temp, from: from, length: length, fps: fps, width: width) { p in
-                    await MainActor.run { MediaVideoModel.shared.progress = p }
+                    await MainActor.run {
+                        if self.exportID == id, !Task.isCancelled { self.progress = p }
+                    }
                 }
                 try Task.checkCancellation()
-                let final = try Self.moveWithoutOverwriting(temp, to: desired)
-                finish(final, label: "GIF saved")
-            } catch is CancellationError {
-                busy = false; status = "GIF export canceled."
+                let output = try await Self.publish(temp, desired: desired, source: url)
+                guard exportID == id else { return }
+                finish(output.0, label: "GIF saved", sizes: output.1)
             } catch {
-                busy = false
-                status = "Failed: \(error.localizedDescription)"
+                guard exportID == id else { return }
+                status = Task.isCancelled ? "GIF export canceled." : "Failed: \(error.localizedDescription)"
             }
+            busy = false
             exportTask = nil
         }
     }
@@ -253,9 +300,12 @@ final class MediaVideoModel: ObservableObject {
         var aspect = 9.0 / 16.0
         if let track = try await asset.loadTracks(withMediaType: .video).first {
             let size = try await track.load(.naturalSize).applying(try await track.load(.preferredTransform))
-            if abs(size.width) > 1 { aspect = abs(size.height) / abs(size.width) }
+            if size.width.isFinite, size.height.isFinite, abs(size.width) > 1 {
+                aspect = abs(size.height) / abs(size.width)
+            }
         }
-        let frameBytes = Double(width) * Double(width) * max(0.01, aspect) * 4
+        let height = min(10_000, max(1, ceil(Double(width) * aspect)))
+        let frameBytes = Double(width) * height * 4
         let budget = 192.0 * 1024 * 1024
         guard count <= 600, Double(count) * frameBytes <= budget else {
             let maxFrames = max(1, Int(min(600, budget / frameBytes)))
@@ -264,7 +314,7 @@ final class MediaVideoModel: ObservableObject {
         }
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: CGFloat(width), height: 10_000)
+        gen.maximumSize = CGSize(width: CGFloat(width), height: height)
         let tol = CMTime(seconds: 0.5 / Double(fps), preferredTimescale: 600)
         gen.requestedTimeToleranceBefore = tol
         gen.requestedTimeToleranceAfter = tol
@@ -273,14 +323,12 @@ final class MediaVideoModel: ObservableObject {
         }
         CGImageDestinationSetProperties(dest, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
         let frameProps = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 1.0 / Double(fps)]] as CFDictionary
-        var added = 0
         for i in 0..<count {
             try Task.checkCancellation()
             let t = CMTime(seconds: from + Double(i) / Double(fps), preferredTimescale: 600)
             let image = try await gen.image(at: t).image
             CGImageDestinationAddImage(dest, image, frameProps)
-            added += 1
-            await progress(Double(added) / Double(count) * 0.95)
+            await progress(Double(i + 1) / Double(count) * 0.95)
         }
         try Task.checkCancellation()
         guard CGImageDestinationFinalize(dest) else {
@@ -288,13 +336,28 @@ final class MediaVideoModel: ObservableObject {
         }
     }
 
-    private func finish(_ out: URL, label: String) {
+    nonisolated private static func prepareWork() async throws -> URL {
+        try Task.checkCancellation()
+        return try makeWorkDir()
+    }
+
+    nonisolated private static func cleanup(_ work: URL) {
+        Task.detached { try? FileManager.default.removeItem(at: work) }
+    }
+
+    nonisolated private static func publish(_ temp: URL, desired: URL, source: URL) async throws -> (URL, String) {
+        let out = try moveWithoutOverwriting(temp, to: desired)
+        let before = try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        let after = try? out.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        func formatted(_ size: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file) }
+        let sizes = before.flatMap { before in after.map { " (\(formatted(before)) → \(formatted($0)))" } } ?? ""
+        return (out, sizes)
+    }
+
+    private func finish(_ out: URL, label: String, sizes: String) {
         busy = false; progress = 1
         lastOutput = out
-        let size = (try? out.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        let before = url.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize } ?? 0
-        let f = { (n: Int) in ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file) }
-        status = "\(label): \(out.lastPathComponent) (\(f(before)) → \(f(size)))"
+        status = "\(label): \(out.lastPathComponent)\(sizes)"
     }
 }
 
@@ -327,22 +390,25 @@ struct MediaVideoToolsView: View {
                     VStack(spacing: 4) {
                         HStack {
                             Text("Start \(MediaVideoModel.clock(model.start))").monospacedDigit()
-                            Button("Use playhead") { model.setStartToPlayhead() }.controlSize(.small)
+                            Button("Use playhead") { model.setStartToPlayhead() }
+                                .controlSize(.small).accessibilityLabel("Set start to playhead")
                             Spacer()
                             Text("\(MediaVideoModel.clock(model.clipLength)) selected").foregroundStyle(.secondary).monospacedDigit()
                             Spacer()
-                            Button("Use playhead") { model.setEndToPlayhead() }.controlSize(.small)
+                            Button("Use playhead") { model.setEndToPlayhead() }
+                                .controlSize(.small).accessibilityLabel("Set end to playhead")
                             Text("End \(MediaVideoModel.clock(model.end))").monospacedDigit()
                         }
                         .font(.caption)
-                        Slider(value: Binding(get: { model.start }, set: { model.start = min($0, model.end - 0.1); model.seek(to: model.start) }),
-                               in: 0...max(model.duration, 0.2))
-                        Slider(value: Binding(get: { model.end }, set: { model.end = max($0, model.start + 0.1); model.seek(to: model.end) }),
-                               in: 0...max(model.duration, 0.2))
+                        Slider(value: Binding(get: { model.start }, set: { model.setStart($0); model.seek(to: model.start) }),
+                               in: 0...model.duration).accessibilityLabel("Selection start")
+                        Slider(value: Binding(get: { model.end }, set: { model.setEnd($0); model.seek(to: model.end) }),
+                               in: 0...model.duration).accessibilityLabel("Selection end")
                     }
+                    .disabled(model.busy)
                 }
                 HStack {
-                    Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(model.status)
                     Spacer()
                     if let out = model.lastOutput {
                         Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([out]) }.controlSize(.small)
@@ -356,25 +422,25 @@ struct MediaVideoToolsView: View {
 
             Form {
                 Section("Source") {
-                    Button("Choose Video…") { model.choose() }
+                    Button("Choose Video…") { model.choose() }.disabled(model.busy)
                 }
                 Section("Trim") {
                     Button("Trim to selection (no re-encode)") { model.trim() }
-                        .disabled(model.url == nil || model.busy || !model.trimmed)
+                        .disabled(!model.ready || !model.trimmed)
                 }
                 Section("Compress") {
                     Picker("Quality", selection: $model.preset) { ForEach(MediaVideoPreset.allCases) { Text($0.rawValue).tag($0) } }
                     Toggle("Remove audio", isOn: $model.muteAudio).disabled(!model.hasAudio)
-                    Button("Compress to MP4") { model.compress() }.disabled(model.url == nil || model.busy)
+                    Button("Compress to MP4") { model.compress() }.disabled(!model.ready)
                 }
                 Section("GIF") {
                     Stepper("Frame rate: \(model.gifFPS) fps", value: $model.gifFPS, in: 4...24, step: 2)
                     Stepper("Width: \(model.gifWidth) px", value: $model.gifWidth, in: 160...1280, step: 80)
-                    Button("Export selection as GIF") { model.exportGIF() }.disabled(model.url == nil || model.busy)
-                    if model.clipLength > 60 { Text("GIFs are limited to 60 s.").font(.caption).foregroundStyle(.orange) }
+                    Button("Export selection as GIF") { model.exportGIF() }.disabled(!model.ready || model.clipLength > 60)
+                    if model.clipLength > 60 { Text("Select 60 seconds or less to export a GIF.").font(.caption).foregroundStyle(.orange) }
                 }
                 Section("Audio") {
-                    Button("Extract audio (M4A)") { model.extractAudio() }.disabled(model.url == nil || model.busy || !model.hasAudio)
+                    Button("Extract audio (M4A)") { model.extractAudio() }.disabled(!model.ready || !model.hasAudio)
                 }
                 Text("Originals are never changed; each export is a new file beside the source.").font(.caption).foregroundStyle(.secondary)
             }
@@ -382,5 +448,6 @@ struct MediaVideoToolsView: View {
             .frame(width: 300)
         }
         .padding(10)
+        .onDisappear { model.player?.pause() }
     }
 }

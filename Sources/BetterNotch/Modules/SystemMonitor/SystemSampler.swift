@@ -63,7 +63,8 @@ final class SystemSampler: @unchecked Sendable {
     private var batteryDetailsTime = -Double.infinity
     private var cycles: Int?
     private var health: Double?
-    private(set) var physicalNetworkBaseline: (UInt64, UInt64)?
+    private var previousPhysical: [String: InterfaceCounters] = [:]
+    private(set) var sessionNetwork: (received: UInt64, sent: UInt64) = (0, 0)
 
     func sample(showProcesses: Bool) -> SystemSample {
         let now = ProcessInfo.processInfo.systemUptime
@@ -147,7 +148,7 @@ final class SystemSampler: @unchecked Sendable {
               let free = values.volumeAvailableCapacity, let total = values.volumeTotalCapacity, total > 0 else {
             return nil
         }
-        return .init(free: Int64(free), total: Int64(total))
+        return .init(free: Int64(min(total, max(0, free))), total: Int64(total))
     }
 
     private func networkUsage(at time: TimeInterval) -> SystemSample.Network? {
@@ -161,9 +162,7 @@ final class SystemSampler: @unchecked Sendable {
         }
         defer { freeifaddrs(first) }
         var interfaces: [String: InterfaceCounters] = [:]
-        let needBaseline = physicalNetworkBaseline == nil
-        var physicalReceived: UInt64 = 0
-        var physicalSent: UInt64 = 0
+        var physical: [String: InterfaceCounters] = [:]
         var entry: UnsafeMutablePointer<ifaddrs>? = first
         while let current = entry?.pointee {
             entry = current.ifa_next
@@ -171,18 +170,21 @@ final class SystemSampler: @unchecked Sendable {
                   current.ifa_flags & UInt32(IFF_LOOPBACK) == 0,
                   let data = current.ifa_data?.assumingMemoryBound(to: if_data.self).pointee else { continue }
             let isUp = current.ifa_flags & UInt32(IFF_UP) != 0 && current.ifa_flags & UInt32(IFF_POINTOPOINT) == 0
-            guard isUp || needBaseline else { continue }
             let name = String(cString: current.ifa_name)
-            if needBaseline && (name.hasPrefix("en") || name.hasPrefix("pdp_ip")) {
-                physicalReceived += UInt64(data.ifi_ibytes)
-                physicalSent += UInt64(data.ifi_obytes)
+            let counters = InterfaceCounters(received: data.ifi_ibytes, sent: data.ifi_obytes)
+            if name.hasPrefix("en") || name.hasPrefix("pdp_ip") {
+                physical[name] = counters
+                if let prior = previousPhysical[name] {
+                    sessionNetwork.received += UInt64(byteDelta(counters.received, since: prior.received))
+                    sessionNetwork.sent += UInt64(byteDelta(counters.sent, since: prior.sent))
+                }
             }
             guard isUp, !name.hasPrefix("bridge") else { continue } // Member interfaces already count these bytes.
-            interfaces[name] = .init(received: data.ifi_ibytes, sent: data.ifi_obytes)
+            interfaces[name] = counters
         }
-        if needBaseline { physicalNetworkBaseline = (physicalReceived, physicalSent) }
+        previousPhysical = physical
         previousInterfaces = interfaces
-        guard let previous, let previousTime, time > previousTime else { return nil }
+        guard let previous, let previousTime, time - previousTime >= 0.1, time - previousTime <= 30 else { return nil }
         var received: UInt64 = 0
         var sent: UInt64 = 0
         for (name, current) in interfaces {
@@ -196,7 +198,7 @@ final class SystemSampler: @unchecked Sendable {
     private func byteDelta(_ current: UInt32, since previous: UInt32) -> UInt32 {
         if current >= previous { return current - previous }
         // A reset on reconnection is more likely unless the counter was near wraparound.
-        return previous > UInt32.max / 2 && current < UInt32.max / 2 ? current &- previous : 0
+        return previous >= 0xF000_0000 && current <= 0x0FFF_FFFF ? current &- previous : 0
     }
 
     private func batteryStatus(at now: TimeInterval) -> SystemSample.Battery? {

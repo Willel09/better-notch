@@ -3,13 +3,162 @@ import SwiftUI
 /// Better Notch look: true-black island, soft graphite cards, one accent color.
 enum Theme {
     static var accent: Color { Color(nsColor: accentNSColor) }
-    static var accentNSColor: NSColor { NSColor(hex: UserDefaults.standard.string(forKey: "core.accentHex") ?? "#5BE3B0") ?? .systemTeal }
+    static var accentNSColor: NSColor { NSColor(hex: UserDefaults.standard.string(forKey: "core.accentHex") ?? "#0A84FF") ?? .systemBlue }
+    /// Text/icon color that stays readable on top of `accent` fills.
+    static var onAccent: Color {
+        guard let c = accentNSColor.usingColorSpace(.sRGB) else { return .black }
+        let luma = 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+        return luma > 0.5 ? .black : .white
+    }
     static let card = Color.white.opacity(0.07)
     static let cardHover = Color.white.opacity(0.12)
     static let stroke = Color.white.opacity(0.08)
     static let secondary = Color.white.opacity(0.55)
     static let tertiary = Color.white.opacity(0.35)
     static let radius: CGFloat = 14
+
+    // Semantic palette (dark notch). Use these instead of ad-hoc colors.
+    static let blue = Color(red: 0.04, green: 0.52, blue: 1.0)      // selection, today, times, links
+    static let green = Color(red: 0.19, green: 0.82, blue: 0.35)    // battery, health, running, success
+    static let orange = Color(red: 1.0, green: 0.62, blue: 0.04)    // focus/work labels, warnings, waveform
+    static let yellow = Color(red: 1.0, green: 0.84, blue: 0.04)    // sun, waiting
+    static let red = Color(red: 1.0, green: 0.27, blue: 0.23)       // live, errors, recording
+    static let purple = Color(red: 0.75, green: 0.35, blue: 0.95)
+    /// Row/list item fill (one step quieter than a card).
+    static let row = Color.white.opacity(0.05)
+    static let rowHover = Color.white.opacity(0.09)
+    /// Hairline divider between flat widgets.
+    static let divider = Color.white.opacity(0.10)
+    static let rowRadius: CGFloat = 10
+}
+
+/// Top row of every notch tab: title, optional context chip, trailing circular buttons.
+/// e.g. `NotchHeader("Calendar", subtitle: "December 2026") { NotchChip("Today") } trailing: { NotchIconButton(...) }`
+struct NotchHeader<Chip: View, Trailing: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    @ViewBuilder var chip: Chip
+    @ViewBuilder var trailing: Trailing
+    init(_ title: String, subtitle: String? = nil, @ViewBuilder chip: () -> Chip = { EmptyView() }, @ViewBuilder trailing: () -> Trailing = { EmptyView() }) {
+        self.title = title; self.subtitle = subtitle; self.chip = chip(); self.trailing = trailing()
+    }
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text(title).font(.system(size: 14, weight: .bold)).foregroundStyle(.white).lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+            if let subtitle {
+                Text(subtitle).font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(1)
+            }
+            chip
+            Spacer(minLength: 8)
+            HStack(spacing: 6) { trailing }
+        }
+        .frame(height: 24)
+    }
+}
+
+/// Small dark pill: icon + text (+ optional chevron). Used for profile/source/filter context.
+struct NotchChip: View {
+    let text: String
+    var symbol: String? = nil
+    var tint: Color = .white
+    var chevron = false
+    var selected = false
+    var action: (() -> Void)? = nil
+    @State private var hover = false
+    init(_ text: String, symbol: String? = nil, tint: Color = .white, chevron: Bool = false, selected: Bool = false, action: (() -> Void)? = nil) {
+        self.text = text; self.symbol = symbol; self.tint = tint; self.chevron = chevron; self.selected = selected; self.action = action
+    }
+    var body: some View {
+        let label = HStack(spacing: 4) {
+            if let symbol { Image(systemName: symbol).font(.system(size: 9, weight: .bold)).foregroundStyle(selected ? .black : tint) }
+            Text(text).font(.system(size: 10, weight: .semibold)).lineLimit(1)
+            if chevron { Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold)).foregroundStyle(selected ? .black.opacity(0.6) : Theme.secondary) }
+        }
+        .foregroundStyle(selected ? .black : .white)
+        .padding(.horizontal, 8).frame(height: 20)
+        .background(Capsule().fill(selected ? Color.white : (hover ? Theme.cardHover : Theme.card)))
+        .contentShape(Capsule())
+        if let action {
+            Button(action: action) { label }.buttonStyle(.plain).onHover { hover = $0 }.accessibilityLabel(text)
+        } else { label }
+    }
+}
+
+/// White filled pill with black text ("Select", "Focus", "Join").
+struct NotchPillButton: View {
+    let title: String
+    var symbol: String? = nil
+    var prominent = true
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let symbol { Image(systemName: symbol).font(.system(size: 9, weight: .bold)) }
+                Text(title).font(.system(size: 10, weight: .semibold)).lineLimit(1)
+            }
+            .foregroundStyle(prominent ? .black : .white)
+            .padding(.horizontal, 10).frame(height: 22)
+            .background(Capsule().fill(prominent ? Color.white.opacity(hover ? 0.85 : 1) : (hover ? Theme.cardHover : Theme.card)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain).onHover { hover = $0 }
+    }
+}
+
+/// Dashed rounded container (drop zones, device grids).
+struct NotchDashedContainer<Content: View>: View {
+    var highlighted = false
+    @ViewBuilder var content: Content
+    var body: some View {
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(highlighted ? Theme.blue.opacity(0.10) : .clear))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(highlighted ? Theme.blue : Color.white.opacity(0.22), style: StrokeStyle(lineWidth: 1, dash: [4, 4])))
+    }
+}
+
+/// Quiet list row with hover highlight.
+struct NotchRow<Content: View>: View {
+    var selected = false
+    @ViewBuilder var content: Content
+    @State private var hover = false
+    var body: some View {
+        content
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: Theme.rowRadius, style: .continuous)
+                .fill(selected ? Theme.cardHover : (hover ? Theme.rowHover : Theme.row)))
+            .contentShape(RoundedRectangle(cornerRadius: Theme.rowRadius, style: .continuous))
+            .onHover { hover = $0 }
+    }
+}
+
+/// Green/orange/red battery pill like "▮ 85%".
+struct NotchBatteryPill: View {
+    let percent: Int
+    var charging = false
+    var body: some View {
+        let tint = percent <= 15 ? Theme.red : percent <= 30 ? Theme.orange : Theme.green
+        HStack(spacing: 3) {
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.2)).frame(width: 14, height: 6)
+                Capsule().fill(tint).frame(width: max(2, 14 * CGFloat(min(max(percent, 0), 100)) / 100), height: 6)
+            }
+            if charging { Image(systemName: "bolt.fill").font(.system(size: 7)).foregroundStyle(tint) }
+            Text("\(percent)%").font(.system(size: 9, weight: .semibold)).monospacedDigit()
+        }
+        .padding(.horizontal, 5).frame(height: 14)
+        .background(Capsule().fill(Color.white.opacity(0.08)))
+        .accessibilityElement().accessibilityLabel("Battery \(percent) percent\(charging ? ", charging" : "")")
+    }
+}
+
+/// Thin vertical divider between flat dashboard widgets.
+struct NotchVDivider: View {
+    var body: some View { Rectangle().fill(Theme.divider).frame(width: 1).padding(.vertical, 6) }
 }
 
 /// Standard card used across modules inside the notch.
@@ -40,10 +189,17 @@ struct NotchIconButton: View {
                 .foregroundStyle(tint)
                 .frame(width: size, height: size)
                 .background(Circle().fill(hover ? Theme.cardHover : Theme.card))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .help(help)
+        // Icon-only: VoiceOver reads the help text (falls back to the symbol name).
+        .accessibilityLabel(Text(help.isEmpty ? Self.fallbackLabel(symbol) : help))
+    }
+
+    static func fallbackLabel(_ symbol: String) -> String {
+        symbol.replacingOccurrences(of: ".fill", with: "").replacingOccurrences(of: ".", with: " ")
     }
 }
 
@@ -51,7 +207,8 @@ struct NotchIconButton: View {
 struct NotchLabel: View {
     let text: String
     var body: some View {
-        Text(text).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.tertiary).textCase(.uppercase)
+        Text(text).font(.system(size: 9, weight: .bold)).tracking(0.6).foregroundStyle(Theme.tertiary).textCase(.uppercase)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 
@@ -68,6 +225,9 @@ struct NotchBar: View {
             }
         }
         .frame(height: height)
+        .accessibilityElement()
+        .accessibilityLabel("Progress")
+        .accessibilityValue("\(Int((min(max(value.isFinite ? value : 0, 0), 1) * 100).rounded())) percent")
     }
 }
 
@@ -82,6 +242,7 @@ struct PermissionNeededView: View {
             Button("Grant access") { Permissions.request(kind) }.buttonStyle(.borderedProminent).controlSize(.small)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
     }
 }
 

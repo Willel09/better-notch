@@ -20,8 +20,11 @@ final class NotchViewModel: ObservableObject {
     let screen: NSScreen
     @Published var state: NotchState = .collapsed
     @Published var hovering = false
-    /// Pinned = stays open when the pointer leaves (pin button, debug hook).
+    /// Pinned = stays open when the pointer leaves (pin button).
     @Published var pinned = false
+    /// Opened programmatically (hotkey, Notch.open, onboarding): stays open until the pointer has
+    /// visited the island and left again, or the user clicks elsewhere / presses Esc.
+    var holdOpenUntilVisited = false
     @Published var selectedTab: String
 
     let notchSize: CGSize
@@ -77,12 +80,24 @@ final class NotchViewModel: ObservableObject {
                       height: notchSize.height + (a.below != nil ? Self.belowHeight : 0))
     }
 
-    var expandedSize: CGSize {
-        let h = notchSize.height + 10 + (currentModule?.preferredHeight ?? 150) + 14
-        return CGSize(width: max(CGFloat(AppSettings.shared.expandedWidth), notchSize.width + 260), height: h)
+    /// Largest island that fits the transparent canvas (and the screen).
+    private var maxIslandSize: CGSize {
+        CGSize(width: min(NotchWindowController.canvas.width, screen.frame.width) - 32,
+               height: min(NotchWindowController.canvas.height, screen.frame.height * 0.6) - 24)
     }
 
-    var dropSize: CGSize { CGSize(width: max(CGFloat(AppSettings.shared.expandedWidth), 560), height: notchSize.height + 150) }
+    private func clamp(_ s: CGSize) -> CGSize {
+        let m = maxIslandSize
+        return CGSize(width: min(s.width, m.width), height: min(s.height, m.height))
+    }
+
+    var expandedSize: CGSize {
+        let content = min(max(currentModule?.preferredHeight ?? 150, 40), 360)
+        let h = notchSize.height + 10 + content + 14
+        return clamp(CGSize(width: max(CGFloat(AppSettings.shared.expandedWidth), notchSize.width + 260), height: h))
+    }
+
+    var dropSize: CGSize { clamp(CGSize(width: max(CGFloat(AppSettings.shared.expandedWidth), 560), height: notchSize.height + 150)) }
 
     var size: CGSize {
         switch state {
@@ -91,7 +106,7 @@ final class NotchViewModel: ObservableObject {
         case .dropping: return dropSize
         case .overlay:
             let s = NotchOverlay.shared.item?.size ?? .zero
-            return CGSize(width: max(s.width, notchSize.width + 40), height: notchSize.height + s.height + 12)
+            return clamp(CGSize(width: max(s.width, notchSize.width + 40), height: notchSize.height + s.height + 12))
         }
     }
 
@@ -114,12 +129,22 @@ final class NotchViewModel: ObservableObject {
     func collapse() {
         guard state != .collapsed, state != .overlay else { return }
         pinned = false
+        holdOpenUntilVisited = false
         withAnimation(.notchSpring) { state = .collapsed }
     }
 
     func select(_ id: String) {
+        guard id != selectedTab else { return }
         withAnimation(.notchSpring) { selectedTab = id }
         AppSettings.shared.lastTab = id
+    }
+
+    /// Selects the neighbouring tab (arrow keys / ⌘[ ⌘]).
+    func selectAdjacent(_ delta: Int) {
+        let t = tabs
+        guard !t.isEmpty else { return }
+        let i = t.firstIndex { $0.id == currentModule?.id } ?? 0
+        select(t[(i + delta + t.count) % t.count].id)
     }
 
     func beginDrop() {
@@ -129,5 +154,10 @@ final class NotchViewModel: ObservableObject {
 }
 
 extension Animation {
-    static let notchSpring = Animation.spring(response: 0.38, dampingFraction: 0.82)
+    /// The notch's open/close/tab spring. Becomes a short fade-like ease with Reduce Motion.
+    static var notchSpring: Animation {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? .easeInOut(duration: 0.12)
+            : .spring(response: 0.38, dampingFraction: 0.82)
+    }
 }

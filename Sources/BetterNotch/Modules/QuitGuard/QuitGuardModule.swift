@@ -103,6 +103,7 @@ final class QuitGuardModule: NotchModule, ObservableObject {
         }
         syncLastWindow()
         installTap()
+        retryTimer?.invalidate(); retryTimer = nil
         if tap == nil {
             retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 Task { @MainActor in
@@ -121,8 +122,10 @@ final class QuitGuardModule: NotchModule, ObservableObject {
         lastWindow.stop()
         removeTap()
         cancelHold()
+        completedKey = -1
         lastPress.removeAll()
         hideWork?.cancel()
+        hideWork = nil
         NotchOverlay.shared.dismiss(id: "quitguard")
     }
 
@@ -179,6 +182,8 @@ final class QuitGuardModule: NotchModule, ObservableObject {
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         // Swallow auto-repeat of a key we are already tracking.
         if isRepeat && (key == holdKey || key == completedKey) { return true }
+        // A fresh press means any earlier release was missed (e.g. tap was disabled): forget it.
+        if !isRepeat && key == completedKey { completedKey = -1 }
 
         let f = event.flags
         guard f.contains(.maskCommand), !f.contains(.maskControl) else { return false }
@@ -344,6 +349,14 @@ private struct QuitGuardSettings: View {
     @AppStorage(prefKey("quitguard", "quitLastWindow")) private var quitLastWindow = false
     @AppStorage(prefKey("quitguard", "lastScope")) private var lastScope = "onlyThese"
 
+    private var helpText: String {
+        switch mode {
+        case "double": return "The first press only shows a hint; press the same shortcut again within 1 s in the same app to confirm."
+        case "modifier": return "The plain shortcut is blocked in protected apps; add the chosen modifier to confirm."
+        default: return "Keep the shortcut pressed until the bar fills; releasing early cancels."
+        }
+    }
+
     var body: some View {
         if !trust.trusted {
             PermissionNeededView(kind: .accessibility).frame(minHeight: 200)
@@ -370,6 +383,10 @@ private struct QuitGuardSettings: View {
                         }
                     }
                     Toggle("Also guard ⌘W (close window)", isOn: $guardClose)
+                    Text(helpText)
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("Only the keyboard shortcuts are guarded. Quitting from the menu bar, the Dock or Force Quit is never blocked.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Apps") {
                     Picker("Protect", selection: $scope) {

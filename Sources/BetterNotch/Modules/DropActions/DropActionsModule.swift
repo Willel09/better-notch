@@ -125,19 +125,41 @@ private enum DropEngine {
             let dest = unique(z.deletingLastPathComponent().appendingPathComponent(z.deletingPathExtension().lastPathComponent, isDirectory: true))
             try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
             let r = Shell.run("/usr/bin/ditto", ["-x", "-k", z.path, dest.path])
-            guard r.status == 0 else { throw Failure(message: "Unzip failed") }
+            guard r.status == 0 else {
+                try? FileManager.default.removeItem(at: dest)   // only the empty/partial folder we just created
+                throw Failure(message: "Couldn’t unzip \(z.lastPathComponent)")
+            }
         }
         return zips.count == 1 ? "Unzipped" : "Unzipped \(zips.count) archives"
     }
 
+    /// Writes a converted copy next to the original (the original is never touched).
     static func writeImage(_ src: URL, type: UTType, ext: String, quality: Double?, suffix: String) -> Bool {
-        guard let s = CGImageSourceCreateWithURL(src as CFURL, nil), let img = CGImageSourceCreateImageAtIndex(s, 0, nil) else { return false }
+        guard let s = CGImageSourceCreateWithURL(src as CFURL, nil), CGImageSourceGetCount(s) > 0 else { return false }
+        if let srcType = CGImageSourceGetType(s) as String?, UTType(srcType) == type, suffix.isEmpty { return false } // already that format
         let dest = unique(src.deletingLastPathComponent().appendingPathComponent(src.deletingPathExtension().lastPathComponent + suffix + "." + ext))
         guard let d = CGImageDestinationCreateWithURL(dest as CFURL, type.identifier as CFString, 1, nil) else { return false }
         var props: [CFString: Any] = [:]
         if let quality { props[kCGImageDestinationLossyCompressionQuality] = quality }
-        CGImageDestinationAddImage(d, img, props as CFDictionary)
-        return CGImageDestinationFinalize(d)
+        let info = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any]
+        let hasAlpha = (info?[kCGImagePropertyHasAlpha] as? Bool) ?? false
+        if type == .jpeg, hasAlpha, let img = CGImageSourceCreateImageAtIndex(s, 0, nil) {
+            // JPEG has no transparency: flatten onto white instead of getting a black background.
+            guard let ctx = CGContext(data: nil, width: img.width, height: img.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+            let rect = CGRect(x: 0, y: 0, width: img.width, height: img.height)
+            ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(rect)
+            ctx.draw(img, in: rect)
+            guard let flat = ctx.makeImage() else { return false }
+            CGImageDestinationAddImage(d, flat, props as CFDictionary)
+        } else {
+            // Copies pixels plus metadata/orientation straight from the source.
+            CGImageDestinationAddImageFromSource(d, s, 0, props as CFDictionary)
+        }
+        if CGImageDestinationFinalize(d) { return true }
+        try? FileManager.default.removeItem(at: dest)
+        return false
     }
 
     static func convert(_ urls: [URL], format: String) throws -> String {
@@ -150,7 +172,7 @@ private enum DropEngine {
         }()
         var ok = 0
         for u in urls where writeImage(u, type: type, ext: ext, quality: 0.9, suffix: "") { ok += 1 }
-        guard ok > 0 else { throw Failure(message: "No images converted") }
+        guard ok > 0 else { throw Failure(message: "No images converted (already \(ext.uppercased()) or not images)") }
         return "Converted \(ok) to \(ext.uppercased())"
     }
 
@@ -163,13 +185,22 @@ private enum DropEngine {
 
     static func transfer(_ urls: [URL], to folder: String, move: Bool) throws -> String {
         let dir = URL(fileURLWithPath: folder, isDirectory: true)
-        guard FileManager.default.fileExists(atPath: folder) else { throw Failure(message: "Folder missing") }
+        guard FileManager.default.fileExists(atPath: folder) else { throw Failure(message: "Folder “\(dir.lastPathComponent)” is missing") }
+        var done = 0
         for u in urls {
+            // Dropping a file onto the folder it already lives in must not create "name 2".
+            if move, u.deletingLastPathComponent().standardizedFileURL == dir.standardizedFileURL { continue }
             let dest = unique(dir.appendingPathComponent(u.lastPathComponent))
-            if move { try FileManager.default.moveItem(at: u, to: dest) }
-            else { try FileManager.default.copyItem(at: u, to: dest) }
+            do {
+                if move { try FileManager.default.moveItem(at: u, to: dest) }
+                else { try FileManager.default.copyItem(at: u, to: dest) }
+                done += 1
+            } catch {
+                throw Failure(message: "\(move ? "Moved" : "Copied") \(done) of \(urls.count); \(u.lastPathComponent): \(error.localizedDescription)")
+            }
         }
-        return "\(move ? "Moved" : "Copied") to \(dir.lastPathComponent)"
+        guard done > 0 else { return "Already in \(dir.lastPathComponent)" }
+        return "\(move ? "Moved" : "Copied") \(done == 1 ? "" : "\(done) ")to \(dir.lastPathComponent)"
     }
 
     static func isVolumeRoot(_ u: URL) -> Bool {
@@ -227,7 +258,10 @@ private func dropFlash(_ message: String, ok: Bool = true) {
 
 @MainActor
 private func perform(tile id: String, urls: [URL]) {
-    guard !urls.isEmpty else { return }
+    guard !urls.isEmpty else {
+        dropFlash("Drop files here (text and links aren’t supported)", ok: false)
+        return
+    }
     let folders = DropPrefs.folders(UserDefaults.standard.string(forKey: DropPrefs.foldersKey) ?? "[]")
     let format = UserDefaults.standard.string(forKey: DropPrefs.formatKey) ?? "png"
 
@@ -246,12 +280,18 @@ private func perform(tile id: String, urls: [URL]) {
 
     switch id {
     case "airdrop":
-        NSSharingService(named: .sendViaAirDrop)?.perform(withItems: urls)
-        dropFlash("AirDrop opened")
+        if let service = NSSharingService(named: .sendViaAirDrop), service.canPerform(withItems: urls) {
+            service.perform(withItems: urls)
+            dropFlash("AirDrop opened")
+        } else {
+            dropFlash("AirDrop isn’t available", ok: false)
+        }
     case "share":
         let host = NSApp.windows.first { $0.isVisible && $0.contentView != nil }?.contentView
         if let host {
             NSSharingServicePicker(items: urls).show(relativeTo: NSRect(x: host.bounds.midX, y: host.bounds.midY, width: 1, height: 1), of: host, preferredEdge: .minY)
+        } else {
+            dropFlash("Couldn’t open the share menu", ok: false)
         }
     case "zip": background { try DropEngine.zip(urls) }
     case "unzip": background { try DropEngine.unzip(urls) }
@@ -278,6 +318,8 @@ private func perform(tile id: String, urls: [URL]) {
             let move = parts[0] == "move"
             let folder = folders[i]
             background { try DropEngine.transfer(urls, to: folder, move: move) }
+        } else {
+            dropFlash("That folder action is no longer configured", ok: false)
         }
     }
 }
@@ -293,8 +335,19 @@ private struct DropActionsZone: View {
     }
 
     var body: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 5), spacing: 6) {
-            ForEach(tiles) { t in DropTileView(tile: t) }
+        // At most two rows so nothing is clipped: 5…9 columns, 18 tiles max.
+        let shown = Array(tiles.prefix(18))
+        let columns = min(9, max(5, (shown.count + 1) / 2))
+        Group {
+            if shown.isEmpty {
+                Text("No drop actions enabled. Turn some on in Drop Actions settings.")
+                    .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 58)
+            } else {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
+                    ForEach(shown) { t in DropTileView(tile: t) }
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: 130, alignment: .top)
         .notchStyle()
@@ -304,6 +357,7 @@ private struct DropActionsZone: View {
 private struct DropTileView: View {
     let tile: DropTile
     @State private var targeted = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         VStack(spacing: 4) {
             Image(systemName: tile.symbol).font(.system(size: 17, weight: .semibold))
@@ -313,10 +367,12 @@ private struct DropTileView: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: 58)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(tile.title)
         .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(targeted ? Theme.cardHover : Theme.card))
         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(targeted ? Theme.accent : Theme.stroke, lineWidth: targeted ? 1.5 : 0.5))
-        .scaleEffect(targeted ? 1.04 : 1)
-        .animation(.easeOut(duration: 0.12), value: targeted)
+        .scaleEffect(targeted && !reduceMotion ? 1.04 : 1)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: targeted)
         .onDrop(of: [.fileURL], isTargeted: $targeted) { providers in
             let id = tile.id
             Task {
@@ -353,6 +409,24 @@ private struct DropActionsSettings: View {
     }
     private func setFolders(_ a: [String]) { foldersJSON = DropPrefs.encodeFolders(a) }
 
+    /// Removing folder `i` shifts later move./copy. indexes down; keep order and enabled state attached to the right folder.
+    private func remap(_ list: String, removing i: Int) -> String {
+        DropPrefs.decodeList(list).compactMap { id -> String? in
+            let p = id.split(separator: ".")
+            guard p.count == 2, p[0] == "move" || p[0] == "copy", let k = Int(p[1]) else { return id }
+            if k == i { return nil }
+            return k > i ? "\(p[0]).\(k - 1)" : id
+        }.joined(separator: ",")
+    }
+    private func removeFolder(at i: Int) {
+        var a = folders
+        guard a.indices.contains(i) else { return }
+        order = remap(order, removing: i)
+        disabled = remap(disabled, removing: i)
+        a.remove(at: i)
+        setFolders(a)
+    }
+
     private func chooseFolder(at index: Int?) {
         let p = NSOpenPanel()
         p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true
@@ -364,7 +438,7 @@ private struct DropActionsSettings: View {
 
     var body: some View {
         Form {
-            Section("Actions") {
+            Section {
                 ForEach(tiles) { t in
                     HStack {
                         Toggle(isOn: Binding(get: { isOn(t.id) }, set: { set(t.id, $0) })) {
@@ -372,30 +446,44 @@ private struct DropActionsSettings: View {
                         }
                         Spacer()
                         Button { move(t.id, by: -1) } label: { Image(systemName: "chevron.up") }.buttonStyle(.borderless)
+                            .disabled(t.id == tiles.first?.id).help("Move up").accessibilityLabel("Move \(t.title) up")
                         Button { move(t.id, by: 1) } label: { Image(systemName: "chevron.down") }.buttonStyle(.borderless)
+                            .disabled(t.id == tiles.last?.id).help("Move down").accessibilityLabel("Move \(t.title) down")
                     }
                 }
+            } header: {
+                Text("Actions")
+            } footer: {
+                Text("Up to 18 actions are shown while dragging. Use the arrows to reorder them.")
             }
-            Section("Folders (up to 5) — each gets a Move and a Copy tile") {
+            Section {
                 ForEach(Array(folders.enumerated()), id: \.offset) { i, f in
                     HStack {
                         Image(systemName: "folder")
-                        Text(f).lineLimit(1).truncationMode(.middle)
+                        Text(f).lineLimit(1).truncationMode(.middle).help(f)
                         Spacer()
                         Button("Change") { chooseFolder(at: i) }
-                        Button(role: .destructive) { var a = folders; a.remove(at: i); setFolders(a) } label: { Image(systemName: "minus.circle") }
-                            .buttonStyle(.borderless)
+                        Button(role: .destructive) { removeFolder(at: i) } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.borderless).help("Remove folder").accessibilityLabel("Remove folder \(f)")
                     }
                 }
                 if folders.count < 5 { Button("Add folder…") { chooseFolder(at: nil) } }
+            } header: {
+                Text("Folders (up to 5)")
+            } footer: {
+                Text("Each folder adds a Move and a Copy tile. Copy tiles start switched off; enable them in the list above. Move only happens when you drop onto a Move tile.")
             }
-            Section("Convert image") {
+            Section {
                 Picker("Format", selection: $format) {
                     Text("PNG").tag("png")
                     Text("JPEG").tag("jpeg")
                     Text("HEIC").tag("heic")
                 }
                 .pickerStyle(.segmented)
+            } header: {
+                Text("Convert image")
+            } footer: {
+                Text("Converted and compressed images are saved next to the originals. Originals are never changed. Trash moves files to the Trash (recoverable); mounted volumes are ejected.")
             }
         }
         .formStyle(.grouped)

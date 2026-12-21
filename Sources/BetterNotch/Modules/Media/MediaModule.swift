@@ -34,6 +34,8 @@ final class MediaModule: NotchModule, ObservableObject {
     @Published var artwork: NSImage?
     @Published var lyrics: [MediaLyricLine] = []
     @Published var lyricsStatus = ""
+    /// True when macOS refused Apple Events to a running player (Automation permission denied).
+    @Published var automationDenied = false
 
     private var position: Double = 0
     private var positionStamp = Date()
@@ -51,6 +53,9 @@ final class MediaModule: NotchModule, ObservableObject {
     private var artTask: Task<Void, Never>?
     private var activityTrack: String?
     private var activityArtwork: NSImage?
+    private var lyricsKey = ""
+    private var pendingVolume: Double?
+    private var volumeInFlight = false
 
     // MARK: Prefs
     private var sourcePref: String { UserDefaults.standard.string(forKey: prefKey("media", "source")) ?? "auto" }
@@ -104,6 +109,9 @@ final class MediaModule: NotchModule, ObservableObject {
         distObservers = []
         lyricsTask?.cancel(); artTask?.cancel()
         clearState()
+        automationDenied = false
+        pendingVolume = nil
+        volumeInFlight = false
         activityTrack = nil
         activityArtwork = nil
         LiveActivityCenter.shared.remove("media")
@@ -127,7 +135,7 @@ final class MediaModule: NotchModule, ObservableObject {
         lyricsTask?.cancel(); lyricsTask = nil
         artTask?.cancel(); artTask = nil
         player = nil; title_ = ""; artist = ""; album = ""; isPlaying = false
-        duration = 0; position = 0; trackKey = ""; artwork = nil; lyrics = []; lyricsStatus = ""
+        duration = 0; position = 0; trackKey = ""; lyricsKey = ""; artwork = nil; lyrics = []; lyricsStatus = ""
     }
 
     // MARK: Polling
@@ -184,14 +192,23 @@ final class MediaModule: NotchModule, ObservableObject {
         let generation = self.generation
         queue.async { [weak self] in
             var infos: [Info] = []
-            for k in kinds { if let i = autoreleasepool(invoking: { MediaModule.query(k) }) { infos.append(i) } }
+            var denied = false
+            for k in kinds {
+                autoreleasepool {
+                    let r = MediaModule.query(k)
+                    if let i = r.info { infos.append(i) }
+                    if r.denied { denied = true }
+                }
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.generation == generation else { return }
                     self.busy = false
+                    let isDenied = denied && infos.isEmpty
+                    if self.automationDenied != isDenied { self.automationDenied = isDenied }
                     if !self.discardPollResult { self.apply(infos) }
                     guard !self.discardPollResult || self.pollRequested else { return }
-                    let delay: TimeInterval = self.pollRequested ? 0.15 : self.isPlaying ? 2 : 5
+                    let delay: TimeInterval = self.pollRequested ? 0.15 : self.isPlaying ? 2 : (self.automationDenied ? 15 : 8)
                     self.pollRequested = false
                     self.schedulePoll(after: delay)
                 }
@@ -199,7 +216,7 @@ final class MediaModule: NotchModule, ObservableObject {
         }
     }
 
-    nonisolated private static func query(_ k: MediaPlayerKind) -> Info? {
+    nonisolated private static func query(_ k: MediaPlayerKind) -> (info: Info?, denied: Bool) {
         let script: String
         switch k {
         case .spotify:
@@ -231,17 +248,28 @@ final class MediaModule: NotchModule, ObservableObject {
             return ""
             """
         }
-        guard let out = AppleScript.run(script), !out.isEmpty else { return nil }
+        let run = runScript(script)
+        guard let out = run.value, !out.isEmpty else { return (nil, run.errorNumber == -1743) }
         let f = out.components(separatedBy: "|~|")
-        if f.count < 10 { return Info(kind: k, playing: false, title: "", artist: "", album: "", position: 0, duration: 0, artURL: "", volume: 50, shuffle: false, repeatMode: 0) }
+        if f.count < 10 { return (Info(kind: k, playing: false, title: "", artist: "", album: "", position: 0, duration: 0, artURL: "", volume: 50, shuffle: false, repeatMode: 0), false) }
         func num(_ s: String) -> Double { Double(s.replacingOccurrences(of: ",", with: ".")) ?? 0 }
         var dur = num(f[5])
         if k == .spotify { dur /= 1000 }
         let rep: Int
         if k == .spotify { rep = f[9] == "true" ? 1 : 0 } else { rep = f[9] == "all" ? 1 : (f[9] == "one" ? 2 : 0) }
-        return Info(kind: k, playing: f[0].lowercased().contains("play"), title: f[1], artist: f[2], album: f[3],
-                    position: num(f[4]), duration: dur, artURL: f[6], volume: num(f[7]),
-                    shuffle: f[8] == "true", repeatMode: rep)
+        let info = Info(kind: k, playing: f[0].lowercased().contains("play"), title: f[1], artist: f[2], album: f[3],
+                        position: num(f[4]), duration: dur, artURL: f[6], volume: min(max(num(f[7]), 0), 100),
+                        shuffle: f[8] == "true", repeatMode: rep)
+        return (info, false)
+    }
+
+    /// Like `AppleScript.run`, but keeps the error number so a denied Automation prompt (-1743) can be explained.
+    nonisolated private static func runScript(_ source: String) -> (value: String?, errorNumber: Int?) {
+        var err: NSDictionary?
+        guard let script = NSAppleScript(source: source) else { return (nil, nil) }
+        let result = script.executeAndReturnError(&err)
+        if let err { return (nil, err[NSAppleScript.errorNumber] as? Int) }
+        return (result.stringValue, nil)
     }
 
     private func apply(_ infos: [Info]) {
@@ -268,7 +296,7 @@ final class MediaModule: NotchModule, ObservableObject {
         if isPlaying != i.playing { isPlaying = i.playing }
         if duration != i.duration { duration = i.duration }
         position = i.position; positionStamp = Date()
-        if volume != i.volume { volume = i.volume }
+        if !volumeInFlight, pendingVolume == nil, volume != i.volume { volume = i.volume }
         if shuffle != i.shuffle { shuffle = i.shuffle }
         if repeatMode != i.repeatMode { repeatMode = i.repeatMode }
         if changed {
@@ -277,6 +305,8 @@ final class MediaModule: NotchModule, ObservableObject {
             lyrics = []; lyricsStatus = ""
             loadArtwork(i)
             loadLyrics(i)
+        } else if lyricsOn, lyricsKey != trackKey {
+            loadLyrics(i)   // lyrics were switched on while this track was already playing
         }
         updateActivity(announce: changed && i.playing)
     }
@@ -342,6 +372,7 @@ final class MediaModule: NotchModule, ObservableObject {
         lyricsTask?.cancel()
         guard lyricsOn else { return }
         let key = trackKey
+        lyricsKey = key
         lyricsStatus = "Looking for lyrics…"
         lyricsTask = Task { [weak self] in
             let synced = await MediaLyricsStore.fetch(title: i.title, artist: i.artist, album: i.album, duration: i.duration)
@@ -391,9 +422,33 @@ final class MediaModule: NotchModule, ObservableObject {
         command("set player position to \(String(format: "%.2f", s))")
     }
 
+    /// Latest value wins: dragging the slider sends at most one script at a time.
     func setVolume(_ v: Double) {
-        volume = v
-        command("set sound volume to \(Int(v))", then: false)
+        volume = min(max(v, 0), 100)
+        pendingVolume = volume
+        sendPendingVolume()
+    }
+
+    private func sendPendingVolume() {
+        guard !volumeInFlight, let v = pendingVolume, let p = player, AppleScript.isRunning(p.bundleID) else { return }
+        pendingVolume = nil
+        volumeInFlight = true
+        let src = """
+        if application id "\(p.bundleID)" is running then
+          tell application id "\(p.bundleID)" to set sound volume to \(Int(v))
+        end if
+        """
+        let generation = self.generation
+        queue.async { [weak self] in
+            _ = AppleScript.run(src)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.generation == generation else { return }
+                    self.volumeInFlight = false
+                    self.sendPendingVolume()
+                }
+            }
+        }
     }
 
     func toggleShuffle() {
@@ -411,6 +466,16 @@ final class MediaModule: NotchModule, ObservableObject {
             repeatMode = (repeatMode + 1) % 3
             command("set song repeat to \(["off", "all", "one"][repeatMode])")
         }
+    }
+
+    func isInstalled(_ kind: MediaPlayerKind) -> Bool {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: kind.bundleID) != nil
+    }
+
+    /// Explicit user action only; the module itself never launches a player.
+    func launch(_ kind: MediaPlayerKind) {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: kind.bundleID) else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
 
     func openPlayerApp() {
@@ -458,6 +523,9 @@ final class MediaModule: NotchModule, ObservableObject {
             QuickAction(id: "media.playpause", title: "Play / Pause", symbol: "playpause.fill", keywords: ["music", "spotify"]) { [weak self] in self?.togglePlay() },
             QuickAction(id: "media.next", title: "Next Track", symbol: "forward.fill", keywords: ["skip"]) { [weak self] in self?.next() },
             QuickAction(id: "media.prev", title: "Previous Track", symbol: "backward.fill", keywords: ["back"]) { [weak self] in self?.previous() },
+            QuickAction(id: "media.shuffle", title: "Shuffle", symbol: "shuffle", keywords: ["random"],
+                        isOn: { [weak self] in self?.shuffle ?? false }) { [weak self] in self?.toggleShuffle() },
+            QuickAction(id: "media.open", title: "Open Player App", symbol: "arrow.up.forward.app", keywords: ["spotify", "music"]) { [weak self] in self?.openPlayerApp() },
         ]
     }
 }

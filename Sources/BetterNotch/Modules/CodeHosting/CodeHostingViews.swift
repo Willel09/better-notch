@@ -11,23 +11,24 @@ struct PRWidget: View {
         VStack(alignment: .leading, spacing: 4) {
             Label("Reviews", systemImage: "arrow.triangle.pull").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
             Spacer(minLength: 0)
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if module.loading && module.lastRefresh == nil {
+                Text("Checking…").font(.system(size: 11)).foregroundStyle(Theme.secondary)
+            } else if module.lastRefresh == nil || (!module.problems.isEmpty && module.items.isEmpty) {
+                Text(module.problems.isEmpty ? "Not checked" : "Check settings")
+                    .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                    .help(module.problems.values.sorted().joined(separator: "\n"))
+            } else {
                 Text("\(n)").font(.system(size: 30, weight: .semibold, design: .rounded)).monospacedDigit()
                     .foregroundStyle(n > 0 ? Theme.accent : .white).lineLimit(1).minimumScaleFactor(0.6)
-                Text(n == 1 ? "to review" : "to review").font(.system(size: 10)).foregroundStyle(Theme.tertiary).lineLimit(1)
-                if module.config.enabled.contains(.jira) {
-                    Text("· \(jira) issues").font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(1)
-                }
-            }
-            HStack(spacing: 4) {
-                ForEach(module.enabledProviders.filter { $0 != .jira }) { p in
-                    CHBadge(provider: p, small: true)
-                    Text("\(module.count(p))").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.tertiary)
-                }
+                Text("to review").font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
+                    .help(module.enabledProviders.filter { $0 != .jira }.map { "\($0.title): \(module.count($0))" }.joined(separator: "\n"))
+                if module.config.enabled.contains(.jira) { Text("\(jira) Jira issues").font(.system(size: 10)).lineLimit(1) }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .notchStyle()
+        .onAppear { module.appear() }
+        .onDisappear { module.disappear() }
     }
 }
 
@@ -67,6 +68,15 @@ struct PRListView: View {
             }
         }
         .notchStyle()
+        .onAppear { module.appear() }
+        .onDisappear { module.disappear() }
+        .onChange(of: module.lastRefresh) {
+            if let selectedIssue, !module.config.enabled.contains(.jira) ||
+                !module.items.contains(where: { $0.issueKey == selectedIssue }) { self.selectedIssue = nil }
+        }
+        .onChange(of: module.config.jiraBase) { selectedIssue = nil }
+        .onChange(of: module.config.jiraEmail) { selectedIssue = nil }
+        .onChange(of: module.savedTokens.contains(.jira)) { selectedIssue = nil }
     }
 
     @ViewBuilder private var list: some View {
@@ -74,7 +84,7 @@ struct PRListView: View {
             CHEmptyState(module: module)
         } else {
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 4) {
+                LazyVStack(spacing: 4) {
                     ForEach(module.visibleItems) { item in
                         if item.provider == .jira {
                             JiraRow(module: module, item: item) { selectedIssue = item.issueKey }
@@ -86,6 +96,7 @@ struct PRListView: View {
                         HStack(spacing: 6) {
                             CHBadge(provider: p)
                             Text(module.problems[p] ?? "").font(.system(size: 10)).foregroundStyle(.orange).lineLimit(2)
+                                .help(module.problems[p] ?? "")
                             Spacer(minLength: 0)
                         }
                         .padding(.horizontal, 8)
@@ -120,7 +131,8 @@ struct PRListView: View {
             }
             if module.loading { ProgressView().controlSize(.mini) }
             NotchIconButton(symbol: "arrow.clockwise", size: 22, help: "Refresh") { module.refresh() }
-            NotchIconButton(symbol: "macwindow", size: 22, help: "Open in a window") { ModuleWindow.toggle(module) }
+                .disabled(module.loading)
+            NotchIconButton(symbol: "macwindow", size: 22, help: "Toggle Code Hosting window") { ModuleWindow.toggle(module) }
         }
         .frame(height: 24)
     }
@@ -137,7 +149,7 @@ private struct CHSidebar: View {
                 ForEach(module.enabledProviders) { p in
                     let n = module.items.filter { $0.provider == p }.count
                     CHSidebarRow(symbol: p == .jira ? "checklist" : "arrow.triangle.pull", title: p.title,
-                                 subtitle: p == .jira ? "\(n) issues" : "\(n) to review",
+                                 subtitle: p == .jira ? "\(n) issues" : "\(module.count(p)) to review",
                                  selected: module.filter == p, warn: module.problems[p] != nil, tint: p.tint) {
                         module.filter = module.filter == p ? nil : p
                     }
@@ -183,7 +195,10 @@ private struct CHEmptyState: View {
     @ObservedObject var module: CodeHostingModule
     var body: some View {
         let loading = module.loading && module.lastRefresh == nil
-        let failed = !module.problems.isEmpty
+        let problem = module.filter.flatMap { module.problems[$0] }
+        let failed = module.filter == nil ? !module.problems.isEmpty : problem != nil
+        let disabled = module.enabledProviders.isEmpty
+        let message = problem ?? (module.filter == nil && !module.status.isEmpty ? module.status : "No matching items.")
         VStack(spacing: 6) {
             if loading {
                 ProgressView().controlSize(.small)
@@ -191,12 +206,13 @@ private struct CHEmptyState: View {
                 Image(systemName: failed ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
                     .font(.system(size: 20)).foregroundStyle(failed ? Color.orange : Theme.accent)
             }
-            Text(loading ? "Loading…" : (failed ? "Couldn\u{2019}t load everything" : "All caught up"))
+            Text(loading ? "Checking…" : (disabled ? "No providers enabled" : (failed ? "Couldn’t load reviews" : "No items to show")))
                 .font(.system(size: 12, weight: .semibold))
-            Text(loading ? "Fetching reviews" : (module.status.isEmpty ? "Nothing is waiting on you." : module.status))
+            Text(loading ? "Fetching reviews and issues." : message)
                 .font(.system(size: 11)).foregroundStyle(Theme.secondary)
                 .multilineTextAlignment(.center).lineLimit(3).frame(maxWidth: 320)
-            if !loading {
+                .help(message)
+            if !loading && !disabled {
                 Button("Refresh") { module.refresh() }.buttonStyle(.bordered).controlSize(.small)
             }
         }
@@ -345,22 +361,23 @@ private struct JiraRow: View {
     @State private var transitions: [JiraTransition] = []
     @State private var busy = false
     @State private var error: String?
+    @State private var showTransitions = false
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: jiraTypeSymbol(item.issueType)).font(.system(size: 12)).foregroundStyle(jiraColor(item.statusCategory)).frame(width: 16).help(item.issueType)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.title).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.tail)
-                Text("\(item.ref) · \(item.priority.isEmpty ? "" : item.priority + " · ")\(item.author) · \(chAge(item.created))")
-                    .font(.system(size: 10)).foregroundStyle(error == nil ? Theme.secondary : .orange).lineLimit(1).truncationMode(.middle)
-                    .help(error ?? "")
-            }
-            Spacer(minLength: 4)
-            Menu {
-                if transitions.isEmpty { Text(busy ? "Loading…" : "No transitions") }
-                ForEach(transitions) { t in
-                    Button(t.name == t.to ? t.name : "\(t.name) → \(t.to)") { perform(t) }
+            Button(action: openDetail) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    Text("\(item.ref) · \(item.priority.isEmpty ? "" : item.priority + " · ")\(item.author) · \(chAge(item.created))")
+                        .font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1).truncationMode(.middle)
                 }
+            }
+            .buttonStyle(.plain)
+            .help("\(item.title)\n\(item.ref) · \(item.author)")
+            Spacer(minLength: 4)
+            Button {
+                showTransitions.toggle()
             } label: {
                 HStack(spacing: 3) {
                     if busy { ProgressView().controlSize(.mini) }
@@ -372,17 +389,29 @@ private struct JiraRow: View {
                 .foregroundStyle(jiraColor(item.statusCategory))
                 .background(Capsule().fill(jiraColor(item.statusCategory).opacity(0.2)))
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .simultaneousGesture(TapGesture().onEnded { load() })
-            .onHover { if $0 && transitions.isEmpty { load() } }
-            .help("Move to another status")
+            .buttonStyle(.plain)
+            .accessibilityLabel("Change status for \(item.ref), currently \(item.status)")
+            .help("Change status: \(item.status)")
+            .popover(isPresented: $showTransitions) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if busy { ProgressView().controlSize(.small).accessibilityLabel("Working on \(item.ref)") }
+                        if let error { Text(error).font(.system(size: 11)).foregroundStyle(.orange) }
+                        if !busy && error == nil && transitions.isEmpty { Text("No transitions available.") }
+                        ForEach(transitions) { t in
+                            Button(t.name == t.to ? t.name : "\(t.name) → \(t.to)") { perform(t) }
+                                .disabled(busy)
+                        }
+                    }
+                    .padding(10)
+                }
+                .frame(width: 230, height: 130)
+                .task { await load() }
+            }
         }
         .padding(.horizontal, 8).padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 9).fill(hover ? Theme.cardHover : Theme.card))
         .contentShape(Rectangle())
-        .onTapGesture { openDetail() }
         .onHover { hover = $0 }
         .contextMenu {
             Button("Show details") { openDetail() }
@@ -391,26 +420,27 @@ private struct JiraRow: View {
         }
     }
 
-    private func load() {
-        guard let key = item.issueKey, transitions.isEmpty, !busy else { return }
+    private func load() async {
+        guard let key = item.issueKey, !busy else { return }
         busy = true
-        Task {
-            let r = await module.transitions(for: key)
-            busy = false
-            switch r {
-            case .success(let t): transitions = t; error = nil
-            case .failure(let e): error = e.localizedDescription
-            }
+        defer { busy = false }
+        transitions = []; error = nil
+        let result = await module.transitions(for: key)
+        guard !Task.isCancelled else { return }
+        switch result {
+        case .success(let t): transitions = t
+        case .failure(let e): error = e.localizedDescription
         }
     }
 
     private func perform(_ t: JiraTransition) {
-        guard let key = item.issueKey else { return }
+        guard let key = item.issueKey, !busy else { return }
         busy = true
         Task {
             error = await module.move(key, to: t)
             busy = false
             transitions = []
+            if error == nil { showTransitions = false }
         }
     }
 }
@@ -438,17 +468,27 @@ private struct JiraDetailView: View {
                 Menu {
                     ForEach(transitions) { t in Button(t.name == t.to ? t.name : "\(t.name) → \(t.to)") { move(t) } }
                 } label: {
-                    Text(detail?.status ?? "Status").font(.system(size: 10, weight: .semibold))
+                    Text(detail?.status ?? "Status").font(.system(size: 10, weight: .semibold)).lineLimit(1)
+                        .frame(maxWidth: 130)
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .disabled(transitions.isEmpty)
+                .disabled(busy || transitions.isEmpty)
+                .help(detail?.status ?? "Status")
                 NotchIconButton(symbol: "safari", size: 22, help: "Open in Jira") { if let u = detail?.url { NSWorkspace.shared.open(u) } }
+                    .disabled(detail == nil)
+            }
+            if let error {
+                HStack {
+                    Text(error).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(2).help(error)
+                    Button("Retry") { Task { await load() } }.controlSize(.small).disabled(busy)
+                }
             }
             if let d = detail {
-                Text(d.summary).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                Text(d.summary).font(.system(size: 13, weight: .semibold)).lineLimit(2).help(d.summary)
                 Text("Assignee \(d.assignee) · Reporter \(d.reporter)\(d.priority.isEmpty ? "" : " · \(d.priority)")")
                     .font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
+                    .help("Assignee: \(d.assignee) · Reporter: \(d.reporter) · Priority: \(d.priority)")
                 ScrollView {
                     Text(d.description.isEmpty ? "No description." : d.description)
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85))
@@ -457,8 +497,7 @@ private struct JiraDetailView: View {
                 }
                 .padding(8)
                 .background(RoundedRectangle(cornerRadius: 9).fill(Theme.card))
-            } else if let error {
-                Text(error).font(.system(size: 11)).foregroundStyle(.orange)
+            } else if error != nil {
                 Spacer()
             } else {
                 Spacer()
@@ -470,19 +509,32 @@ private struct JiraDetailView: View {
     }
 
     private func load() async {
-        switch await module.detail(key) {
-        case .success(let d): detail = d; error = nil
-        case .failure(let e): error = e.localizedDescription
+        busy = true
+        defer { busy = false }
+        error = nil
+        let result = await module.detail(key)
+        guard !Task.isCancelled else { return }
+        switch result {
+        case .success(let d): detail = d
+        case .failure(let e): error = e.localizedDescription; return
         }
-        if case .success(let t) = await module.transitions(for: key) { transitions = t }
+        let changes = await module.transitions(for: key)
+        guard !Task.isCancelled else { return }
+        switch changes {
+        case .success(let t): transitions = t
+        case .failure(let e): transitions = []; error = e.localizedDescription
+        }
     }
 
     private func move(_ t: JiraTransition) {
         busy = true
         Task {
-            if let e = await module.move(key, to: t) { error = e }
-            busy = false
-            await load()
+            if let e = await module.move(key, to: t) {
+                error = e
+                busy = false
+            } else {
+                await load()
+            }
         }
     }
 }
@@ -505,6 +557,7 @@ struct PRSettings: View {
     @AppStorage(CHConfig.key("tall")) private var tall = false
 
     @State private var secrets: [CHProvider: String] = [:]
+    @State private var removal: CHProvider?
 
     var body: some View {
         Form {
@@ -514,15 +567,11 @@ struct PRSettings: View {
                 Toggle("Bitbucket Cloud pull requests", isOn: $bbOn)
                 Toggle("Jira issues (Atlassian Cloud)", isOn: $jiraOn)
             }
-            .onChange(of: ghOn) { module.refresh() }
-            .onChange(of: glOn) { module.refresh() }
-            .onChange(of: bbOn) { module.refresh() }
-            .onChange(of: jiraOn) { module.refresh() }
 
             if ghOn {
                 Section("GitHub") {
                     secretField(.github, "Personal access token")
-                    Text("Needs the `repo` scope. Without a token, `gh auth token` is used if the GitHub CLI is signed in. Currently using: \(module.tokenSource.isEmpty ? "none" : module.tokenSource).")
+                    Text("Needs the `repo` scope. Without a saved token, the app can use the signed-in GitHub CLI. Currently using: \(module.tokenSource == "gh" ? "GitHub CLI" : (module.tokenSource == "keychain" ? "Keychain" : "none")).")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -554,7 +603,7 @@ struct PRSettings: View {
                 }
             }
             Section("List") {
-                Toggle("Also show pull requests I opened", isOn: Binding(get: { module.includeMine }, set: { module.includeMine = $0; module.objectWillChange.send(); module.refresh() }))
+                Toggle("Also show pull requests I opened", isOn: $module.includeMine)
                 TextField("Only these repositories (prefixes, comma separated)", text: $repoFilter, prompt: Text("All repositories"))
                 Picker("Refresh every", selection: $module.intervalMinutes) {
                     ForEach([2, 5, 10, 15, 30], id: \.self) { Text("\($0) minutes").tag($0) }
@@ -567,22 +616,41 @@ struct PRSettings: View {
                     if module.loading { ProgressView().controlSize(.small) }
                 }
                 ForEach(module.problems.keys.sorted { $0.rawValue < $1.rawValue }) { p in
-                    Text("\(p.title): \(module.problems[p] ?? "")").font(.caption).foregroundStyle(.orange)
+                    Text(module.problems[p] ?? "").font(.caption).foregroundStyle(.orange)
                 }
             }
         }
         .formStyle(.grouped)
-        .onAppear { for p in CHProvider.allCases { secrets[p] = module.secret(p) } }
+        .onAppear { module.readTokenStatus(); module.appear() }
+        .onDisappear { secrets = [:]; module.disappear() }
+        .onChange(of: module.config) { module.configurationChanged() }
+        .alert(item: $removal) { provider in
+            Alert(title: Text("Remove \(provider.title) token?"),
+                  message: Text(provider == .github
+                    ? "The saved token will be deleted from Keychain. GitHub CLI sign-in can still be used."
+                    : "The saved token will be deleted from Keychain."),
+                  primaryButton: .destructive(Text("Remove Token")) {
+                      Task { if await module.editToken(provider, replacement: nil) { secrets[provider] = nil } }
+                  }, secondaryButton: .cancel())
+        }
     }
 
     private func secretField(_ p: CHProvider, _ label: String) -> some View {
         let b = Binding(get: { secrets[p] ?? "" }, set: { secrets[p] = $0 })
-        return HStack {
+        return VStack(alignment: .leading, spacing: 6) {
+            LabeledContent("Saved token", value: module.savedTokens.contains(p) ? "Stored in Keychain" : "None")
             SecureField(label, text: b)
-            Button("Save") { module.saveSecret(p, b.wrappedValue) }
-            if !(secrets[p] ?? "").isEmpty {
-                Button("Remove") { secrets[p] = ""; module.saveSecret(p, "") }
+            HStack {
+                Button("Save Token") {
+                    let replacement = b.wrappedValue
+                    Task { if await module.editToken(p, replacement: replacement) { secrets[p] = nil } }
+                }
+                .disabled(b.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Remove Token", role: .destructive) { removal = p }
+                    .disabled(!module.savedTokens.contains(p))
+                if module.editingTokens.contains(p) { ProgressView().controlSize(.small) }
             }
         }
+        .disabled(module.editingTokens.contains(p))
     }
 }

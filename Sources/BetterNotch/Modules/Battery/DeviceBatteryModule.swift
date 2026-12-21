@@ -1,4 +1,5 @@
 import IOBluetooth
+import CoreBluetooth
 import SwiftUI
 
 @MainActor
@@ -19,6 +20,8 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
     }
     @Published fileprivate var devices: [DeviceBatteryReading] = []
     @Published fileprivate var hasScanned = false
+    @Published fileprivate private(set) var scanFailed = false
+    @Published fileprivate private(set) var bluetoothDenied = false
 
     private let queue = DispatchQueue(label: "BetterNotch.deviceBatteries", qos: .utility)
     private var timer: Timer?
@@ -46,11 +49,6 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
         timer?.tolerance = 6
         connectObserver = IOBluetoothDevice.register(forConnectNotifications: self,
                                                      selector: #selector(connected(_:device:)))
-        for device in IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? [] where device.isConnected() {
-            if let address = DeviceBatteryScanner.address(device.addressString) {
-                watchDisconnect(device, address: address)
-            }
-        }
         refresh()
     }
 
@@ -75,6 +73,8 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
         lowDevices.removeAll()
         devices.removeAll()
         hasScanned = false
+        scanFailed = false
+        bluetoothDenied = false
         LiveActivityCenter.shared.remove(activityID)
     }
 
@@ -101,6 +101,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
             guard let observer = disconnectObservers[address], ObjectIdentifier(observer) == token else { return }
             disconnectObservers.removeValue(forKey: address)?.unregister()
             pendingConnections[address] = nil
+            lowDevices.remove(address)
             devices.removeAll { $0.address == address || ($0.address == nil && $0.name == name) }
             banners.removeAll { $0.device.address == address }
             refreshAfterEvent()
@@ -126,6 +127,17 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
 
     private func refresh() {
         guard timer != nil, eventRefresh == nil else { return }
+        let authorization = CBManager.authorization
+        bluetoothDenied = authorization == .denied || authorization == .restricted
+        if bluetoothDenied {
+            devices = []
+            lowDevices = []
+            banners = []
+            bannerTask?.cancel()
+            bannerTask = nil
+            LiveActivityCenter.shared.remove(activityID)
+            return
+        }
         guard scanID == nil else {
             refreshRequested = true
             return
@@ -141,11 +153,12 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
                 if self.refreshRequested {
                     self.refreshRequested = false
                     self.refresh()
-                } else if let result {
+                } else if let result, !self.bluetoothDenied {
+                    self.scanFailed = false
                     self.update(result)
                     // Devices missing from Bluetooth notifications still get discovered by the fallback.
                     self.nextPeriodicScan = self.devices.isEmpty ? ProcessInfo.processInfo.systemUptime + 110 : -.infinity
-                }
+                } else { self.scanFailed = true }
             }
         }
         scanWork = work
@@ -157,6 +170,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
         let charged = readings.filter { !$0.levels.isEmpty }
         if devices != charged { devices = charged }
         pendingConnections = pendingConnections.filter { $0.value.expires > Date() }
+        var currentLowDevices = Set<String>()
 
         for reading in readings {
             if let address = reading.address, disconnectObservers[address] == nil {
@@ -175,13 +189,16 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
             if let pending { pendingConnections[pending.key] = nil }
             let joined = pending != nil || (hasScanned && oldDevices[reading.id] == nil)
             let low = lowest.percent < lowThreshold
-            let newlyLow = low && lowDevices.insert(reading.id).inserted
+            if low { currentLowDevices.insert(reading.id) }
+            let newlyLow = low && !lowDevices.contains(reading.id)
             if newlyLow {
                 banners.append((reading, lowest, true))
             } else if joined && !muteConnect {
                 banners.append((reading, primary, false))
             }
         }
+        lowDevices = currentLowDevices
+        if banners.count > 16 { banners.removeFirst(banners.count - 16) }
         if !hasScanned { hasScanned = true }
         displayBanners()
     }
@@ -212,7 +229,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
         return true
     }
 
-    func widgetView() -> AnyView? { AnyView(DeviceBatteryWidget(module: self)) }
+    func widgetView() -> AnyView? { AnyView(DeviceBatteryWidget(module: self).onAppear { self.refresh() }) }
 
     func settingsView() -> AnyView? { AnyView(DeviceBatterySettings(module: self)) }
 }
@@ -222,6 +239,13 @@ private struct DeviceBatterySettings: View {
 
     var body: some View {
         Form {
+            Section("Bluetooth") {
+                Text("Battery levels are only available for connected devices that report them. Some devices report one combined level.")
+                    .foregroundStyle(.secondary)
+                if module.bluetoothDenied { PermissionNeededView(kind: .bluetooth) }
+                else { Button("Open Bluetooth Privacy Settings") { Permissions.request(.bluetooth) } }
+                if module.scanFailed { Text("Could not read device batteries. Better Notch will retry.") }
+            }
             Section("Banners") {
                 Toggle("Mute connection banners", isOn: $module.muteConnect)
                 Stepper("Low battery threshold: \(module.lowThreshold)%", value: $module.lowThreshold, in: 1...100)
@@ -237,10 +261,13 @@ private struct DeviceBatteryWidget: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             NotchLabel(text: "Devices")
-            if module.devices.isEmpty {
-                Text(module.hasScanned ? "No battery levels reported" : "Checking Bluetooth…")
+            if module.bluetoothDenied || module.scanFailed || module.devices.isEmpty {
+                Text(module.bluetoothDenied ? "Bluetooth access needed" :
+                        module.scanFailed ? "Battery readings unavailable" :
+                        module.hasScanned ? "No battery levels reported" : "Checking Bluetooth…")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.secondary)
+                    .lineLimit(3)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 7) {
@@ -276,6 +303,7 @@ private struct DeviceBatteryWidget: View {
                 .accessibilityHidden(true)
         }
         .font(.system(size: 10, weight: .medium))
+        .help(device.name + " · " + device.levels.map { "\($0.label) \($0.percent)%" }.joined(separator: ", "))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(device.name)
         .accessibilityValue(device.levels.map { "\($0.label) \($0.percent) percent" }.joined(separator: ", "))
