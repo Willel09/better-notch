@@ -88,7 +88,9 @@ final class RadialPanelController {
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] e in
             guard let self else { return e }
-            return MainActor.assumeIsolated { self.handle(e) }
+            nonisolated(unsafe) let event = e
+            let consumed = MainActor.assumeIsolated { self.handle(event) == nil }
+            return consumed ? nil : e
         }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             MainActor.assumeIsolated { self?.close(restoreFocus: false) }

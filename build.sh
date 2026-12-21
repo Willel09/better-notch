@@ -15,7 +15,7 @@ for a in "$@"; do
   esac
 done
 
-swift build -c $CONFIG 2>&1 | grep -vE '^\[[0-9]+/[0-9]+\] (Compiling|Emitting)' || true
+swift build -c $CONFIG 2>&1 | { grep -vE '^\[[0-9]+/[0-9]+\] (Compiling|Emitting)' || true; }
 BIN=$(swift build -c $CONFIG --show-bin-path)/BetterNotch
 [[ -f $BIN ]] || { echo "build failed"; exit 1; }
 
@@ -25,7 +25,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/BetterNotch"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 [[ -f Resources/AppIcon.icns ]] && cp Resources/AppIcon.icns "$APP/Contents/Resources/"
-codesign --force --deep --sign - --entitlements Resources/BetterNotch.entitlements "$APP" >/dev/null 2>&1 || true
+codesign --force --sign - --entitlements Resources/BetterNotch.entitlements "$APP" >/dev/null
+codesign --verify --strict "$APP"
 echo "built: $APP"
 
 if [[ $RUN == 1 ]]; then

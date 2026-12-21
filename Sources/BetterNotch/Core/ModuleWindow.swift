@@ -35,10 +35,11 @@ enum ModuleWindow {
         w.setFrameAutosaveName("BetterNotchModule.\(module.id)")
         if !w.setFrameUsingName("BetterNotchModule.\(module.id)") { w.center() }
         windows[module.id] = w
-        closeObservers[module.id] = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
+        let id = module.id
+        closeObservers[id] = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
             MainActor.assumeIsolated {
-                windows[module.id] = nil
-                if let o = closeObservers.removeValue(forKey: module.id) { NotificationCenter.default.removeObserver(o) }
+                windows[id] = nil
+                if let o = closeObservers.removeValue(forKey: id) { NotificationCenter.default.removeObserver(o) }
             }
         }
         Notch.collapse()

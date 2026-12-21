@@ -2,24 +2,45 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleName</key><string>Better Notch</string>
-	<key>CFBundleDisplayName</key><string>Better Notch</string>
-	<key>CFBundleIdentifier</key><string>app.betternotch.BetterNotch</string>
-	<key>CFBundleExecutable</key><string>BetterNotch</string>
-	<key>CFBundleIconFile</key><string>AppIcon</string>
-	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.1.0</string>
-	<key>CFBundleVersion</key><string>1</string>
-	<key>LSMinimumSystemVersion</key><string>14.0</string>
-	<key>LSUIElement</key><true/>
-	<key>NSHighResolutionCapable</key><true/>
-	<key>NSCalendarsFullAccessUsageDescription</key><string>Better Notch shows your upcoming events in the notch.</string>
-	<key>NSRemindersFullAccessUsageDescription</key><string>Better Notch shows and syncs your reminders and tasks.</string>
-	<key>NSAppleEventsUsageDescription</key><string>Better Notch controls music apps and runs system actions you choose.</string>
-	<key>NSBluetoothAlwaysUsageDescription</key><string>Better Notch shows battery levels of connected devices.</string>
-	<key>NSLocationWhenInUseUsageDescription</key><string>Better Notch uses your location for the weather forecast.</string>
-	<key>NSLocationUsageDescription</key><string>Better Notch uses your location for the weather forecast.</string>
-	<key>NSCameraUsageDescription</key><string>Better Notch shows a camera mirror in the notch.</string>
-	<key>NSMicrophoneUsageDescription</key><string>Better Notch can show microphone status.</string>
+	<key>CFBundleDisplayName</key>
+	<string>Better Notch</string>
+	<key>CFBundleExecutable</key>
+	<string>BetterNotch</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.betternotch.BetterNotch</string>
+	<key>CFBundleName</key>
+	<string>Better Notch</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>2</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Better Notch controls music apps and runs system actions you choose.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Better Notch processes audio from selected apps to adjust their volume and can include system audio in screen recordings you start.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Better Notch shows battery levels of connected devices.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Better Notch shows your upcoming events in the notch.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Better Notch shows a camera mirror in the notch.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocationUsageDescription</key>
+	<string>Better Notch uses your location for the weather forecast.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Better Notch uses your location for the weather forecast.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Better Notch can show microphone status and include your voice in screen recordings when you enable the microphone.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Better Notch shows and syncs your reminders and tasks.</string>
 </dict>
 </plist>
