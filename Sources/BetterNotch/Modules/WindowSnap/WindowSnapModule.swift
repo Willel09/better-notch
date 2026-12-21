@@ -98,16 +98,28 @@ private enum WSAX {
         return v as AnyObject?
     }
 
+    static let timeout: Float = 0.25
+
+    static func axElement(_ v: AnyObject?) -> AXUIElement? {
+        guard let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+        return (v as! AXUIElement)
+    }
+
+    static func axValue(_ v: AnyObject?) -> AXValue? {
+        guard let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+        return (v as! AXValue)
+    }
+
     static func point(_ el: AXUIElement) -> CGPoint? {
-        guard let v = attr(el, kAXPositionAttribute) else { return nil }
+        guard let v = axValue(attr(el, kAXPositionAttribute)) else { return nil }
         var p = CGPoint.zero
-        return AXValueGetValue(v as! AXValue, .cgPoint, &p) ? p : nil
+        return AXValueGetValue(v, .cgPoint, &p) ? p : nil
     }
 
     static func size(_ el: AXUIElement) -> CGSize? {
-        guard let v = attr(el, kAXSizeAttribute) else { return nil }
+        guard let v = axValue(attr(el, kAXSizeAttribute)) else { return nil }
         var s = CGSize.zero
-        return AXValueGetValue(v as! AXValue, .cgSize, &s) ? s : nil
+        return AXValueGetValue(v, .cgSize, &s) ? s : nil
     }
 
     /// Frame in AX (top-left origin) coordinates.
@@ -130,25 +142,28 @@ private enum WSAX {
         for _ in 0..<12 {
             guard let c = cur else { return nil }
             if let role = attr(c, kAXRoleAttribute) as? String, role == kAXWindowRole as String { return c }
-            cur = attr(c, kAXParentAttribute).map { $0 as! AXUIElement }
+            cur = axElement(attr(c, kAXParentAttribute))
         }
         return nil
     }
 
     static func windowAt(cocoaPoint p: CGPoint) -> AXUIElement? {
         let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, timeout)
         var el: AXUIElement?
         guard AXUIElementCopyElementAtPosition(sys, Float(p.x), Float(primaryHeight() - p.y), &el) == .success, let e = el else { return nil }
         var pid: pid_t = 0
         AXUIElementGetPid(e, &pid)
         if pid == getpid() { return nil }
+        AXUIElementSetMessagingTimeout(e, timeout)
         return window(from: e)
     }
 
     static func focusedWindow() -> AXUIElement? {
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return nil }
         let a = AXUIElementCreateApplication(app.processIdentifier)
-        return attr(a, kAXFocusedWindowAttribute).map { $0 as! AXUIElement }
+        AXUIElementSetMessagingTimeout(a, timeout)
+        return axElement(attr(a, kAXFocusedWindowAttribute))
     }
 
     static func toCocoa(_ r: CGRect) -> CGRect {
@@ -270,6 +285,10 @@ final class WindowSnapModule: NotchModule, ObservableObject {
     private var startFrame: CGRect?
     private var isWindowDrag = false
     private var overlayShown = false
+    private var dragSession = 0
+    private var lastPoll = Date.distantPast
+    private var polling = false
+    private static let axQueue = DispatchQueue(label: "windowsnap.ax", qos: .userInteractive)
 
     private var previousFrames: [CFHashCode: CGRect] = [:]
 
@@ -311,20 +330,46 @@ final class WindowSnapModule: NotchModule, ObservableObject {
         switch type {
         case .leftMouseDown:
             endDrag()
-            guard let w = WSAX.windowAt(cocoaPoint: NSEvent.mouseLocation) else { return }
-            dragWindow = w
-            startFrame = WSAX.frame(w)
-        case .leftMouseDragged:
-            guard let w = dragWindow, let start = startFrame else { return }
-            if !isWindowDrag {
-                guard let f = WSAX.frame(w) else { return }
-                let moved = abs(f.minX - start.minX) > 3 || abs(f.minY - start.minY) > 3
-                let resized = abs(f.width - start.width) > 2 || abs(f.height - start.height) > 2
-                if moved && !resized { isWindowDrag = true } else { return }
+            let session = dragSession
+            let point = NSEvent.mouseLocation
+            Self.axQueue.async { [weak self] in
+                let w = WSAX.windowAt(cocoaPoint: point)
+                let f = w.flatMap { WSAX.frame($0) }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.dragSession == session, let w, let f else { return }
+                        self.dragWindow = w
+                        self.startFrame = f
+                    }
+                }
             }
-            updateOverlay()
+        case .leftMouseDragged:
+            if isWindowDrag { updateOverlay(); return }
+            guard let w = dragWindow, let start = startFrame, !polling else { return }
+            let now = Date()
+            guard now.timeIntervalSince(lastPoll) >= 0.05 else { return }
+            lastPoll = now
+            polling = true
+            let session = dragSession
+            Self.axQueue.async { [weak self] in
+                let f = WSAX.frame(w)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.dragSession == session else { return }
+                        self.polling = false
+                        guard let f else { return }
+                        let moved = abs(f.minX - start.minX) > 3 || abs(f.minY - start.minY) > 3
+                        let resized = abs(f.width - start.width) > 2 || abs(f.height - start.height) > 2
+                        if moved && !resized {
+                            self.isWindowDrag = true
+                            self.updateOverlay()
+                        }
+                    }
+                }
+            }
         case .leftMouseUp:
             if isWindowDrag, overlayShown, let w = dragWindow, let layout = overlayModel.hovered,
+               NotchOverlay.shared.item?.id == "windowsnap",
                let screen = screenAtCursor() {
                 apply(layout, to: w, on: screen)
             }
@@ -342,6 +387,12 @@ final class WindowSnapModule: NotchModule, ObservableObject {
         guard showOverlayOnDrag, let screen = screenAtCursor() else { dismissOverlay(); return }
         let p = NSEvent.mouseLocation
         let nearTop = p.y >= screen.frame.maxY - 40
+        if overlayShown, NotchOverlay.shared.item?.id != "windowsnap" {
+            // Another module took over the notch; forget our hover state.
+            overlayShown = false
+            overlayModel.hovered = nil
+            return
+        }
         if !overlayShown {
             guard nearTop else { return }
             let layouts = WindowSnapLayout.allCases.filter { $0.isEnabled }
@@ -362,12 +413,15 @@ final class WindowSnapModule: NotchModule, ObservableObject {
     }
 
     private func dismissOverlay() {
-        if overlayShown { NotchOverlay.shared.dismiss(id: "windowsnap") }
+        if overlayShown, NotchOverlay.shared.item?.id == "windowsnap" { NotchOverlay.shared.dismiss(id: "windowsnap") }
         overlayShown = false
         overlayModel.hovered = nil
     }
 
     private func endDrag() {
+        dragSession &+= 1
+        polling = false
+        lastPoll = .distantPast
         dismissOverlay()
         dragWindow = nil
         startFrame = nil

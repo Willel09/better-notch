@@ -71,6 +71,16 @@ final class SnippetsModule: NotchModule, ObservableObject {
         persist()
     }
 
+    func confirmDelete(_ item: SnippetItem) {
+        let alert = NSAlert()
+        alert.messageText = "Delete this snippet?"
+        alert.informativeText = "\u{201C}\(item.trigger)\u{201D} will be removed permanently."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Delete")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn { delete(item.id) }
+    }
+
     func delete(_ id: UUID) {
         snippets.removeAll { $0.id == id }
         persist()
@@ -271,7 +281,7 @@ private struct SnippetListView: View {
                                    creating = false
                                    editing = item
                                },
-                               onDelete: { module.delete(item.id) },
+                               onDelete: { module.confirmDelete(item) },
                                onToggle: { on in
                                    var updated = item
                                    updated.enabled = on
