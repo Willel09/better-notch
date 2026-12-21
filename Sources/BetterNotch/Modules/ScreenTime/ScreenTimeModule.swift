@@ -1,56 +1,584 @@
 import AppKit
-import SwiftUI
 import CoreGraphics
+import SwiftUI
+
+private enum ScreenTimeCategory: String, CaseIterable, Identifiable {
+    case dev, browser, social, communication, productivity, entertainment, other
+    var id: String { rawValue }
+    var title: String { self == .dev ? "Development" : rawValue.capitalized }
+    var color: Color {
+        switch self {
+        case .dev: .purple
+        case .browser: .blue
+        case .social: .pink
+        case .communication: .cyan
+        case .productivity: .green
+        case .entertainment: .orange
+        case .other: .gray
+        }
+    }
+
+    static let defaults: [String: Self] = [
+        "com.apple.dt.Xcode": .dev, "com.microsoft.VSCode": .dev, "com.apple.Terminal": .dev,
+        "com.googlecode.iterm2": .dev, "com.jetbrains.intellij": .dev, "com.todesktop.230313mzl4w4u92": .dev,
+        "com.apple.Safari": .browser, "com.google.Chrome": .browser, "org.mozilla.firefox": .browser,
+        "com.microsoft.edgemac": .browser, "com.brave.Browser": .browser, "company.thebrowser.Browser": .browser,
+        "com.atebits.Tweetie2": .social, "com.facebook.Facebook": .social, "com.reddit.Reddit": .social,
+        "com.apple.mail": .communication, "com.apple.MobileSMS": .communication, "com.hnc.Discord": .communication,
+        "com.tinyspeck.slackmacgap": .communication, "com.microsoft.teams2": .communication, "us.zoom.xos": .communication,
+        "com.apple.iWork.Pages": .productivity, "com.apple.Notes": .productivity, "com.apple.FinalCut": .productivity,
+        "com.microsoft.Word": .productivity, "com.microsoft.Excel": .productivity, "notion.id": .productivity,
+        "com.apple.Music": .entertainment, "com.apple.TV": .entertainment, "com.spotify.client": .entertainment,
+        "org.videolan.vlc": .entertainment, "com.valvesoftware.steam": .entertainment
+    ]
+}
+
+private struct ScreenTimeDay: Codable, Equatable {
+    var apps: [String: TimeInterval] = [:]
+    var switches = 0
+    var total: TimeInterval { apps.values.reduce(0, +) }
+}
+
+private enum ScreenTimePeriod: String, CaseIterable, Identifiable {
+    case today = "Today", yesterday = "Yesterday", week = "7-day total"
+    var id: String { rawValue }
+    var offsets: Range<Int> {
+        switch self {
+        case .today: 0..<1
+        case .yesterday: 1..<2
+        case .week: 0..<7
+        }
+    }
+}
+
+private enum ScreenTimeStore {
+    static let queue = DispatchQueue(label: "app.betternotch.screentime", qos: .utility)
+    static var directory: URL {
+        URL.applicationSupportDirectory.appending(path: "BetterNotch/screentime", directoryHint: .isDirectory)
+    }
+
+    static func key(for date: Date, calendar: Calendar) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    }
+
+    static func load() throws -> [String: ScreenTimeDay] {
+        let files = FileManager.default
+        guard files.fileExists(atPath: directory.path) else { return [:] }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        let decoder = JSONDecoder()
+        var days: [String: ScreenTimeDay] = [:]
+        var legacy: [String: ScreenTimeDay] = [:]
+        var readError: Error?
+        let urls = files.enumerator(at: directory, includingPropertiesForKeys: nil, errorHandler: { _, error in
+            readError = error
+            return false
+        })
+        guard let urls else {
+            if let readError { throw readError }
+            return [:]
+        }
+        for case let file as URL in urls {
+            guard file.pathExtension == "json" else { continue }
+            let data = try Data(contentsOf: file)
+            let name = file.deletingPathExtension().lastPathComponent
+            if name.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+                days[name] = try decoder.decode(ScreenTimeDay.self, from: data)
+            } else {
+                // Older versions used a localized filename, including nested paths in slash locales.
+                let relative = String(file.deletingPathExtension().path.dropFirst(directory.path.count + 1))
+                if let date = formatter.date(from: relative),
+                   let apps = try? decoder.decode([String: TimeInterval].self, from: data) {
+                    legacy[key(for: date, calendar: Calendar(identifier: .gregorian))] = ScreenTimeDay(apps: apps)
+                }
+            }
+        }
+        if let readError { throw readError }
+        return days.merging(legacy) { current, _ in current }
+    }
+
+    static func save(_ days: [String: ScreenTimeDay]) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        for (key, day) in days {
+            let url = directory.appending(path: "\(key).json")
+            try encoder.encode(day).write(to: url, options: .atomic)
+        }
+    }
+
+    static func reset() throws {
+        do {
+            try FileManager.default.removeItem(at: directory)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            return
+        }
+    }
+}
 
 @MainActor
 final class ScreenTimeModule: NotchModule, ObservableObject {
     let id = "screentime", title = "Screen Time", symbol = "hourglass", category = ModuleCategory.productivity
     let summary = "See where your time goes by app and category. Data stays on your Mac."
     let hasNotchTab = true
-    @Published private(set) var totals: [String: Double] = [:]
-    @Published private(set) var switches = 0
-    @AppStorage(prefKey("screentime", "excluded")) private var excluded = ""
-    @AppStorage(prefKey("screentime", "dayStart")) private var dayStart = 0
+    let preferredHeight: CGFloat = 194
+
+    @AppStorage(prefKey("screentime", "excluded")) fileprivate var excluded = "" {
+        didSet {
+            lastSample = .now
+            objectWillChange.send()
+        }
+    }
+    @AppStorage(prefKey("screentime", "dayStart")) fileprivate var dayStart = 0 {
+        didSet { refreshDay() }
+    }
     @AppStorage(prefKey("screentime", "mapping")) private var mapping = ""
+    @Published private var days: [String: ScreenTimeDay] = [:]
+    @Published private var currentDay = ""
+    @Published fileprivate var storageError: String?
+    @Published fileprivate private(set) var resetting = false
+    private var loaded = false
+    private var loading = false
     private var timer: Timer?
-    private var observer: NSObjectProtocol?
-    private var current = ""
-    private var last = Date()
-    private let categories: [String: String] = ["com.apple.Safari":"browser", "com.google.Chrome":"browser", "org.mozilla.firefox":"browser", "com.apple.mail":"communication", "com.apple.MobileSMS":"communication", "com.tinyspeck.slackmacgap":"communication", "com.apple.Music":"entertainment", "com.spotify.client":"entertainment", "com.apple.FinalCut":"productivity", "com.microsoft.VSCode":"dev", "com.apple.dt.Xcode":"dev"]
-    private var file: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("BetterNotch/screentime/\(dayKey).json") }
-    private var dayKey: String { let d = Calendar.current.date(byAdding: .hour, value: -dayStart, to: Date()) ?? Date(); return DateFormatter.localizedString(from: d, dateStyle: .short, timeStyle: .none) }
+    private var observers: [NSObjectProtocol] = []
+    private var currentApp: String?
+    private var lastSample = Date()
+    private var lastIdleSeconds: TimeInterval?
+    private var dirty: Set<String> = []
+    private var saveWork: DispatchWorkItem?
+    private var revision = 0
+    private var sleeping = false
+    @Published private var appInfo: [String: (name: String, icon: NSImage?)] = [:]
+    private var loadingAppInfo: Set<String> = []
+
+    private var calendar: Calendar { Calendar(identifier: .gregorian) }
+
     func start() {
-        load(); activate(NSWorkspace.shared.frontmostApplication)
-        observer = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in Task { @MainActor in self?.activate(n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication) } }
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
+        guard timer == nil else { return }
+        lastSample = .now
+        lastIdleSeconds = nil
+        currentApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        currentDay = ScreenTimeStore.key(for: day(for: .now), calendar: calendar)
+        load()
+        let center = NSWorkspace.shared.notificationCenter
+        observers.append(center.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                             object: nil, queue: .main) { [weak self] notification in
+            MainActor.assumeIsolated {
+                let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                self?.sample(nextApp: app?.bundleIdentifier)
+            }
+        })
+        observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.sample(nextApp: self?.currentApp)
+                self?.sleeping = true
+                self?.flush()
+            }
+        })
+        observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.sleeping = false
+                self?.lastSample = .now
+                self?.lastIdleSeconds = nil
+                self?.currentApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            }
+        })
+        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.sample(nextApp: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+            }
+        }
     }
-    func stop() { timer?.invalidate(); timer = nil; if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }; observer = nil; save() }
-    private func activate(_ app: NSRunningApplication?) { tick(); let next = app?.bundleIdentifier ?? "Unknown"; if next != current { if !current.isEmpty { switches += 1 }; current = next }; last = Date() }
-    private func tick() { let now = Date(); let elapsed = now.timeIntervalSince(last); last = now; if CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!) <= 120, !current.isEmpty, !excluded.split(separator: ",").map(String.init).contains(current) { totals[current, default: 0] += elapsed; save() } }
-    private func load() { if let d = try? Data(contentsOf: file), let x = try? JSONDecoder().decode([String: Double].self, from: d) { totals = x } }
-    private func save() { let url = file; let data = try? JSONEncoder().encode(totals); DispatchQueue.global(qos: .utility).async { try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true); if let data { try? data.write(to: url, options: .atomic) } } }
-    private func category(_ bundle: String) -> String { mapping.split(separator: "\n").first(where: { $0.hasPrefix(bundle + "=") }).map { String($0.split(separator: "=").last ?? "other") } ?? categories[bundle] ?? (bundle.contains("Xcode") || bundle.contains("Code") ? "dev" : "other") }
-    private var total: Double { totals.values.reduce(0,+) }
-    private var categoryTotals: [String: Double] {
-        var result: [String: Double] = [:]
-        for (app, time) in totals { result[category(app), default: 0] += time }
-        return result
+
+    func stop() {
+        if timer != nil { sample(nextApp: currentApp) }
+        timer?.invalidate()
+        timer = nil
+        observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        observers.removeAll()
+        sleeping = false
+        flush()
     }
-    func notchView() -> AnyView {
-        AnyView(VStack(alignment: .leading, spacing: 9) {
-            HStack { Text("Today").font(.headline); Spacer(); Text("\(Int(total/3600))h \(Int(total/60)%60)m · \(switches) switches").foregroundStyle(Theme.secondary) }
-            HStack(spacing: 12) {
-                ScreenTimeDonut(values: categoryTotals)
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(totals.sorted { $0.value > $1.value }.prefix(5), id: \.key) { app, time in
-                        HStack { Image(systemName: "app.fill").foregroundStyle(Theme.accent); Text(app.components(separatedBy: ".").last ?? app).lineLimit(1); Spacer(); Text("\(Int(time/60))m").foregroundStyle(Theme.secondary) }.font(.system(size: 11))
+
+    private func day(for date: Date) -> Date {
+        let midnight = calendar.startOfDay(for: date)
+        return date < boundary(for: midnight)
+            ? (calendar.date(byAdding: .day, value: -1, to: midnight) ?? midnight) : midnight
+    }
+
+    private func boundary(for midnight: Date) -> Date {
+        calendar.date(bySettingHour: min(23, max(0, dayStart)), minute: 0, second: 0, of: midnight) ?? midnight
+    }
+
+    private func refreshDay() {
+        lastSample = .now
+        currentDay = ScreenTimeStore.key(for: day(for: lastSample), calendar: calendar)
+    }
+
+    private func sample(nextApp: String?) {
+        let now = Date()
+        let previous = lastSample
+        let app = currentApp
+        lastSample = now
+        currentApp = nextApp
+        let today = ScreenTimeStore.key(for: day(for: now), calendar: calendar)
+        if today != currentDay { currentDay = today }
+        guard loaded, !sleeping, !resetting else { return }
+        let elapsed = now.timeIntervalSince(previous)
+        guard elapsed >= 0 else { return }
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        let priorIdle = lastIdleSeconds
+        lastIdleSeconds = idle
+        guard idle.isFinite, idle >= 0 else { return }
+        var updated = days
+        var changed: Set<String> = []
+        if let app, !excludedIDs.contains(app) {
+            // Bound delayed timer callbacks so suspend or a user clock change cannot create hours of usage.
+            var start = max(previous, now.addingTimeInterval(-5))
+            if idle <= 120, let priorIdle, priorIdle > 120 {
+                start = max(start, now.addingTimeInterval(-idle))
+            }
+            let activeUntil = now.addingTimeInterval(-max(0, idle - 120))
+            while start < activeUntil {
+                let date = day(for: start)
+                let key = ScreenTimeStore.key(for: date, calendar: calendar)
+                let nextDay = calendar.date(byAdding: .day, value: 1, to: date) ?? now
+                let end = min(activeUntil, boundary(for: nextDay))
+                guard end > start else { break }
+                updated[key, default: ScreenTimeDay()].apps[app, default: 0] += end.timeIntervalSince(start)
+                changed.insert(key)
+                start = end
+            }
+        }
+        if app != nil, let nextApp, nextApp != app, idle <= 120 {
+            updated[today, default: ScreenTimeDay()].switches += 1
+            changed.insert(today)
+        }
+        guard !changed.isEmpty else { return }
+        days = updated
+        dirty.formUnion(changed)
+        scheduleSave()
+    }
+
+    private func load() {
+        guard !loaded, !loading else { return }
+        loading = true
+        ScreenTimeStore.queue.async { [weak self] in
+            let result = Result { try ScreenTimeStore.load() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.loading = false
+                guard !self.resetting else { return }
+                switch result {
+                case .success(let days):
+                    self.days = days
+                    self.loaded = true
+                    self.refreshDay()
+                case .failure:
+                    self.storageError = "Couldn’t read Screen Time history."
+                }
+            }
+        }
+    }
+
+    private func scheduleSave() {
+        guard saveWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in self?.flush() }
+        saveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
+    }
+
+    private func flush() {
+        saveWork?.cancel()
+        saveWork = nil
+        guard !dirty.isEmpty else { return }
+        let snapshot = days.filter { dirty.contains($0.key) }
+        let revision = revision
+        dirty.removeAll()
+        ScreenTimeStore.queue.async { [weak self] in
+            let result = Result { try ScreenTimeStore.save(snapshot) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.revision == revision else { return }
+                switch result {
+                case .success:
+                    self.storageError = nil
+                case .failure:
+                    self.storageError = "Couldn’t save Screen Time history."
+                    self.dirty.formUnion(snapshot.keys)
+                    if self.timer != nil { self.scheduleSave() }
+                }
+            }
+        }
+    }
+
+    fileprivate func reset() {
+        guard !resetting else { return }
+        resetting = true
+        revision += 1
+        saveWork?.cancel()
+        saveWork = nil
+        ScreenTimeStore.queue.async { [weak self] in
+            let result = Result { try ScreenTimeStore.reset() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.resetting = false
+                self.refreshDay()
+                switch result {
+                case .success:
+                    self.days = [:]
+                    self.dirty.removeAll()
+                    self.loaded = true
+                    self.storageError = nil
+                case .failure:
+                    self.storageError = "Couldn’t reset Screen Time history."
+                    if self.loaded {
+                        self.dirty.formUnion(self.days.keys)
+                        self.scheduleSave()
+                    } else if self.timer != nil {
+                        self.load()
                     }
                 }
             }
-            Spacer()
-        }.padding(12).notchStyle())
+        }
     }
-    func widgetView() -> AnyView? { AnyView(HStack { ScreenTimeDonut(values: categoryTotals); VStack(alignment: .leading) { Text("Screen time").font(.caption); Text("\(Int(total/3600))h \(Int(total/60)%60)m").font(.headline) } }.notchStyle()) }
-    func settingsView() -> AnyView? { AnyView(Form { TextField("Excluded bundle IDs (comma-separated)", text: $excluded); Stepper("Day starts at \(dayStart):00", value: $dayStart, in: 0...12); TextField("Custom categories (bundle.id=category, one per line)", text: $mapping, axis: .vertical); Button("Reset today's data", role: .destructive) { self.totals = [:]; self.save() } }.formStyle(.grouped)) }
+
+    fileprivate var excludedIDs: Set<String> {
+        Set(excluded.split { $0 == "," || $0.isNewline }
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+    }
+
+    private var overrides: [String: ScreenTimeCategory] {
+        var values: [String: ScreenTimeCategory] = [:]
+        for line in mapping.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2, let category = ScreenTimeCategory(rawValue: String(parts[1])) {
+                values[String(parts[0])] = category
+            }
+        }
+        return values
+    }
+
+    fileprivate var knownApps: [String] {
+        Set(days.values.flatMap { $0.apps.keys }).union(excludedIDs).union(overrides.keys).sorted()
+    }
+
+    fileprivate func category(for app: String) -> ScreenTimeCategory {
+        overrides[app] ?? ScreenTimeCategory.defaults[app] ?? .other
+    }
+
+    fileprivate func setCategory(_ category: ScreenTimeCategory, for app: String) {
+        var values = overrides
+        values[app] = category
+        mapping = values.keys.sorted().compactMap { key in values[key].map { "\(key)=\($0.rawValue)" } }.joined(separator: "\n")
+        objectWillChange.send()
+    }
+
+    fileprivate func info(for app: String) -> (name: String, icon: NSImage?) {
+        if let info = appInfo[app] { return info }
+        if loadingAppInfo.insert(app).inserted {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app)
+                let name = url?.deletingPathExtension().lastPathComponent ?? app
+                let icon = url.map { NSWorkspace.shared.icon(forFile: $0.path) }
+                DispatchQueue.main.async { [weak self] in
+                    self?.loadingAppInfo.remove(app)
+                    self?.appInfo[app] = (name, icon)
+                }
+            }
+        }
+        return (app, nil)
+    }
+
+    fileprivate func report(for period: ScreenTimePeriod) -> ScreenTimeDay {
+        let today = day(for: .now)
+        var combined = ScreenTimeDay()
+        for offset in period.offsets {
+            guard let date = calendar.date(byAdding: .day, value: -offset, to: today),
+                  let day = days[ScreenTimeStore.key(for: date, calendar: calendar)] else { continue }
+            combined.apps.merge(day.apps, uniquingKeysWith: +)
+            combined.switches += day.switches
+        }
+        return combined
+    }
+
+    fileprivate func categories(in report: ScreenTimeDay) -> [ScreenTimeCategory: TimeInterval] {
+        let custom = overrides
+        return report.apps.reduce(into: [:]) { totals, entry in
+            totals[custom[entry.key] ?? ScreenTimeCategory.defaults[entry.key] ?? .other, default: 0] += entry.value
+        }
+    }
+
+    func notchView() -> AnyView { AnyView(ScreenTimePane(module: self).notchStyle()) }
+    func widgetView() -> AnyView? { AnyView(ScreenTimeWidget(module: self).notchStyle()) }
+    func settingsView() -> AnyView? { AnyView(ScreenTimeSettings(module: self)) }
 }
-private struct ScreenTimeDonut: View { let values: [String: Double]; var body: some View { let sum = max(values.values.reduce(0,+),1); ZStack { Circle().stroke(Theme.card, lineWidth: 7); Circle().trim(from: 0, to: min(values.values.reduce(0,+)/sum,1)).stroke(Theme.accent, style: StrokeStyle(lineWidth: 7,lineCap: .round)).rotationEffect(.degrees(-90)); Image(systemName: "clock").font(.system(size: 12)) }.frame(width: 42,height: 42) } }
+
+private func screenTimeDuration(_ duration: TimeInterval) -> String {
+    let seconds = Int(max(0, duration))
+    if seconds >= 3600 { return "\(seconds / 3600)h \(seconds / 60 % 60)m" }
+    if seconds >= 60 { return "\(seconds / 60)m" }
+    return "\(seconds)s"
+}
+
+private struct ScreenTimeDonut: View {
+    let values: [ScreenTimeCategory: TimeInterval]
+    let size: CGFloat
+    let thickness: CGFloat
+
+    var body: some View {
+        let total = values.values.reduce(0, +)
+        Canvas { context, canvas in
+            let center = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
+            let radius = (min(canvas.width, canvas.height) - thickness) / 2
+            let track = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+            context.stroke(Path(ellipseIn: track), with: .color(Theme.cardHover), lineWidth: thickness)
+            guard total > 0 else { return }
+            let segments = ScreenTimeCategory.allCases.filter { values[$0, default: 0] > 0 }
+            var angle = -90.0
+            for category in segments {
+                let span = 360 * values[category, default: 0] / total
+                let gap = segments.count > 1 ? min(2, span * 0.18) : 0
+                var path = Path()
+                if segments.count == 1 {
+                    path.addEllipse(in: track)
+                } else {
+                    path.addArc(center: center, radius: radius, startAngle: .degrees(angle + gap / 2),
+                                endAngle: .degrees(angle + span - gap / 2), clockwise: false)
+                }
+                context.stroke(path, with: .color(category.color), lineWidth: thickness)
+                angle += span
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ScreenTimePane: View {
+    @ObservedObject var module: ScreenTimeModule
+    @State private var period = ScreenTimePeriod.today
+
+    var body: some View {
+        let report = module.report(for: period)
+        let categories = module.categories(in: report)
+        let apps = report.apps.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+        VStack(spacing: 8) {
+            HStack {
+                Picker("Period", selection: $period) {
+                    ForEach(ScreenTimePeriod.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 250)
+                Spacer()
+                Text("\(report.switches) app switches").foregroundStyle(Theme.secondary)
+            }
+            HStack(spacing: 10) {
+                ZStack {
+                    ScreenTimeDonut(values: categories, size: 108, thickness: 10)
+                    Text(screenTimeDuration(report.total)).font(.system(size: 16, weight: .semibold)).monospacedDigit()
+                }
+                NotchCard {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(ScreenTimeCategory.allCases) { category in
+                            HStack(spacing: 5) {
+                                Circle().fill(category.color).frame(width: 6, height: 6).accessibilityHidden(true)
+                                Text(category.title)
+                                Spacer(minLength: 3)
+                                Text(screenTimeDuration(categories[category, default: 0]))
+                                    .monospacedDigit().foregroundStyle(Theme.secondary)
+                            }
+                        }
+                    }
+                }
+                .frame(minWidth: 130, maxWidth: 166)
+                NotchCard {
+                    VStack(alignment: .leading, spacing: 4) {
+                        NotchLabel(text: "Top apps")
+                        if apps.isEmpty {
+                            Text("No activity recorded").foregroundStyle(Theme.secondary)
+                                .frame(maxHeight: .infinity, alignment: .center)
+                        }
+                        ForEach(apps.prefix(5), id: \.key) { app, time in
+                            let info = module.info(for: app)
+                            let tint = module.category(for: app).color
+                            HStack(spacing: 5) {
+                                Group {
+                                    if let icon = info.icon { Image(nsImage: icon).resizable() }
+                                    else { Image(systemName: "app") }
+                                }
+                                .frame(width: 14, height: 14).accessibilityHidden(true)
+                                Text(info.name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                NotchBar(value: time / max(apps.first?.value ?? 0, 0.001), tint: tint)
+                                    .frame(width: 50).accessibilityHidden(true)
+                                Text(screenTimeDuration(time)).monospacedDigit().foregroundStyle(Theme.secondary)
+                                    .frame(width: 52, alignment: .trailing)
+                            }
+                        }
+                    }
+                }
+            }
+            if let error = module.storageError { Text(error).foregroundStyle(.orange).lineLimit(1) }
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+    }
+}
+
+private struct ScreenTimeWidget: View {
+    @ObservedObject var module: ScreenTimeModule
+
+    var body: some View {
+        let report = module.report(for: .today)
+        HStack(spacing: 7) {
+            ScreenTimeDonut(values: module.categories(in: report), size: 34, thickness: 4)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Today’s screen time").font(.system(size: 10)).foregroundStyle(Theme.secondary)
+                Text(screenTimeDuration(report.total)).font(.system(size: 13, weight: .semibold)).monospacedDigit()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct ScreenTimeSettings: View {
+    @ObservedObject var module: ScreenTimeModule
+    @State private var confirmReset = false
+
+    var body: some View {
+        Form {
+            Section("Tracking") {
+                Stepper(String(format: "Day starts at %02d:00", module.dayStart), value: $module.dayStart, in: 0...23)
+                TextField("Excluded app bundle IDs", text: $module.excluded, axis: .vertical)
+                Text("Separate bundle IDs with commas or new lines. Changes apply to future tracking.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("App categories") {
+                if module.knownApps.isEmpty {
+                    Text("Apps appear here after Screen Time records them.").foregroundStyle(.secondary)
+                }
+                ForEach(module.knownApps, id: \.self) { app in
+                    Picker(selection: Binding(get: { module.category(for: app) },
+                                              set: { module.setCategory($0, for: app) })) {
+                        ForEach(ScreenTimeCategory.allCases) { Text($0.title).tag($0) }
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Text(module.info(for: app).name)
+                            Text(app).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            Section("History") {
+                Button("Reset Screen Time history…", role: .destructive) { confirmReset = true }
+                    .disabled(module.resetting)
+                if let error = module.storageError { Text(error).foregroundStyle(.orange) }
+            }
+        }
+        .formStyle(.grouped)
+        .confirmationDialog("Delete all recorded Screen Time history?", isPresented: $confirmReset) {
+            Button("Delete History", role: .destructive) { module.reset() }
+        }
+    }
+}
