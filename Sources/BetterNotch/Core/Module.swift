@@ -125,7 +125,7 @@ final class ModuleRegistry: ObservableObject {
 
     func setEnabled(_ id: String, _ on: Bool) {
         guard let m = module(id), on != isEnabled(id) else { return }
-        if on { enabledIDs.insert(id); m.start() } else { enabledIDs.remove(id); m.stop() }
+        if on { enabledIDs.insert(id); m.start() } else { enabledIDs.remove(id); m.stop(); ModuleWindow.closeDisabled() }
         UserDefaults.standard.set(Array(enabledIDs), forKey: enabledKey)
     }
 

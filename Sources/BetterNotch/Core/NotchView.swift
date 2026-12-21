@@ -125,6 +125,9 @@ struct ExpandedView: View {
                 if right.isEmpty {
                     Text(vm.currentModule?.title ?? "").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary).lineLimit(1)
                 }
+                if let m = vm.currentModule {
+                    NotchIconButton(symbol: "macwindow", size: 22, help: "Open in window") { ModuleWindow.toggle(m) }
+                }
                 NotchIconButton(symbol: vm.pinned ? "pin.fill" : "pin", size: 22, help: "Keep open", tint: vm.pinned ? Theme.accent : .white) { vm.pinned.toggle() }
                 NotchIconButton(symbol: "gearshape.fill", size: 22, help: "Settings") { SettingsWindow.show(module: vm.currentModule?.id) }
             }
