@@ -15,26 +15,86 @@ final class MixerModule: NotchModule, ObservableObject {
     @Published fileprivate private(set) var state = MixerAudioState()
     @Published fileprivate private(set) var shortcutUnavailable = false
     @AppStorage(prefKey("mixer", "lowerSpeakerVolume")) fileprivate var lowerSpeakerVolume = false {
-        didSet { audio.setSpeakerLimit(speakerLimit) }
+        didSet { pushConfig() }
     }
     @AppStorage(prefKey("mixer", "speakerVolume")) fileprivate var speakerVolume = 0.25 {
-        didSet { audio.setSpeakerLimit(speakerLimit) }
+        didSet { pushConfig() }
+    }
+    // Headphone protection (opt in).
+    @AppStorage(prefKey("mixer", "headphoneProtection")) fileprivate var headphoneProtection = false {
+        didSet { pushConfig() }
+    }
+    @AppStorage(prefKey("mixer", "headphoneVolume")) fileprivate var headphoneVolume = 0.6 {
+        didSet { pushConfig() }
+    }
+    @AppStorage(prefKey("mixer", "headphoneEnforce")) fileprivate var headphoneEnforce = false {
+        didSet { pushConfig() }
+    }
+    // Preferred devices (opt in).
+    @AppStorage(prefKey("mixer", "keepPreferredInput")) fileprivate var keepPreferredInput = false {
+        didSet { pushConfig() }
+    }
+    @AppStorage(prefKey("mixer", "preferredInputUID")) fileprivate var preferredInputUID = "" {
+        didSet { pushConfig() }
+    }
+    @AppStorage(prefKey("mixer", "keepPreferredOutput")) fileprivate var keepPreferredOutput = false {
+        didSet { pushConfig() }
+    }
+    @AppStorage(prefKey("mixer", "preferredOutputUID")) fileprivate var preferredOutputUID = "" {
+        didSet { pushConfig() }
+    }
+    @AppStorage(prefKey("mixer", "volumeStep")) fileprivate var volumeStep = 0.05
+    @AppStorage(prefKey("mixer", "perAppVolume")) fileprivate var perAppVolume = false {
+        didSet {
+            if !perAppVolume { resetAppVolumes() }
+            objectWillChange.send()
+        }
     }
 
     fileprivate static let shortcutKey = prefKey("mixer", "micMuteShortcut")
     fileprivate static let defaultShortcut = Shortcut(keyCode: UInt32(kVK_ANSI_M),
                                                        modifiers: NSEvent.ModifierFlags([.control, .option]).rawValue)
+    /// Extra output shortcuts: no defaults, user opts in by recording one.
+    fileprivate enum Extra: String, CaseIterable {
+        case outputMute, nextOutput, volumeUp, volumeDown
+
+        var title: String {
+            switch self {
+            case .outputMute: return "Mute output"
+            case .nextOutput: return "Next output device"
+            case .volumeUp: return "Volume up"
+            case .volumeDown: return "Volume down"
+            }
+        }
+        var key: String { prefKey("mixer", "shortcut.\(rawValue)") }
+    }
+    @Published fileprivate private(set) var appGains: [String: Double] = [:]
+    @Published fileprivate private(set) var appError: String?
     private let audio = MixerAudio()
+    private let appVolume = MixerAppVolume()
     private var hotKey: HotKey?
+    private var extraKeys: [Extra: HotKey] = [:]
+    @Published fileprivate private(set) var extraUnavailable: Set<String> = []
     private var session: UUID?
-    private var speakerLimit: Double? { lowerSpeakerVolume ? speakerVolume : nil }
+    private var appTimer: Timer?
+    private var config: MixerAudioConfig {
+        MixerAudioConfig(
+            speakerLimit: lowerSpeakerVolume ? speakerVolume : nil,
+            headphoneLimit: headphoneProtection ? headphoneVolume : nil,
+            enforceHeadphoneLimit: headphoneProtection && headphoneEnforce,
+            preferredInputUID: keepPreferredInput && !preferredInputUID.isEmpty ? preferredInputUID : nil,
+            preferredOutputUID: keepPreferredOutput && !preferredOutputUID.isEmpty ? preferredOutputUID : nil)
+    }
+
+    private func pushConfig() { audio.setConfig(config) }
 
     func start() {
         guard session == nil else { return }
         let session = UUID()
         self.session = session
         registerShortcut(Shortcut.load(Self.shortcutKey, default: Self.defaultShortcut))
-        audio.start(speakerLimit: speakerLimit) { [weak self] state in
+        for extra in Extra.allCases { registerExtra(extra, Shortcut.load(extra.key, default: nil)) }
+        audio.start(config: config) { [weak self] state in
             DispatchQueue.main.async {
                 guard let self, self.session == session else { return }
                 self.receive(state)
@@ -45,7 +105,10 @@ final class MixerModule: NotchModule, ObservableObject {
     func stop() {
         session = nil
         hotKey = nil
+        extraKeys.removeAll()
+        extraUnavailable = []
         shortcutUnavailable = false
+        resetAppVolumes()
         audio.stop()
         state = MixerAudioState()
         LiveActivityCenter.shared.remove(id)
@@ -59,6 +122,60 @@ final class MixerModule: NotchModule, ObservableObject {
             self?.audio.toggleMicMute()
         }
         shortcutUnavailable = hotKey == nil
+    }
+
+    fileprivate func registerExtra(_ extra: Extra, _ shortcut: Shortcut?) {
+        extraKeys[extra] = nil
+        extraUnavailable.remove(extra.rawValue)
+        guard session != nil, let shortcut else { return }
+        let key = HotKey(keyCode: shortcut.keyCode, modifiers: shortcut.flags) { [weak self] in
+            guard let self else { return }
+            switch extra {
+            case .outputMute: self.audio.toggleOutputMute()
+            case .nextOutput: self.audio.nextOutput()
+            case .volumeUp: self.audio.adjustOutputVolume(by: self.volumeStep)
+            case .volumeDown: self.audio.adjustOutputVolume(by: -self.volumeStep)
+            }
+        }
+        extraKeys[extra] = key
+        if key == nil { extraUnavailable.insert(extra.rawValue) }
+    }
+
+    // MARK: Per-app volume
+
+    fileprivate var perAppAvailability: MixerAppVolume.Availability { MixerAppVolume.availability }
+    /// Sliders only appear when taps can actually be created in this build.
+    fileprivate var perAppActive: Bool { perAppVolume && perAppAvailability == .available }
+
+    fileprivate func appGain(_ id: String) -> Double { appGains[id] ?? 1 }
+
+    fileprivate func setAppGain(_ gain: Double, for app: MixerPlayingApp) {
+        guard perAppActive, session != nil else { return }
+        let gain = min(1, max(0, gain))
+        appGains[app.id] = gain >= 0.999 ? nil : gain
+        startAppTimer()
+        Task { _ = await playingApps() }
+    }
+
+    private func startAppTimer() {
+        guard appTimer == nil, !appGains.isEmpty else { return }
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.appGains.isEmpty { self.appTimer?.invalidate(); self.appTimer = nil; return }
+                _ = await self.playingApps()
+            }
+        }
+        appTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func resetAppVolumes() {
+        appTimer?.invalidate()
+        appTimer = nil
+        appGains = [:]
+        appError = nil
+        appVolume.stopAll()
     }
 
     private func receive(_ state: MixerAudioState) {
@@ -93,7 +210,8 @@ final class MixerModule: NotchModule, ObservableObject {
         guard self.session == session, let processes else { return nil }
         let runningApps = NSWorkspace.shared.runningApplications
         var apps: [String: MixerPlayingApp] = [:]
-        for process in processes {
+        var targets: [String: Set<UInt32>] = [:]
+        for process in processes where process.pid != getpid() {
             let processApp = runningApps.first { $0.processIdentifier == process.pid }
             let owner = processApp?.bundleURL.flatMap { bundle in
                 runningApps.filter { candidate in
@@ -104,9 +222,23 @@ final class MixerModule: NotchModule, ObservableObject {
             let app = owner ?? processApp ?? runningApps.first { process.bundleID != nil && $0.bundleIdentifier == process.bundleID }
             let key = app?.bundleIdentifier ?? process.bundleID ?? "pid:\(process.pid)"
             let name = app?.localizedName ?? process.bundleID ?? "Audio process \(process.pid)"
-            apps[key] = MixerPlayingApp(id: key, name: name, icon: app?.icon)
+            targets[key, default: []].insert(process.objectID)
+            let running = process.running || apps[key]?.running == true
+            apps[key] = MixerPlayingApp(id: key, name: name, icon: app?.icon, running: running)
         }
-        return apps.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if perAppActive {
+            let gains = appGains
+            appVolume.reconcile(gains: gains,
+                                targets: targets.map { MixerAppVolume.Target(key: $0.key, processes: Array($0.value)) },
+                                outputUID: state.output?.uid) { [weak self] error in
+                guard let self, self.session == session else { return }
+                if self.appError != error { self.appError = error }
+                if error != nil { self.appGains = [:] }
+            }
+        }
+        return apps.values
+            .filter { $0.running || appGains[$0.id] != nil }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     func notchView() -> AnyView { AnyView(MixerView(module: self)) }
@@ -128,6 +260,7 @@ private struct MixerPlayingApp: Identifiable {
     let id: String
     let name: String
     let icon: NSImage?
+    var running = true
 }
 
 private struct MixerView: View {
@@ -158,7 +291,7 @@ private struct MixerView: View {
     }
 
     private var status: String? {
-        if let error = module.state.error { return error }
+        if let error = module.state.error ?? module.appError { return error }
         guard module.state.micMuteLimited else { return nil }
         return module.state.micMuted ? "Mic mute isn’t available on every input channel." : "Some input levels couldn’t be restored yet."
     }
@@ -261,6 +394,13 @@ private struct MixerView: View {
                                         Image(systemName: "waveform").frame(width: 16).accessibilityHidden(true)
                                     }
                                     Text(app.name).lineLimit(1).help(app.name)
+                                    if module.perAppActive {
+                                        Spacer(minLength: 0)
+                                        Slider(value: Binding(get: { module.appGain(app.id) },
+                                                              set: { module.setAppGain($0, for: app) }), in: 0...1)
+                                            .controlSize(.mini).tint(Theme.accent).frame(width: 70)
+                                            .accessibilityLabel("\(app.name) volume")
+                                    }
                                 }
                                 .font(.system(size: 11))
                             }
@@ -311,6 +451,16 @@ private struct MixerWidget: View {
 private struct MixerSettings: View {
     @ObservedObject var module: MixerModule
 
+    private func devicePicker(_ title: String, selection: Binding<String>, devices: [MixerDevice]) -> some View {
+        Picker(title, selection: selection) {
+            Text("None").tag("")
+            ForEach(devices) { Text($0.name).tag($0.uid) }
+            if !selection.wrappedValue.isEmpty, !devices.contains(where: { $0.uid == selection.wrappedValue }) {
+                Text("Disconnected device").tag(selection.wrappedValue)
+            }
+        }
+    }
+
     var body: some View {
         Form {
             Section("Output") {
@@ -322,8 +472,51 @@ private struct MixerSettings: View {
                         .monospacedDigit().frame(minWidth: 42, alignment: .trailing)
                 }
                 .disabled(!module.lowerSpeakerVolume)
+                Toggle("Headphone protection", isOn: $module.headphoneProtection)
+                LabeledContent("Headphone volume limit") {
+                    Slider(value: $module.headphoneVolume, in: 0...1, step: 0.05)
+                        .accessibilityLabel("Headphone volume limit")
+                    Text(module.headphoneVolume.formatted(.percent.precision(.fractionLength(0))))
+                        .monospacedDigit().frame(minWidth: 42, alignment: .trailing)
+                }
+                .disabled(!module.headphoneProtection)
+                Toggle("Keep headphones under the limit at all times", isOn: $module.headphoneEnforce)
+                    .disabled(!module.headphoneProtection)
+                Text("Lowers volume when headphones or Bluetooth devices connect; with the second option the limit is also enforced while you change volume (including from this app).")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Keep a preferred output selected", isOn: $module.keepPreferredOutput)
+                devicePicker("Preferred output", selection: $module.preferredOutputUID, devices: module.state.outputs)
+                    .disabled(!module.keepPreferredOutput)
+            }
+            Section("Output shortcuts") {
+                ForEach(MixerModule.Extra.allCases, id: \.self) { extra in
+                    LabeledContent(extra.title) {
+                        ShortcutRecorder(key: extra.key, onChange: { module.registerExtra(extra, $0) })
+                    }
+                    if module.extraUnavailable.contains(extra.rawValue) {
+                        Text("The shortcut couldn’t be registered. Try another combination.").foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("Volume step") {
+                    Slider(value: $module.volumeStep, in: 0.01...0.25, step: 0.01)
+                        .accessibilityLabel("Volume step")
+                    Text(module.volumeStep.formatted(.percent.precision(.fractionLength(0))))
+                        .monospacedDigit().frame(minWidth: 42, alignment: .trailing)
+                }
+            }
+            Section("Per-app volume") {
+                Toggle("Control volume of individual apps", isOn: $module.perAppVolume)
+                    .disabled(module.perAppAvailability != .available)
+                if let message = module.perAppAvailability.message {
+                    Text(message).font(.caption).foregroundStyle(.orange)
+                }
+                Text("Uses macOS audio taps (macOS 14.2+). The first time you move an app’s slider, macOS asks for System Audio Recording access. Audio is only passed through, never saved. Levels reset when this module stops or the app quits.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Microphone") {
+                Toggle("Keep a preferred microphone selected", isOn: $module.keepPreferredInput)
+                devicePicker("Preferred microphone", selection: $module.preferredInputUID, devices: module.state.inputs)
+                    .disabled(!module.keepPreferredInput)
                 LabeledContent("Mic Mute shortcut") {
                     ShortcutRecorder(key: MixerModule.shortcutKey, defaultShortcut: MixerModule.defaultShortcut,
                                      onChange: module.registerShortcut)

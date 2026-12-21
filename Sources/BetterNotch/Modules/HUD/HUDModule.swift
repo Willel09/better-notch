@@ -7,9 +7,16 @@ final class HUDModule: NotchModule, ObservableObject {
     let title = "Volume HUD"
     let symbol = "speaker.wave.2.fill"
     let category = ModuleCategory.media
-    let summary = "Shows volume and output changes beside the notch."
-    let hasNotchTab = false
+    let summary = "Shows volume and output changes, with optional notification mirroring."
     let defaultEnabled = false
+    let permissions: [PermissionKind] = []
+
+    @AppStorage(prefKey("hud", "mirrorNotifications")) private var mirrorNotifications = false
+    @AppStorage(prefKey("hud", "showNotificationsTab")) private var showNotificationsTab = true
+    @AppStorage(prefKey("hud", "volumeHUD")) private var volumeHUD = true
+
+    var hasNotchTab: Bool { mirrorNotifications && showNotificationsTab }
+    var preferredHeight: CGFloat { 190 }
 
     private var device: AudioObjectID = 0
     private var deviceListener: AudioObjectPropertyListenerBlock?
@@ -26,6 +33,7 @@ final class HUDModule: NotchModule, ObservableObject {
     }
 
     func start() {
+        if mirrorNotifications { HUDNotificationCenter.shared.start() }
         var addr = Self.address(kAudioHardwarePropertyDefaultOutputDevice, scope: kAudioObjectPropertyScopeGlobal)
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             MainActor.assumeIsolated { self?.defaultDeviceChanged() }
@@ -43,6 +51,42 @@ final class HUDModule: NotchModule, ObservableObject {
         }
         deviceListener = nil
         LiveActivityCenter.shared.remove("hud")
+        HUDNotificationCenter.shared.stop()
+    }
+
+    func notchView() -> AnyView { AnyView(HUDNotificationsView()) }
+
+    func settingsView() -> AnyView? { AnyView(HUDSettingsView(module: self)) }
+
+    fileprivate func setMirroring(_ on: Bool) {
+        if on {
+            if !AXIsProcessTrusted() { Permissions.request(.accessibility) }
+            mirrorNotifications = AXIsProcessTrusted()
+            if mirrorNotifications, deviceListener != nil { HUDNotificationCenter.shared.start() }
+        } else {
+            mirrorNotifications = false
+            HUDNotificationCenter.shared.stop()
+        }
+        objectWillChange.send()
+        ModuleRegistry.shared.objectWillChange.send()
+    }
+
+    func quickActions() -> [QuickAction] {
+        var list = [QuickAction(id: "hud.mirror", title: "Notification Mirroring", symbol: "bell.badge",
+                                keywords: ["notifications", "banners", "hud"],
+                                isOn: { [weak self] in self?.mirrorNotifications ?? false },
+                                perform: { [weak self] in guard let self else { return }; self.setMirroring(!self.mirrorNotifications) })]
+        if mirrorNotifications {
+            list.append(QuickAction(id: "hud.mark", title: "Mark Notifications Read", symbol: "checkmark.circle",
+                                    keywords: ["notifications", "read"], perform: { HUDNotificationCenter.shared.markAllRead() }))
+            list.append(QuickAction(id: "hud.clear", title: "Clear Notifications", symbol: "trash",
+                                    keywords: ["notifications", "clear"], perform: { HUDNotificationCenter.shared.clear() }))
+            if showNotificationsTab {
+                list.append(QuickAction(id: "hud.open", title: "Show Notifications", symbol: "bell",
+                                        keywords: ["notifications", "banners"], perform: { Notch.open(tab: "hud") }))
+            }
+        }
+        return list
     }
 
     private func unbind() {
@@ -128,7 +172,7 @@ final class HUDModule: NotchModule, ObservableObject {
     private func defaultDeviceChanged() { bind(announce: true) }
 
     private func volumeChanged() {
-        guard device != 0 else { return }
+        guard device != 0, volumeHUD else { return }
         let v = readVolume(device) ?? lastVolume
         let m = readMute(device)
         guard v != lastVolume || m != lastMuted else { return }
@@ -153,5 +197,37 @@ final class HUDModule: NotchModule, ObservableObject {
                 .frame(width: 26, height: 26)),
             trailing: AnyView(Text(name).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
                 .frame(maxWidth: 78, alignment: .leading))), seconds: 1.5)
+    }
+}
+
+private struct HUDSettingsView: View {
+    let module: HUDModule
+    @AppStorage(prefKey("hud", "mirrorNotifications")) private var mirror = false
+    @AppStorage(prefKey("hud", "showNotificationsTab")) private var showTab = true
+    @AppStorage(prefKey("hud", "volumeHUD")) private var volumeHUD = true
+    @ObservedObject private var center = HUDNotificationCenter.shared
+
+    var body: some View {
+        Form {
+            Section("Volume") {
+                Toggle("Show volume and output changes beside the notch", isOn: $volumeHUD)
+            }
+            Section {
+                Toggle("Mirror notification banners", isOn: Binding(get: { mirror }, set: { module.setMirroring($0) }))
+                if mirror {
+                    Toggle("Show a Notifications tab", isOn: $showTab)
+                    LabeledContent("Status", value: center.status)
+                    HStack {
+                        Button("Mark all read") { center.markAllRead() }
+                        Button("Clear now") { center.clear() }
+                    }
+                }
+            } header: {
+                Text("Notifications (opt-in)")
+            } footer: {
+                Text("Reads banners as they appear on screen through the public Accessibility API. Nothing is saved to disk or sent anywhere; items live in memory and are cleared on lock, sleep or when turned off. The notch strip only shows a generic bell and a count. Codes, long numbers and tokens are masked in the tab. macOS only exposes a banner's actions while it is visible, and Do Not Disturb or Focus hides banners entirely, so those can't be mirrored. Needs Accessibility access.")
+            }
+        }
+        .formStyle(.grouped)
     }
 }

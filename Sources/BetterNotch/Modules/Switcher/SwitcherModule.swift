@@ -18,6 +18,7 @@ final class SwitcherModule: NotchModule, ObservableObject {
     @AppStorage(prefKey("switcher", "showMinimized")) fileprivate var showMinimized = false { didSet { objectWillChange.send() } }
     @AppStorage(prefKey("switcher", "simpleMode")) fileprivate var simpleMode = false { didSet { objectWillChange.send() } }
     @AppStorage(prefKey("switcher", "excludedApps")) fileprivate var excludedApps = "" { didSet { objectWillChange.send() } }
+    @AppStorage(prefKey("switcher", "displayFilter")) fileprivate var displayFilter: SwitcherDisplayFilter = .all { didSet { objectWillChange.send() } }
 
     @Published private var windows: [SwitcherWindow] = []
     @Published private(set) var search = ""
@@ -205,13 +206,15 @@ final class SwitcherModule: NotchModule, ObservableObject {
                 && !excluded.contains($0.bundleIdentifier?.lowercased() ?? "")
         }
         let appsByPID = Dictionary(apps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        let display = displayRect(for: screen)
         let windowList = SwitcherWindow.list(allSpaces: includeAllSpaces, apps: appsByPID)
+            .filter { Self.isOn(display: display, frame: $0.frame) }
         windows = windowList
         search = ""
         selection = windows.first?.id
         move(by: initialStep)
 
-        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 900, height: 600)
         let columns = min(5, max(1, Int((visible.width - 80) / SwitcherGrid.columnPitch)))
         let shownColumns = includeMinimized ? columns : min(columns, max(1, windows.count))
@@ -230,7 +233,37 @@ final class SwitcherModule: NotchModule, ObservableObject {
             (includeMinimized && $0.activationPolicy == .regular) || windowPIDs.contains($0.processIdentifier)
         }.map(\.processIdentifier)
         loadAccessibilityWindows(pids: pids, apps: appsByPID,
-                                 includeMinimized: includeMinimized, allSpaces: includeAllSpaces)
+                                 includeMinimized: includeMinimized, allSpaces: includeAllSpaces, display: display)
+    }
+
+    /// Quartz-space rect (top-left origin) of the display the switcher should limit itself to, or nil for all displays.
+    private func displayRect(for pointerScreen: NSScreen?) -> CGRect? {
+        guard NSScreen.screens.count > 1, let primary = NSScreen.screens.first else { return nil }
+        let target: NSScreen?
+        switch displayFilter {
+        case .all: return nil
+        case .pointer: target = pointerScreen
+        case .activeWindow: target = Self.screenOfFrontWindow() ?? pointerScreen
+        }
+        guard let f = target?.frame else { return nil }
+        return CGRect(x: f.minX, y: primary.frame.maxY - f.maxY, width: f.width, height: f.height)
+    }
+
+    /// A window belongs to the display that holds its center; windows without a known frame are kept.
+    nonisolated fileprivate static func isOn(display: CGRect?, frame: CGRect) -> Bool {
+        guard let display, !frame.isNull, !frame.isEmpty else { return true }
+        return display.contains(CGPoint(x: frame.midX, y: frame.midY))
+    }
+
+    private static func screenOfFrontWindow() -> NSScreen? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let primary = NSScreen.screens.first else { return nil }
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        guard let info = list.first(where: { $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0 }),
+              let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+              let frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
+        let center = CGPoint(x: frame.midX, y: primary.frame.maxY - frame.midY)
+        return NSScreen.screens.first { $0.frame.contains(center) }
     }
 
     private func showPanel(frame: CGRect, columns: Int) {
@@ -295,7 +328,7 @@ final class SwitcherModule: NotchModule, ObservableObject {
     }
 
     private func loadAccessibilityWindows(pids: [pid_t], apps: [pid_t: NSRunningApplication],
-                                          includeMinimized: Bool, allSpaces: Bool) {
+                                          includeMinimized: Bool, allSpaces: Bool, display: CGRect?) {
         accessibilityTask?.cancel()
         let work = Task.detached(priority: .userInitiated) { await SwitcherAccessibility.list(pids: pids) }
         accessibilityTask = Task {
@@ -319,7 +352,8 @@ final class SwitcherModule: NotchModule, ObservableObject {
                     guard let app = apps[pid] else { return [] }
                     return (snapshots[pid] ?? []).compactMap { window in
                         guard window.minimized, !represented.contains(window.id),
-                              window.frame.map(SwitcherWindow.hasUsableSize) ?? true else { return nil }
+                              window.frame.map(SwitcherWindow.hasUsableSize) ?? true,
+                              Self.isOn(display: display, frame: window.frame ?? .null) else { return nil }
                         return SwitcherWindow(axWindow: window, app: app)
                     }
                 }
@@ -376,6 +410,12 @@ final class SwitcherModule: NotchModule, ObservableObject {
     }
 }
 
+fileprivate enum SwitcherDisplayFilter: String, CaseIterable {
+    case all = "All displays"
+    case pointer = "Display with the pointer"
+    case activeWindow = "Display with the active window"
+}
+
 fileprivate enum SwitcherModifier: String, CaseIterable {
     case option = "Option"
     case control = "Control"
@@ -401,6 +441,9 @@ private struct SwitcherSettings: View {
             Section("Windows") {
                 Toggle("Show windows from all Spaces", isOn: $module.allSpaces)
                 Toggle("Show minimized windows", isOn: $module.showMinimized)
+                Picker("Show windows from", selection: $module.displayFilter) {
+                    ForEach(SwitcherDisplayFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
                 Toggle("Simple mode (app icons only)", isOn: $module.simpleMode)
                 if !module.simpleMode && !Permissions.isGranted(.screenRecording) {
                     Button("Grant Screen Recording for previews") { Permissions.request(.screenRecording) }

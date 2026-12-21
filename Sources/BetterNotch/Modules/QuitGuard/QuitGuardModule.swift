@@ -35,7 +35,7 @@ final class QuitGuardModule: NotchModule, ObservableObject {
     let title = "Quit Guard"
     let symbol = "hand.raised.fill"
     let category = ModuleCategory.windows
-    let summary = "Stop accidental ⌘Q and ⌘W: hold or double-press to confirm, per app."
+    let summary = "Stop accidental ⌘Q and ⌘W: hold, double-press or an extra modifier to confirm, per app. Optionally quit apps when their last window closes."
     let hasNotchTab = false
     var permissions: [PermissionKind] { [.accessibility] }
 
@@ -53,6 +53,8 @@ final class QuitGuardModule: NotchModule, ObservableObject {
     private var holdPID: pid_t = -1
     private var activationObserver: NSObjectProtocol?
     private var hideWork: DispatchWorkItem?
+    private let lastWindow = QuitGuardLastWindowWatcher()
+    private var defaultsObserver: NSObjectProtocol?
 
     // MARK: prefs (read live from UserDefaults)
     private var d: UserDefaults { .standard }
@@ -63,6 +65,12 @@ final class QuitGuardModule: NotchModule, ObservableObject {
     private var scope: String { d.string(forKey: pref("scope")) ?? "allExcept" }
     private var exceptIDs: [String] { InputAppList.parse(d.string(forKey: pref("except")) ?? "com.apple.finder") }
     private var onlyIDs: [String] { InputAppList.parse(d.string(forKey: pref("only")) ?? "") }
+    private var extraModifier: CGEventFlags { d.string(forKey: pref("extraModifier")) == "shift" ? .maskShift : .maskAlternate }
+    private var extraSymbol: String { d.string(forKey: pref("extraModifier")) == "shift" ? "⇧" : "⌥" }
+    private var quitOnLastWindow: Bool { d.bool(forKey: pref("quitLastWindow")) }
+    private var lastScope: String { d.string(forKey: pref("lastScope")) ?? "onlyThese" }
+    private var lastOnlyIDs: [String] { InputAppList.parse(d.string(forKey: pref("lastOnly")) ?? "") }
+    private var lastExceptIDs: [String] { InputAppList.parse(d.string(forKey: pref("lastExcept")) ?? "com.apple.finder") }
 
     // MARK: lifecycle
 
@@ -78,6 +86,22 @@ final class QuitGuardModule: NotchModule, ObservableObject {
                 }
             }
         }
+        lastWindow.isEligible = { [weak self] app in
+            guard let self, let b = app.bundleIdentifier, b != "com.apple.finder" else { return false }
+            return self.lastScope == "onlyThese" ? self.lastOnlyIDs.contains(b) : !self.lastExceptIDs.contains(b)
+        }
+        lastWindow.onQuit = { [weak self] name in
+            guard let self else { return }
+            self.progress.label = "Quit \(name) — last window closed"
+            self.showOverlay(bar: false)
+            self.scheduleHide(after: 1.4)
+        }
+        if defaultsObserver == nil {
+            defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.syncLastWindow() }
+            }
+        }
+        syncLastWindow()
         installTap()
         if tap == nil {
             retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -93,11 +117,17 @@ final class QuitGuardModule: NotchModule, ObservableObject {
     func stop() {
         retryTimer?.invalidate(); retryTimer = nil
         if let o = activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); activationObserver = nil }
+        if let o = defaultsObserver { NotificationCenter.default.removeObserver(o); defaultsObserver = nil }
+        lastWindow.stop()
         removeTap()
         cancelHold()
         lastPress.removeAll()
         hideWork?.cancel()
         NotchOverlay.shared.dismiss(id: "quitguard")
+    }
+
+    private func syncLastWindow() {
+        if quitOnLastWindow { lastWindow.start() } else { lastWindow.stop() }
     }
 
     private func installTap() {
@@ -151,8 +181,42 @@ final class QuitGuardModule: NotchModule, ObservableObject {
         if isRepeat && (key == holdKey || key == completedKey) { return true }
 
         let f = event.flags
-        guard f.contains(.maskCommand), !f.contains(.maskControl), !f.contains(.maskAlternate), !f.contains(.maskShift) else { return false }
+        guard f.contains(.maskCommand), !f.contains(.maskControl) else { return false }
+        let extra = f.intersection([.maskAlternate, .maskShift])
         guard key == 12 || (key == 13 && guardClose) else { return false }
+
+        if mode == "modifier" {
+            // Plain ⌘Q is blocked; ⌘ + the chosen extra modifier + Q quits.
+            guard extra.isEmpty || extra == extraModifier else { return false }
+            guard isProtected(InputAppList.frontmostID()) else { return false }
+            if isRepeat { return true }
+            guard let frontApp = NSWorkspace.shared.frontmostApplication else { return false }
+            let pid = frontApp.processIdentifier
+            completedKey = key
+            if extra == extraModifier {
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.hideOverlay()
+                        self?.perform(key: CGKeyCode(key), flags: .maskCommand, pid: pid)
+                    }
+                }
+            } else {
+                let app = frontApp.localizedName ?? "this app"
+                let combo = "⌘\(extraSymbol)\(key == 12 ? "Q" : "W")"
+                let label = key == 12 ? "Press \(combo) to quit \(app)" : "Press \(combo) to close in \(app)"
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.progress.label = label
+                        self.showOverlay(bar: false)
+                        self.scheduleHide(after: 1.4)
+                    }
+                }
+            }
+            return true
+        }
+
+        guard extra.isEmpty else { return false }
         guard isProtected(InputAppList.frontmostID()) else { return false }
         if isRepeat { return mode == "hold" }
 
@@ -276,6 +340,9 @@ private struct QuitGuardSettings: View {
     @AppStorage(prefKey("quitguard", "duration")) private var duration = 0.8
     @AppStorage(prefKey("quitguard", "guardClose")) private var guardClose = false
     @AppStorage(prefKey("quitguard", "scope")) private var scope = "allExcept"
+    @AppStorage(prefKey("quitguard", "extraModifier")) private var extraModifier = "option"
+    @AppStorage(prefKey("quitguard", "quitLastWindow")) private var quitLastWindow = false
+    @AppStorage(prefKey("quitguard", "lastScope")) private var lastScope = "onlyThese"
 
     var body: some View {
         if !trust.trusted {
@@ -286,6 +353,15 @@ private struct QuitGuardSettings: View {
                     Picker("Method", selection: $mode) {
                         Text("Hold the shortcut").tag("hold")
                         Text("Press twice within 1 s").tag("double")
+                        Text("Require an extra modifier").tag("modifier")
+                    }
+                    if mode == "modifier" {
+                        Picker("Extra modifier", selection: $extraModifier) {
+                            Text("⌥ Option (⌘⌥Q)").tag("option")
+                            Text("⇧ Shift (⌘⇧Q)").tag("shift")
+                        }
+                        Text("Plain ⌘Q is blocked in protected apps and a hint shows the combination that quits.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     if mode == "hold" {
                         HStack {
@@ -306,6 +382,25 @@ private struct QuitGuardSettings: View {
                     InputAppListEditor(title: "Protected apps", storageKey: prefKey("quitguard", "only"))
                 } else {
                     InputAppListEditor(title: "Not protected", storageKey: prefKey("quitguard", "except"), defaultValue: "com.apple.finder")
+                }
+                Section("Quit when the last window closes") {
+                    Toggle("Quit apps after their last window is closed", isOn: $quitLastWindow)
+                    if quitLastWindow {
+                        Picker("Apply to", selection: $lastScope) {
+                            Text("Only these apps").tag("onlyThese")
+                            Text("All apps except…").tag("allExcept")
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    Text("Apps are asked to quit normally, so unsaved documents still prompt. Windows on other Spaces or minimized keep the app running. Finder is never quit.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if quitLastWindow {
+                    if lastScope == "onlyThese" {
+                        InputAppListEditor(title: "Quit on last window", storageKey: prefKey("quitguard", "lastOnly"))
+                    } else {
+                        InputAppListEditor(title: "Keep running", storageKey: prefKey("quitguard", "lastExcept"), defaultValue: "com.apple.finder")
+                    }
                 }
             }
             .formStyle(.grouped)

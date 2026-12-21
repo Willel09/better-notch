@@ -10,7 +10,7 @@ final class WeatherModule: NotchModule, ObservableObject {
     let category = ModuleCategory.productivity
     let summary = "Live forecast from Open-Meteo. No API key needed."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 190
+    var preferredHeight: CGFloat { UserDefaults.standard.bool(forKey: WeatherPrefs.key("compact")) ? 124 : 226 }
     let permissions: [PermissionKind] = [.location]
 
     @Published private(set) var snapshot: WeatherSnapshot?
@@ -34,7 +34,23 @@ final class WeatherModule: NotchModule, ObservableObject {
         timer = t
     }
 
+    /// Optional temperature glance in the collapsed strip (lowest priority, so anything else wins).
+    func updateLiveActivity() {
+        let center = LiveActivityCenter.shared
+        guard UserDefaults.standard.bool(forKey: WeatherPrefs.key("showInStrip")), let s = snapshot else {
+            center.remove("weather.now"); return
+        }
+        let cond = WeatherCondition(code: s.now.code)
+        let f = WeatherPrefs.current.fahrenheit
+        center.set(LiveActivity(
+            id: "weather.now", priority: -10,
+            leading: AnyView(Image(systemName: cond.symbol(isDay: s.now.isDay)).font(.system(size: 14)).symbolRenderingMode(.multicolor)),
+            trailing: AnyView(Text(WeatherFormat.temp(s.now.temperature, fahrenheit: f))
+                .font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit().foregroundStyle(.white))))
+    }
+
     func stop() {
+        LiveActivityCenter.shared.remove("weather.now")
         timer?.invalidate()
         timer = nil
         loadTask?.cancel()
@@ -76,6 +92,7 @@ final class WeatherModule: NotchModule, ObservableObject {
                 guard !Task.isCancelled else { return }
                 self.snapshot = snap
                 self.errorText = nil
+                self.updateLiveActivity()
             } catch {
                 guard !Task.isCancelled else { return }
                 if self.snapshot == nil {

@@ -15,10 +15,10 @@ struct TimerTabView: View {
     @State private var customMinutes = ""
 
     var body: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 20) {
             TimerRing(module: module, size: 124)
 
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 modePicker
                 if module.mode == .pomodoro {
                     pomodoroInfo
@@ -39,25 +39,27 @@ struct TimerTabView: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .frame(width: 230)
+        .frame(maxWidth: 240)
     }
 
     private var pomodoroInfo: some View {
         let cycles = TimerPrefs.cycles
         let filled = module.completedFocus % cycles
-        return HStack(spacing: 6) {
+        return HStack(spacing: 5) {
             ForEach(0..<cycles, id: \.self) { i in
-                Circle()
-                    .fill(i < filled ? Theme.accent : Theme.card)
-                    .frame(width: 8, height: 8)
+                Capsule()
+                    .fill(i < filled ? Theme.accent : Color.white.opacity(0.14))
+                    .frame(width: 16, height: 5)
             }
             Text("\(filled) of \(cycles) focus sessions")
                 .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                .padding(.leading, 3)
         }
+        .accessibilityElement(children: .combine)
     }
 
     private var countdownPresets: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             ForEach([1, 5, 10, 25], id: \.self) { m in
                 TimerPresetChip(label: "\(m) min") { module.startCountdown(minutes: m) }
             }
@@ -65,12 +67,14 @@ struct TimerTabView: View {
                 .textFieldStyle(.plain)
                 .multilineTextAlignment(.center)
                 .font(.system(size: 11, weight: .semibold))
-                .frame(width: 44)
+                .frame(width: 40)
                 .padding(.vertical, 5)
                 .background(Capsule().fill(Theme.card))
+                .overlay(Capsule().stroke(Theme.stroke, lineWidth: 0.5))
                 .onSubmit { startCustom() }
-            TimerPresetChip(label: "Start") { startCustom() }
+            TimerPresetChip(label: "Start", prominent: true) { startCustom() }
                 .disabled(Int(customMinutes) == nil)
+                .opacity(Int(customMinutes) == nil ? 0.4 : 1)
         }
     }
 
@@ -84,11 +88,15 @@ struct TimerTabView: View {
         HStack(spacing: 12) {
             NotchIconButton(symbol: "arrow.counterclockwise", size: 30, help: "Reset") { module.reset() }
             Button { module.toggle() } label: {
-                Image(systemName: module.isRunning ? "pause.fill" : "play.fill")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(.black)
-                    .frame(width: 40, height: 40)
-                    .background(Circle().fill(Theme.accent))
+                HStack(spacing: 6) {
+                    Image(systemName: module.isRunning ? "pause.fill" : "play.fill")
+                        .font(.system(size: 13, weight: .bold))
+                    Text(module.isRunning ? "Pause" : "Start").font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(.black)
+                .padding(.horizontal, 16)
+                .frame(height: 34)
+                .background(Capsule().fill(Theme.accent))
             }
             .buttonStyle(.plain)
             .help(module.isRunning ? "Pause" : "Start")
@@ -101,37 +109,43 @@ struct TimerTabView: View {
 
 private struct TimerPresetChip: View {
     let label: String
+    var prominent = false
     let action: () -> Void
+    @State private var hover = false
 
     var body: some View {
         Button(action: action) {
             Text(label)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(prominent ? Theme.accent : .white)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(Capsule().fill(Theme.card))
+                .background(Capsule().fill(hover ? Theme.cardHover : Theme.card))
+                .overlay(Capsule().stroke(prominent ? Theme.accent.opacity(0.5) : Theme.stroke, lineWidth: 0.5))
         }
         .buttonStyle(.plain)
+        .onHover { hover = $0 }
     }
 }
 
 private struct TimerRing: View {
     @ObservedObject var module: TimerModule
     let size: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
-            Circle().stroke(Color.white.opacity(0.1), lineWidth: 7)
+            Circle().stroke(Color.white.opacity(0.09), lineWidth: 8)
             Circle()
                 .trim(from: 0, to: module.progress)
-                .stroke(Theme.accent, style: StrokeStyle(lineWidth: 7, lineCap: .round))
+                .stroke(Theme.accent, style: StrokeStyle(lineWidth: 8, lineCap: .round))
                 .rotationEffect(.degrees(-90))
-                .animation(.linear(duration: 0.5), value: module.remaining)
+                .animation(reduceMotion ? nil : .linear(duration: 0.5), value: module.remaining)
             VStack(spacing: 2) {
                 Text(module.phase.label.uppercased())
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.tertiary)
+                    .tracking(0.6)
+                    .foregroundStyle(module.isRunning ? Theme.accent : Theme.tertiary)
                 Text(TimerFormat.clock(module.remaining))
                     .font(.system(size: size * 0.24, weight: .semibold, design: .rounded))
                     .monospacedDigit()
@@ -197,8 +211,10 @@ struct TimerWidgetView: View {
             }
             Spacer(minLength: 0)
             Text(TimerFormat.clock(module.remaining))
-                .font(.system(size: 28, weight: .semibold, design: .rounded))
+                .font(.system(size: 30, weight: .semibold, design: .rounded))
                 .monospacedDigit()
+                .minimumScaleFactor(0.7).lineLimit(1)
+                .foregroundStyle(module.isRunning ? Color.white : Color.white.opacity(0.7))
             NotchBar(value: module.progress, height: 3)
         }
     }

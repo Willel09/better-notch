@@ -68,8 +68,8 @@ enum WeatherAPI {
             URLQueryItem(name: "latitude", value: String(latitude)),
             URLQueryItem(name: "longitude", value: String(longitude)),
             URLQueryItem(name: "current", value: "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m,pressure_msl,uv_index"),
-            URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,is_day"),
-            URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset"),
+            URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,is_day,precipitation_probability"),
+            URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max"),
             URLQueryItem(name: "timezone", value: "auto"),
             URLQueryItem(name: "forecast_days", value: "7"),
             URLQueryItem(name: "wind_speed_unit", value: "kmh"),
@@ -137,6 +137,7 @@ enum WeatherAPI {
         let temperature2m: [Double]
         let weatherCode: [Int]
         let isDay: [Int]
+        let precipitationProbability: [Double?]?
     }
 
     fileprivate struct DailyBlock: Decodable {
@@ -146,6 +147,7 @@ enum WeatherAPI {
         let temperature2mMin: [Double]
         let sunrise: [String]
         let sunset: [String]
+        let precipitationProbabilityMax: [Double?]?
     }
 }
 
@@ -162,6 +164,8 @@ struct WeatherSnapshot: Sendable {
         let isDay: Bool
         let sunrise: String
         let sunset: String
+        /// 0 at sunrise, 1 at sunset; nil at night.
+        let sunProgress: Double?
     }
 
     struct Hour: Identifiable, Sendable {
@@ -170,6 +174,7 @@ struct WeatherSnapshot: Sendable {
         let temperature: Double
         let code: Int
         let isDay: Bool
+        let rainChance: Int?
         var id: Date { date }
     }
 
@@ -179,6 +184,7 @@ struct WeatherSnapshot: Sendable {
         let code: Int
         let high: Double
         let low: Double
+        let rainChance: Int?
         var id: Date { date }
     }
 
@@ -200,6 +206,12 @@ struct WeatherSnapshot: Sendable {
         let nowDate = stamp.date(from: cur.time) ?? Date()
         let sunriseToday = f.daily.sunrise.first.flatMap { stamp.date(from: $0) }.map { clock.string(from: $0) } ?? "–"
         let sunsetToday = f.daily.sunset.first.flatMap { stamp.date(from: $0) }.map { clock.string(from: $0) } ?? "–"
+        var sunProgress: Double?
+        if let rise = f.daily.sunrise.first.flatMap({ stamp.date(from: $0) }),
+           let set = f.daily.sunset.first.flatMap({ stamp.date(from: $0) }), set > rise {
+            let p = Date().timeIntervalSince(rise) / set.timeIntervalSince(rise)
+            if p >= 0 && p <= 1 { sunProgress = p }
+        }
 
         self.place = placeName
         self.timeZone = tz
@@ -213,7 +225,8 @@ struct WeatherSnapshot: Sendable {
             code: cur.weatherCode,
             isDay: cur.isDay == 1,
             sunrise: sunriseToday,
-            sunset: sunsetToday
+            sunset: sunsetToday,
+            sunProgress: sunProgress
         )
 
         var hours: [Hour] = []
@@ -222,7 +235,8 @@ struct WeatherSnapshot: Sendable {
             // Keeps the current hour (the forecast hour that contains "now") and the next 11.
             guard let date = stamp.date(from: f.hourly.time[i]), date > nowDate.addingTimeInterval(-3600) else { continue }
             hours.append(Hour(date: date, label: hourLabel.string(from: date), temperature: f.hourly.temperature2m[i],
-                              code: f.hourly.weatherCode[i], isDay: f.hourly.isDay[i] == 1))
+                              code: f.hourly.weatherCode[i], isDay: f.hourly.isDay[i] == 1,
+                              rainChance: f.hourly.precipitationProbability.flatMap { $0.indices.contains(i) ? $0[i] : nil }.map { Int($0.rounded()) }))
             if hours.count == 12 { break }
         }
         self.hours = hours
@@ -232,7 +246,8 @@ struct WeatherSnapshot: Sendable {
         for i in 0..<dayCount {
             guard let date = dayStamp.date(from: f.daily.time[i]) else { continue }
             days.append(Day(date: date, weekday: weekday.string(from: date), code: f.daily.weatherCode[i],
-                            high: f.daily.temperature2mMax[i], low: f.daily.temperature2mMin[i]))
+                            high: f.daily.temperature2mMax[i], low: f.daily.temperature2mMin[i],
+                            rainChance: f.daily.precipitationProbabilityMax.flatMap { $0.indices.contains(i) ? $0[i] : nil }.map { Int($0.rounded()) }))
         }
         self.days = days
     }

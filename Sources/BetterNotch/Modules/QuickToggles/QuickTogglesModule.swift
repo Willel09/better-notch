@@ -116,6 +116,8 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     private var awakeWork: DispatchWorkItem?
     private var sleepWork: DispatchWorkItem?
     private var themeObserver: NSObjectProtocol?
+    let palette = FavoritePanel()
+    let rules = AwakeRules()
 
     init() {
         let saved = Self.list(Self.orderKey).compactMap { QuickToggleKind(rawValue: $0) }
@@ -138,6 +140,8 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     // MARK: lifecycle
 
     func start() {
+        rules.start()
+        palette.bind()
         refresh()
         themeObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main
@@ -147,6 +151,8 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     }
 
     func stop() {
+        rules.stop()
+        palette.stop()
         if let o = themeObserver { DistributedNotificationCenter.default().removeObserver(o) }
         themeObserver = nil
         stopAwake()
@@ -356,7 +362,11 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     // MARK: Command Bar / menu bar
 
     func quickActions() -> [QuickAction] {
-        QuickToggleKind.allCases.map { k in
+        [QuickAction(id: "toggles.wallpaper", title: "Choose Wallpaper…", symbol: "photo.on.rectangle") {
+            WallpaperPicker.choose()
+        }, QuickAction(id: "toggles.panel", title: "Quick Panel", symbol: "square.grid.3x2") { [weak self] in
+            self?.palette.toggle()
+        }] + QuickToggleKind.allCases.map { k in
             let state: (() -> Bool)? = k.isStateful ? { [weak self] in self?.isOn(k) ?? false } : nil
             return QuickAction(
                 id: "toggles.\(k.rawValue)",
@@ -398,13 +408,22 @@ private struct QuickTogglesNotchView: View {
     @ObservedObject var module: QuickTogglesModule
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 8)], spacing: 8) {
-                ForEach(module.shown) { k in
-                    QuickToggleTile(module: module, kind: k)
-                }
+        if module.shown.isEmpty {
+            VStack(spacing: 6) {
+                Image(systemName: "switch.2").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+                Text("No tiles shown").font(.system(size: 12, weight: .semibold))
+                Text("Turn tiles on in Quick Toggles settings.").font(.system(size: 11)).foregroundStyle(Theme.secondary)
             }
-            .padding(.vertical, 1)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8)], spacing: 8) {
+                    ForEach(module.shown) { k in
+                        QuickToggleTile(module: module, kind: k)
+                    }
+                }
+                .padding(.vertical, 1)
+            }
         }
     }
 }
@@ -427,16 +446,17 @@ private struct QuickToggleTile: View {
     let kind: QuickToggleKind
     var compact = false
     @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let on = kind.isStateful && module.isOn(kind)
-        ZStack(alignment: .topTrailing) {
+        ZStack(alignment: .trailing) {
             Button { module.run(kind) } label: {
                 HStack(spacing: 8) {
                     Image(systemName: kind.symbol)
                         .font(.system(size: compact ? 11 : 12, weight: .semibold))
                         .frame(width: compact ? 22 : 26, height: compact ? 22 : 26)
-                        .background(Circle().fill(on ? Color.black.opacity(0.16) : Color.white.opacity(0.08)))
+                        .background(Circle().fill(on ? Color.black.opacity(0.16) : Color.white.opacity(hover ? 0.14 : 0.08)))
                     if !compact {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(kind.title)
@@ -458,10 +478,14 @@ private struct QuickToggleTile: View {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .fill(on ? Theme.accent : (hover ? Theme.cardHover : Theme.card))
                 )
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(on ? Color.clear : Theme.stroke, lineWidth: 0.5))
                 .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: on)
             }
             .buttonStyle(.plain)
             .onHover { hover = $0 }
+            .accessibilityValue(kind.isStateful ? (on ? "On" : "Off") : "")
 
             if !compact, kind == .keepAwake {
                 DurationMenu(options: QuickToggleDuration.awake) { minutes in
@@ -501,12 +525,13 @@ private struct DurationMenu: View {
             Image(systemName: "ellipsis.circle")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Theme.secondary)
-                .frame(width: 18, height: 18)
+                .frame(width: 20, height: 20)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .padding(5)
+        .padding(.trailing, 6)
+        .help("Choose duration")
     }
 }
 
@@ -517,6 +542,14 @@ private struct QuickTogglesSettings: View {
 
     var body: some View {
         Form {
+            FavoritePanelSettings(panel: module.palette)
+            Section("Wallpaper") {
+                ForEach(NSScreen.screens, id: \.displayID) { screen in
+                    LabeledContent(screen.localizedName) {
+                        Button("Choose image…") { WallpaperPicker.choose(screen) }
+                    }
+                }
+            }
             Section {
                 ForEach(module.order) { k in
                     Toggle(isOn: Binding(
@@ -534,6 +567,7 @@ private struct QuickTogglesSettings: View {
             }
 
             Section("Keep awake") {
+                AwakeRuleSettings(rules: module.rules)
                 Picker("Default duration", selection: $awakeMinutes) {
                     ForEach(QuickToggleDuration.awake) { Text($0.label).tag($0.minutes) }
                 }

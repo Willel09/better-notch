@@ -1,6 +1,6 @@
 import SwiftUI
 import AppKit
-import ApplicationServices
+@preconcurrency import ApplicationServices
 import Carbon.HIToolbox
 
 // MARK: - Layouts
@@ -87,11 +87,18 @@ enum WindowSnapLayout: String, CaseIterable, Identifiable {
 private let wsRestoreShortcutKey = prefKey("windowsnap", "shortcut.restore")
 private let wsRestoreDefault = Shortcut(keyCode: UInt32(kVK_Delete), modifiers: NSEvent.ModifierFlags([.control, .option]).rawValue)
 
+private enum WSDisplayMove: String, CaseIterable, Identifiable {
+    case previous, next
+    var id: String { rawValue }
+    var title: String { self == .next ? "Move window to next display" : "Move window to previous display" }
+    var symbol: String { self == .next ? "arrow.right.to.line" : "arrow.left.to.line" }
+    var offset: Int { self == .next ? 1 : -1 }
+    var shortcutKey: String { prefKey("windowsnap", "shortcut.display.\(rawValue)") }
+}
+
 // MARK: - Accessibility helpers
 
-private enum WSAX {
-    static func primaryHeight() -> CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
-
+enum WSAX {
     static func attr(_ el: AXUIElement, _ name: String) -> AnyObject? {
         var v: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success else { return nil }
@@ -128,13 +135,17 @@ private enum WSAX {
         return CGRect(origin: p, size: s)
     }
 
-    static func setFrame(_ el: AXUIElement, _ r: CGRect) {
+    @discardableResult
+    static func setFrame(_ el: AXUIElement, _ r: CGRect) -> Bool {
         var p = r.origin, s = r.size
         if let pv = AXValueCreate(.cgPoint, &p), let sv = AXValueCreate(.cgSize, &s) {
-            AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, sv)
-            AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, pv)
-            AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, sv)
+            let originalSize = size(el)
+            if originalSize != s { AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, sv) }
+            let positioned = AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, pv) == .success
+            let resized = originalSize == s || AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, sv) == .success
+            return positioned || resized && originalSize != s
         }
+        return false
     }
 
     static func window(from el: AXUIElement) -> AXUIElement? {
@@ -147,11 +158,16 @@ private enum WSAX {
         return nil
     }
 
-    static func windowAt(cocoaPoint p: CGPoint) -> AXUIElement? {
+    static func element(at p: CGPoint) -> AXUIElement? {
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, timeout)
         var el: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(sys, Float(p.x), Float(primaryHeight() - p.y), &el) == .success, let e = el else { return nil }
+        guard AXUIElementCopyElementAtPosition(sys, Float(p.x), Float(p.y), &el) == .success, let e = el else { return nil }
+        return e
+    }
+
+    static func windowAt(_ p: CGPoint) -> AXUIElement? {
+        guard let e = element(at: p) else { return nil }
         var pid: pid_t = 0
         AXUIElementGetPid(e, &pid)
         if pid == getpid() { return nil }
@@ -159,18 +175,29 @@ private enum WSAX {
         return window(from: e)
     }
 
-    static func focusedWindow() -> AXUIElement? {
-        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return nil }
-        let a = AXUIElementCreateApplication(app.processIdentifier)
+    static func application(_ pid: pid_t) -> AXUIElement {
+        let a = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(a, timeout)
-        return axElement(attr(a, kAXFocusedWindowAttribute))
+        return a
     }
 
-    static func toCocoa(_ r: CGRect) -> CGRect {
-        CGRect(x: r.minX, y: primaryHeight() - r.maxY, width: r.width, height: r.height)
+    static func flip(_ r: CGRect, baseline: CGFloat) -> CGRect {
+        CGRect(x: r.minX, y: baseline - r.maxY, width: r.width, height: r.height)
     }
-    static func toAX(_ r: CGRect) -> CGRect {
-        CGRect(x: r.minX, y: primaryHeight() - r.maxY, width: r.width, height: r.height)
+}
+
+// Mutated only on the module's serial AX queue. Keep window identity, not its hash.
+private final class WSHistory: @unchecked Sendable {
+    private let lifetime = NSLock()
+    private var active = true
+    var frames: [AXUIElement: CGRect] = [:]
+
+    var isActive: Bool { lifetime.withLock { active } }
+    func stop() { lifetime.withLock { active = false } }
+
+    func remember(_ frame: CGRect, for window: AXUIElement) {
+        if frames.count >= 64, frames[window] == nil { frames.removeAll() }
+        frames[window] = frame
     }
 }
 
@@ -272,13 +299,20 @@ final class WindowSnapModule: NotchModule, ObservableObject {
     let title = "Window Snap"
     let symbol = "rectangle.split.2x1.fill"
     let category = ModuleCategory.windows
-    let summary = "Drag a window to the top to snap it into halves, thirds or quarters. Shortcuts too."
+    let summary = "Tile, maximize or move windows between displays. Optional Dock previews and controls."
     let hasNotchTab = false
-    var permissions: [PermissionKind] { [.accessibility] }
+    var permissions: [PermissionKind] {
+        [.accessibility] + (dockTools.enabled ? [.screenRecording] : [])
+    }
 
     private var monitors: [Any] = []
     private var hotKeys: [HotKey] = []
     private let overlayModel = WSOverlayModel()
+    fileprivate let dockTools = DockTools()
+    fileprivate let greenButton = WindowSnapGreenButton()
+    private var workspaceObserver: NSObjectProtocol?
+    private var lastExternalApp: NSRunningApplication?
+    private var history = WSHistory()
 
     // drag tracking
     private var dragWindow: AXUIElement?
@@ -290,19 +324,25 @@ final class WindowSnapModule: NotchModule, ObservableObject {
     private var polling = false
     private static let axQueue = DispatchQueue(label: "windowsnap.ax", qos: .userInteractive)
 
-    private var previousFrames: [CFHashCode: CGRect] = [:]
-
     private var gap: CGFloat { CGFloat(UserDefaults.standard.object(forKey: prefKey(id, "gap")) as? Double ?? 6) }
     private var showOverlayOnDrag: Bool { UserDefaults.standard.object(forKey: prefKey(id, "showOverlay")) as? Bool ?? true }
 
     func start() {
         stop()
+        rememberFrontmost()
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.rememberFrontmost() }
+        }
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
         if let m = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] e in
             let type = e.type
             MainActor.assumeIsolated { self?.handle(type) }
         }) { monitors.append(m) }
         reloadHotkeys()
+        greenButton.start(module: self)
+        dockTools.start(windowSnap: self)
     }
 
     func stop() {
@@ -310,17 +350,42 @@ final class WindowSnapModule: NotchModule, ObservableObject {
         monitors = []
         hotKeys = []
         endDrag()
+        greenButton.stop()
+        dockTools.stop()
+        if let workspaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver) }
+        workspaceObserver = nil
+        lastExternalApp = nil
+        history.stop()
+        history = WSHistory()
+    }
+
+    private func rememberFrontmost() {
+        if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() {
+            lastExternalApp = app
+        }
+    }
+
+    func externalAppForActions() -> NSRunningApplication? {
+        rememberFrontmost()
+        guard let app = lastExternalApp, !app.isTerminated else { return nil }
+        return app
     }
 
     func reloadHotkeys() {
         hotKeys = []
-        guard monitors.isEmpty == false else { return }
-        for l in WindowSnapLayout.allCases {
+        guard workspaceObserver != nil else { return }
+        for l in WindowSnapLayout.allCases where l.isEnabled {
             guard let s = Shortcut.load(l.shortcutKey, default: l.defaultShortcut) else { continue }
             if let hk = HotKey(keyCode: s.keyCode, modifiers: s.flags, handler: { [weak self] in self?.applyToFocused(l) }) { hotKeys.append(hk) }
         }
         if let s = Shortcut.load(wsRestoreShortcutKey, default: wsRestoreDefault),
            let hk = HotKey(keyCode: s.keyCode, modifiers: s.flags, handler: { [weak self] in self?.restoreFocused() }) { hotKeys.append(hk) }
+        for move in WSDisplayMove.allCases {
+            if let s = Shortcut.load(move.shortcutKey, default: nil),
+               let hk = HotKey(keyCode: s.keyCode, modifiers: s.flags, handler: { [weak self] in
+                   self?.moveFocused(move)
+               }) { hotKeys.append(hk) }
+        }
     }
 
     // MARK: drag handling
@@ -331,9 +396,10 @@ final class WindowSnapModule: NotchModule, ObservableObject {
         case .leftMouseDown:
             endDrag()
             let session = dragSession
-            let point = NSEvent.mouseLocation
+            let mouse = NSEvent.mouseLocation
+            let point = CGPoint(x: mouse.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - mouse.y)
             Self.axQueue.async { [weak self] in
-                let w = WSAX.windowAt(cocoaPoint: point)
+                let w = WSAX.windowAt(point)
                 let f = w.flatMap { WSAX.frame($0) }
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
@@ -371,7 +437,7 @@ final class WindowSnapModule: NotchModule, ObservableObject {
             if isWindowDrag, overlayShown, let w = dragWindow, let layout = overlayModel.hovered,
                NotchOverlay.shared.item?.id == "windowsnap",
                let screen = screenAtCursor() {
-                apply(layout, to: w, on: screen)
+                manageWindow(.layout(layout), window: w, on: screen)
             }
             endDrag()
         default: break
@@ -430,65 +496,141 @@ final class WindowSnapModule: NotchModule, ObservableObject {
 
     // MARK: applying layouts
 
-    private func targetFrame(_ layout: WindowSnapLayout, on screen: NSScreen, current: CGSize) -> CGRect {
-        let g = gap
-        let area = screen.visibleFrame.insetBy(dx: g, dy: g)
+    private nonisolated static func targetFrame(
+        _ layout: WindowSnapLayout, in visible: CGRect, current: CGSize, gap: CGFloat
+    ) -> CGRect {
+        if layout == .maximize { return visible }
+        let g = min(max(0, gap), min(visible.width, visible.height) / 8)
+        let area = visible.insetBy(dx: g, dy: g)
         if layout == .center {
             let w = min(current.width, area.width), h = min(current.height, area.height)
             return CGRect(x: area.midX - w / 2, y: area.midY - h / 2, width: w, height: h)
         }
         let u = layout.unit
         var r = CGRect(x: area.minX + area.width * u.minX,
-                       y: area.minY + area.height * (1 - u.maxY),
+                       y: area.minY + area.height * u.minY,
                        width: area.width * u.width, height: area.height * u.height)
         let eps = 0.001
         let half = g / 2
         if u.minX > eps { r.origin.x += half; r.size.width -= half }
         if u.maxX < 1 - eps { r.size.width -= half }
-        if u.minY > eps { r.size.height -= half }                 // lower tile: top edge is interior
-        if u.maxY < 1 - eps { r.origin.y += half; r.size.height -= half } // upper tile: bottom edge interior
+        if u.minY > eps { r.origin.y += half; r.size.height -= half }
+        if u.maxY < 1 - eps { r.size.height -= half }
         return r
     }
 
-    private func apply(_ layout: WindowSnapLayout, to w: AXUIElement, on screen: NSScreen) {
-        guard let cur = WSAX.frame(w) else { return }
-        remember(w, cur)
-        let t = targetFrame(layout, on: screen, current: cur.size)
-        WSAX.setFrame(w, WSAX.toAX(t))
+    enum Operation {
+        case layout(WindowSnapLayout), display(Int), restore, toggleMaximize
     }
 
-    private func remember(_ w: AXUIElement, _ f: CGRect) {
-        if previousFrames.count > 64 { previousFrames.removeAll() }
-        previousFrames[CFHash(w)] = f
+    private struct Display {
+        let frame: CGRect
+        let visible: CGRect
+    }
+
+    func manageWindow(_ operation: Operation, window: AXUIElement? = nil, on screen: NSScreen? = nil) {
+        guard workspaceObserver != nil else { return }
+        guard AXIsProcessTrusted() else { Permissions.request(.accessibility); return }
+        rememberFrontmost()
+        let pid = lastExternalApp.flatMap { $0.isTerminated ? nil : $0.processIdentifier }
+        guard let baseline = NSScreen.screens.first?.frame.maxY else { return }
+        let displays = NSScreen.screens.map {
+            Display(frame: WSAX.flip($0.frame, baseline: baseline), visible: WSAX.flip($0.visibleFrame, baseline: baseline))
+        }.sorted { ($0.frame.midX, $0.frame.midY) < ($1.frame.midX, $1.frame.midY) }
+        let forcedDisplay = screen.map { WSAX.flip($0.frame, baseline: baseline) }
+        let gap = gap
+        let history = history
+        Self.axQueue.async {
+            guard history.isActive else { return }
+            let element = window ?? pid.flatMap { WSAX.axElement(WSAX.attr(WSAX.application($0), kAXFocusedWindowAttribute)) }
+            guard let element, let current = WSAX.frame(element),
+                  WSAX.attr(element, "AXFullScreen") as? Bool != true,
+                  let sourceIndex = Self.sourceIndex(of: current, among: displays) else {
+                DispatchQueue.main.async { NSSound.beep() }
+                return
+            }
+            let source = displays[sourceIndex].visible
+            let target: CGRect
+            switch operation {
+            case .layout(let layout):
+                let area = displays.first { $0.frame == forcedDisplay }?.visible ?? source
+                target = Self.targetFrame(layout, in: area, current: current.size, gap: gap)
+            case .display(let offset):
+                guard displays.count > 1 else { DispatchQueue.main.async { NSSound.beep() }; return }
+                let destination = displays[(sourceIndex + offset + displays.count) % displays.count].visible
+                target = Self.fillsDisplay(current, source) ? destination : Self.moveFrame(current, from: source, to: destination)
+            case .restore:
+                guard let restored = history.frames[element] else { DispatchQueue.main.async { NSSound.beep() }; return }
+                target = restored
+            case .toggleMaximize:
+                target = Self.fillsDisplay(current, source) ? history.frames[element] ?? source : source
+            }
+            if history.isActive, target != current {
+                if WSAX.setFrame(element, target) { history.remember(current, for: element) }
+                else { DispatchQueue.main.async { NSSound.beep() } }
+            }
+        }
+    }
+
+    private nonisolated static func overlap(_ display: CGRect, _ window: CGRect) -> CGFloat {
+        let rect = display.intersection(window)
+        return rect.isNull ? 0 : rect.width * rect.height
+    }
+
+    private nonisolated static func fillsDisplay(_ window: CGRect, _ visible: CGRect) -> Bool {
+        abs(visible.minX - window.minX) + abs(visible.minY - window.minY)
+            + abs(visible.width - window.width) + abs(visible.height - window.height) < 6
+    }
+
+    private nonisolated static func sourceIndex(of window: CGRect, among displays: [Display]) -> Int? {
+        displays.indices.max {
+            let first = displays[$0].frame
+            let second = displays[$1].frame
+            let firstArea = overlap(first, window)
+            let secondArea = overlap(second, window)
+            if firstArea != secondArea { return firstArea < secondArea }
+            return hypot(first.midX - window.midX, first.midY - window.midY) >
+                hypot(second.midX - window.midX, second.midY - window.midY)
+        }
+    }
+
+    private nonisolated static func moveFrame(_ frame: CGRect, from source: CGRect, to destination: CGRect) -> CGRect {
+        let width = min(frame.width, destination.width)
+        let height = min(frame.height, destination.height)
+        let xRatio = (frame.midX - source.minX) / source.width
+        let yRatio = (frame.midY - source.minY) / source.height
+        let x = min(max(destination.minX, destination.minX + xRatio * destination.width - width / 2), destination.maxX - width)
+        let y = min(max(destination.minY, destination.minY + yRatio * destination.height - height / 2), destination.maxY - height)
+        return CGRect(x: x, y: y, width: width, height: height)
     }
 
     func applyToFocused(_ layout: WindowSnapLayout) {
-        guard AXIsProcessTrusted() else { Permissions.request(.accessibility); return }
-        guard let w = WSAX.focusedWindow(), let f = WSAX.frame(w) else { NSSound.beep(); return }
-        let cocoa = WSAX.toCocoa(f)
-        let screen = NSScreen.screens.first { $0.frame.contains(CGPoint(x: cocoa.midX, y: cocoa.midY)) }
-            ?? NSScreen.screens.max { $0.frame.intersection(cocoa).width * $0.frame.intersection(cocoa).height < $1.frame.intersection(cocoa).width * $1.frame.intersection(cocoa).height }
-            ?? NSScreen.main
-        guard let screen else { return }
-        apply(layout, to: w, on: screen)
+        manageWindow(.layout(layout))
     }
 
     func restoreFocused() {
-        guard AXIsProcessTrusted(), let w = WSAX.focusedWindow(), let prev = previousFrames[CFHash(w)] else { NSSound.beep(); return }
-        if let cur = WSAX.frame(w) { previousFrames[CFHash(w)] = cur } // toggles between the two
-        WSAX.setFrame(w, prev)
+        manageWindow(.restore)
     }
+
+    private func moveFocused(_ move: WSDisplayMove) { manageWindow(.display(move.offset)) }
 
     // MARK: UI
 
     func quickActions() -> [QuickAction] {
-        WindowSnapLayout.allCases.filter { $0.isEnabled }.map { l in
-            QuickAction(id: "windowsnap.\(l.rawValue)", title: "Snap: \(l.title)", symbol: l.symbol,
+        let layouts = WindowSnapLayout.allCases.filter { $0.isEnabled }.map { l in
+            QuickAction(id: "windowsnap.\(l.rawValue)", title: l == .maximize ? "Maximize window" : "Snap: \(l.title)", symbol: l.symbol,
                         keywords: ["window", "snap", "tile", "layout"]) { [weak self] in
-                // Defer so the command UI can close and the previous app regains focus.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.applyToFocused(l) }
+                self?.applyToFocused(l)
             }
         }
+        let displays = WSDisplayMove.allCases.map { move in
+            QuickAction(id: "windowsnap.display.\(move.rawValue)", title: move.title, symbol: move.symbol,
+                        keywords: ["screen", "monitor"]) { [weak self] in self?.moveFocused(move) }
+        }
+        let restore = QuickAction(id: "windowsnap.restore", title: "Restore previous window frame", symbol: "arrow.uturn.backward") {
+            [weak self] in self?.restoreFocused()
+        }
+        return layouts + displays + [restore] + dockTools.quickActions()
     }
 
     func settingsView() -> AnyView { AnyView(WindowSnapSettings(module: self)) }
@@ -512,7 +654,10 @@ private struct WSLayoutRow: View {
             Toggle(isOn: $enabled) {
                 Label(layout.title, systemImage: layout.symbol)
             }
-            .onChange(of: enabled) { _, v in UserDefaults.standard.set(v, forKey: layout.enabledKey) }
+            .onChange(of: enabled) { _, v in
+                UserDefaults.standard.set(v, forKey: layout.enabledKey)
+                module.reloadHotkeys()
+            }
             Spacer()
             ShortcutRecorder(key: layout.shortcutKey, defaultShortcut: layout.defaultShortcut) { _ in module.reloadHotkeys() }
         }
@@ -540,12 +685,33 @@ private struct WindowSnapSettings: View {
             Section("Layouts & shortcuts") {
                 ForEach(WindowSnapLayout.allCases) { l in WSLayoutRow(layout: l, module: module) }
                 HStack {
-                    Label("Restore previous size", systemImage: "arrow.uturn.backward")
+                    Label("Restore previous window frame", systemImage: "arrow.uturn.backward")
                     Spacer()
                     ShortcutRecorder(key: wsRestoreShortcutKey, defaultShortcut: wsRestoreDefault) { _ in module.reloadHotkeys() }
                 }
             }
+            Section("Displays") {
+                ForEach(WSDisplayMove.allCases) { move in
+                    HStack {
+                        Label(move.title, systemImage: move.symbol)
+                        Spacer()
+                        ShortcutRecorder(key: move.shortcutKey, defaultShortcut: nil) { _ in module.reloadHotkeys() }
+                    }
+                }
+            }
+            Section("Maximize") { WSGreenButtonSettings(control: module.greenButton) }
+            DockToolsSettings(tools: module.dockTools)
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct WSGreenButtonSettings: View {
+    @ObservedObject var control: WindowSnapGreenButton
+
+    var body: some View {
+        Toggle("Maximize using the green window button", isOn: $control.enabled)
+        Text("A normal click fills the usable display without entering full screen. Hover and modifier clicks keep macOS behavior.")
+            .foregroundStyle(.secondary)
     }
 }

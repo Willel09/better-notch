@@ -26,6 +26,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
     private var disconnectObservers: [String: IOBluetoothUserNotification] = [:]
     private var scanID: UUID?
     private var scanWork: DispatchWorkItem?
+    private var nextPeriodicScan = -Double.infinity
     private var refreshRequested = false
     private var eventRefresh: Task<Void, Never>?
     private var pendingConnections: [String: (name: String, expires: Date)] = [:]
@@ -37,8 +38,12 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
     func start() {
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in
+                guard let self, ProcessInfo.processInfo.systemUptime >= self.nextPeriodicScan else { return }
+                self.refresh()
+            }
         }
+        timer?.tolerance = 6
         connectObserver = IOBluetoothDevice.register(forConnectNotifications: self,
                                                      selector: #selector(connected(_:device:)))
         for device in IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? [] where device.isConnected() {
@@ -64,6 +69,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
         scanID = nil
         scanWork?.cancel()
         scanWork = nil
+        nextPeriodicScan = -Double.infinity
         refreshRequested = false
         pendingConnections.removeAll()
         lowDevices.removeAll()
@@ -137,6 +143,8 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
                     self.refresh()
                 } else if let result {
                     self.update(result)
+                    // Devices missing from Bluetooth notifications still get discovered by the fallback.
+                    self.nextPeriodicScan = self.devices.isEmpty ? ProcessInfo.processInfo.systemUptime + 110 : -.infinity
                 }
             }
         }
@@ -147,7 +155,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
     private func update(_ readings: [DeviceBatteryReading]) {
         let oldDevices = Dictionary(uniqueKeysWithValues: devices.map { ($0.id, $0) })
         let charged = readings.filter { !$0.levels.isEmpty }
-        devices = charged
+        if devices != charged { devices = charged }
         pendingConnections = pendingConnections.filter { $0.value.expires > Date() }
 
         for reading in readings {
@@ -174,7 +182,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
                 banners.append((reading, primary, false))
             }
         }
-        hasScanned = true
+        if !hasScanned { hasScanned = true }
         displayBanners()
     }
 

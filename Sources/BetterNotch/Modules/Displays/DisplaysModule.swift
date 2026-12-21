@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Darwin
 import SwiftUI
 
@@ -85,6 +86,16 @@ final class DisplaysModule: NotchModule, ObservableObject {
         }
     }
     @AppStorage(prefKey("displays", "displayNames")) private var namesData = Data()
+    @AppStorage(prefKey("displays", "brightnessStep")) fileprivate var brightnessStep = 0.0625
+    @AppStorage(prefKey("displays", "dimPastMinimum")) fileprivate var dimPastMinimum = true
+    @AppStorage(prefKey("displays", "restoreDimming")) fileprivate var restoreDimming = false {
+        didSet { if !restoreDimming { savedDimming = Data() } else { persistDimming() } }
+    }
+    @AppStorage(prefKey("displays", "savedDimming")) private var savedDimming = Data()
+    @Published fileprivate private(set) var shortcutUnavailable: Set<String> = []
+    private var hotKeys: [String: HotKey] = [:]
+    fileprivate static let upKey = prefKey("displays", "shortcut.brightnessUp")
+    fileprivate static let downKey = prefKey("displays", "shortcut.brightnessDown")
 
     @Published fileprivate private(set) var screens: [DisplaysScreen] = []
     @Published fileprivate private(set) var brightness: Double?
@@ -118,9 +129,14 @@ final class DisplaysModule: NotchModule, ObservableObject {
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
         updateScreens()
+        registerShortcut(Self.upKey, direction: 1)
+        registerShortcut(Self.downKey, direction: -1)
+        restoreSavedDimming()
     }
 
     func stop() {
+        hotKeys.removeAll()
+        shortcutUnavailable = []
         timer?.invalidate()
         timer = nil
         if let observer { NotificationCenter.default.removeObserver(observer) }
@@ -132,6 +148,52 @@ final class DisplaysModule: NotchModule, ObservableObject {
         resetDimming()
         screens = []
         LiveActivityCenter.shared.remove(id)
+    }
+
+    fileprivate func registerShortcut(_ key: String, direction: Double, shortcut: Shortcut?? = nil) {
+        hotKeys[key] = nil
+        shortcutUnavailable.remove(key)
+        guard timer != nil, let shortcut = (shortcut ?? Shortcut.load(key, default: nil)) else { return }
+        let hotKey = HotKey(keyCode: shortcut.keyCode, modifiers: shortcut.flags) { [weak self] in
+            self?.stepBrightness(direction)
+        }
+        hotKeys[key] = hotKey
+        if hotKey == nil { shortcutUnavailable.insert(key) }
+    }
+
+    /// Steps the display under the pointer: hardware brightness on the built-in panel
+    /// (continuing into software dimming at the minimum), software brightness elsewhere.
+    private func stepBrightness(_ direction: Double) {
+        let location = NSEvent.mouseLocation
+        let target = NSScreen.screens.first { NSMouseInRect(location, $0.frame, false) }.flatMap(DisplaysScreen.init)
+            ?? builtIn ?? screens.first
+        guard let screen = target else { return }
+        let step = min(max(brightnessStep, 0.01), 0.25)
+        if screen.builtIn {
+            let dimmed = dimLevel(for: screen.id)
+            if direction > 0, dimmed > 0 {
+                dim(screen, to: dimmed - step)
+            } else if let current = brightness {
+                if direction < 0, current <= 0.001, dimPastMinimum {
+                    dim(screen, to: dimmed + step)
+                } else {
+                    setBrightness(current + direction * step, for: screen)
+                }
+            }
+        } else {
+            dim(screen, to: dimLevel(for: screen.id) - direction * step)
+        }
+    }
+
+    private func persistDimming() {
+        guard restoreDimming else { return }
+        let map = Dictionary(uniqueKeysWithValues: screens.map { ($0.nameKey, dimLevel(for: $0.id)) }.filter { $0.1 > 0 })
+        savedDimming = (try? JSONEncoder().encode(map)) ?? Data()
+    }
+
+    private func restoreSavedDimming() {
+        guard restoreDimming, let map = try? JSONDecoder().decode([String: Double].self, from: savedDimming) else { return }
+        for screen in screens { if let level = map[screen.nameKey], level > 0 { dim(screen, to: level) } }
     }
 
     fileprivate func dimLevel(for id: CGDirectDisplayID) -> Double { dimLevels[id, default: 0] }
@@ -166,6 +228,7 @@ final class DisplaysModule: NotchModule, ObservableObject {
         let level = min(max(requestedLevel, 0), dimLimit)
         if level == 0 {
             removeOverlay(screen.id)
+            persistDimming()
             return
         }
         let overlay = overlays[screen.id] ?? makeOverlay(frame: screen.frame)
@@ -174,6 +237,7 @@ final class DisplaysModule: NotchModule, ObservableObject {
         overlay.alphaValue = level
         if !overlay.isVisible { overlay.orderFrontRegardless() }
         dimLevels[screen.id] = level
+        persistDimming()
     }
 
     private func updateScreens() {
@@ -357,6 +421,24 @@ private struct DisplaysSettings: View {
         Form {
             Section("Brightness") {
                 Toggle("Show brightness HUD", isOn: $module.showHUD)
+                Toggle("Remember software dimming between launches", isOn: $module.restoreDimming)
+                Toggle("Keep dimming past the minimum brightness (built-in display)", isOn: $module.dimPastMinimum)
+                LabeledContent("Shortcut step") {
+                    Slider(value: $module.brightnessStep, in: 0.01...0.25, step: 0.01)
+                        .accessibilityLabel("Brightness shortcut step")
+                    Text(module.brightnessStep.formatted(.percent.precision(.fractionLength(0)))).monospacedDigit()
+                }
+                LabeledContent("Brightness up") {
+                    ShortcutRecorder(key: DisplaysModule.upKey) { module.registerShortcut(DisplaysModule.upKey, direction: 1, shortcut: .some($0)) }
+                }
+                LabeledContent("Brightness down") {
+                    ShortcutRecorder(key: DisplaysModule.downKey) { module.registerShortcut(DisplaysModule.downKey, direction: -1, shortcut: .some($0)) }
+                }
+                if !module.shortcutUnavailable.isEmpty {
+                    Text("A shortcut couldn’t be registered. Try another combination.").foregroundStyle(.secondary)
+                }
+                Text("Shortcuts act on the display under the pointer. External monitors use software dimming only (no DDC without private APIs).")
+                    .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("Maximum software dimming") {
                     Slider(value: $module.maxDim, in: 0...0.85)
                         .accessibilityLabel("Maximum software dimming")

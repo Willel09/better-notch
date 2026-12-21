@@ -58,11 +58,22 @@ final class SystemSampler: @unchecked Sendable {
     private var previousCPU: [UInt32]?
     private var previousInterfaces: [String: InterfaceCounters]?
     private var previousNetworkTime: TimeInterval?
+    private var processSampleTime = -Double.infinity
+    private var processes: [SystemSample.ProcessUsage] = []
+    private var batteryDetailsTime = -Double.infinity
+    private var cycles: Int?
+    private var health: Double?
+    private(set) var physicalNetworkBaseline: (UInt64, UInt64)?
 
-    func sample() -> SystemSample {
+    func sample(showProcesses: Bool) -> SystemSample {
         let now = ProcessInfo.processInfo.systemUptime
+        if showProcesses && now - processSampleTime >= 3 {
+            processSampleTime = now
+            processes = topProcesses()
+        }
         return SystemSample(time: now, cpu: cpuUsage(), memory: memoryUsage(), disk: diskUsage(),
-                            network: networkUsage(at: now), battery: batteryStatus(), processes: topProcesses())
+                            network: networkUsage(at: now), battery: batteryStatus(at: now),
+                            processes: showProcesses ? processes : [])
     }
 
     private func cpuUsage() -> Double? {
@@ -150,17 +161,26 @@ final class SystemSampler: @unchecked Sendable {
         }
         defer { freeifaddrs(first) }
         var interfaces: [String: InterfaceCounters] = [:]
+        let needBaseline = physicalNetworkBaseline == nil
+        var physicalReceived: UInt64 = 0
+        var physicalSent: UInt64 = 0
         var entry: UnsafeMutablePointer<ifaddrs>? = first
         while let current = entry?.pointee {
             entry = current.ifa_next
             guard current.ifa_addr?.pointee.sa_family == UInt8(AF_LINK),
-                  current.ifa_flags & UInt32(IFF_UP) != 0,
-                  current.ifa_flags & UInt32(IFF_LOOPBACK | IFF_POINTOPOINT) == 0,
+                  current.ifa_flags & UInt32(IFF_LOOPBACK) == 0,
                   let data = current.ifa_data?.assumingMemoryBound(to: if_data.self).pointee else { continue }
+            let isUp = current.ifa_flags & UInt32(IFF_UP) != 0 && current.ifa_flags & UInt32(IFF_POINTOPOINT) == 0
+            guard isUp || needBaseline else { continue }
             let name = String(cString: current.ifa_name)
-            guard !name.hasPrefix("bridge") else { continue } // Member interfaces already count these bytes.
+            if needBaseline && (name.hasPrefix("en") || name.hasPrefix("pdp_ip")) {
+                physicalReceived += UInt64(data.ifi_ibytes)
+                physicalSent += UInt64(data.ifi_obytes)
+            }
+            guard isUp, !name.hasPrefix("bridge") else { continue } // Member interfaces already count these bytes.
             interfaces[name] = .init(received: data.ifi_ibytes, sent: data.ifi_obytes)
         }
+        if needBaseline { physicalNetworkBaseline = (physicalReceived, physicalSent) }
         previousInterfaces = interfaces
         guard let previous, let previousTime, time > previousTime else { return nil }
         var received: UInt64 = 0
@@ -179,7 +199,7 @@ final class SystemSampler: @unchecked Sendable {
         return previous > UInt32.max / 2 && current < UInt32.max / 2 ? current &- previous : 0
     }
 
-    private func batteryStatus() -> SystemSample.Battery? {
+    private func batteryStatus(at now: TimeInterval) -> SystemSample.Battery? {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
         for source in sources {
@@ -194,16 +214,20 @@ final class SystemSampler: @unchecked Sendable {
             let status = charging ? "Charging" : onAC ? (fraction >= 1 ? "Charged" : "Plugged in") : "On battery"
             let estimate = values[charging ? kIOPSTimeToFullChargeKey : kIOPSTimeToEmptyKey] as? Int
             let minutes = (charging || !onAC) ? estimate.flatMap { $0 > 0 && $0 < 65_535 ? $0 : nil } : nil
-            let registry = smartBatteryProperties()
-            let design = registry["DesignCapacity"] as? Int
-            let full = registry["NominalChargeCapacity"] as? Int ?? registry["AppleRawMaxCapacity"] as? Int
-            let health: Double? = if let design, let full, design > 0, full > 0 {
-                min(1, Double(full) / Double(design))
-            } else {
-                nil
+            if now - batteryDetailsTime >= 60 {
+                batteryDetailsTime = now
+                let registry = smartBatteryProperties()
+                let design = registry["DesignCapacity"] as? Int
+                let full = registry["NominalChargeCapacity"] as? Int ?? registry["AppleRawMaxCapacity"] as? Int
+                cycles = registry["CycleCount"] as? Int
+                health = if let design, let full, design > 0, full > 0 {
+                    min(1, Double(full) / Double(design))
+                } else {
+                    nil
+                }
             }
             return .init(fraction: fraction, status: status, minutes: minutes,
-                         cycles: registry["CycleCount"] as? Int, health: health, onAC: onAC, charging: charging)
+                         cycles: cycles, health: health, onAC: onAC, charging: charging)
         }
         return nil
     }

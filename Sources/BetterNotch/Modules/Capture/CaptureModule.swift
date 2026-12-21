@@ -5,6 +5,7 @@ import Vision
 
 private enum CaptureAction: String, CaseIterable, Identifiable {
     case color, text, qr, screenshot
+    case record, annotate, pin, file, pinClipboard, annotateClipboard, library
 
     var id: String { rawValue }
     var title: String {
@@ -13,6 +14,13 @@ private enum CaptureAction: String, CaseIterable, Identifiable {
         case .text: "Text from Screen"
         case .qr: "Read QR Code"
         case .screenshot: "Screenshot Area"
+        case .record: "Record Screen"
+        case .annotate: "Screenshot & Annotate"
+        case .pin: "Pin Screen Area"
+        case .file: "Screenshot to File"
+        case .pinClipboard: "Pin Clipboard Image"
+        case .annotateClipboard: "Annotate Clipboard Image"
+        case .library: "Media Tools"
         }
     }
 
@@ -22,16 +30,36 @@ private enum CaptureAction: String, CaseIterable, Identifiable {
         case .text: "text.viewfinder"
         case .qr: "qrcode.viewfinder"
         case .screenshot: "camera.viewfinder"
+        case .record: "record.circle"
+        case .annotate: "pencil.and.scribble"
+        case .pin: "pin"
+        case .file: "photo.badge.arrow.down"
+        case .pinClipboard: "pin.square"
+        case .annotateClipboard: "square.and.pencil"
+        case .library: "film.stack"
+        }
+    }
+
+    /// Needs the system screen picker / Screen Recording permission.
+    var needsScreen: Bool {
+        switch self {
+        case .text, .qr, .screenshot, .annotate, .pin, .file, .record: true
+        default: false
         }
     }
 
     var shortcutKey: String { prefKey("capture", "\(rawValue)Shortcut") }
-    var defaultShortcut: Shortcut {
-        let code = switch self {
-        case .color: kVK_ANSI_1
-        case .text: kVK_ANSI_2
-        case .qr: kVK_ANSI_3
-        case .screenshot: kVK_ANSI_4
+    var defaultShortcut: Shortcut? {
+        let code: Int
+        switch self {
+        case .color: code = kVK_ANSI_1
+        case .text: code = kVK_ANSI_2
+        case .qr: code = kVK_ANSI_3
+        case .screenshot: code = kVK_ANSI_4
+        case .record: code = kVK_ANSI_5
+        case .annotate: code = kVK_ANSI_6
+        case .pin: code = kVK_ANSI_7
+        default: return nil
         }
         let flags: NSEvent.ModifierFlags = [.control, .shift]
         return Shortcut(keyCode: UInt32(code), modifiers: flags.rawValue)
@@ -74,13 +102,21 @@ final class CaptureModule: NotchModule, ObservableObject {
     let title = "Capture"
     let symbol = "viewfinder"
     let category = ModuleCategory.utilities
-    let summary = "Pick colors, copy text from the screen, read QR codes and capture screenshots."
+    let summary = "Screenshots with annotation and pinning, screen recording, OCR, QR, color picker, plus image and video tools."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 120
+    let preferredHeight: CGFloat = 176
     let permissions: [PermissionKind] = [.screenRecording]
 
     @AppStorage(prefKey("capture", "colorFormat")) fileprivate var format: CaptureColorFormat = .hex
     @AppStorage(prefKey("capture", "colorHistory")) private var savedColors = ""
+    @AppStorage(prefKey("capture", "saveScreenshots")) fileprivate var saveScreenshots = false
+    @AppStorage(prefKey("capture", "recordTarget")) fileprivate var recordTarget: CaptureRecordTarget = .fullScreen
+    @AppStorage(prefKey("capture", "recordMic")) fileprivate var recordMic = false
+    @AppStorage(prefKey("capture", "recordSystemAudio")) fileprivate var recordSystemAudio = false
+    @AppStorage(prefKey("capture", "recordClicks")) fileprivate var recordClicks = true
+    @AppStorage(prefKey("capture", "recordDelay")) fileprivate var recordDelay = 3
+    @AppStorage(prefKey("capture", "folder")) fileprivate var folder = ""
+    @AppStorage(prefKey("capture", "openAfterRecord")) fileprivate var openAfterRecord = true
     @Published fileprivate private(set) var colors: [String] = []
     @Published fileprivate private(set) var status = "Choose a capture tool."
     @Published fileprivate private(set) var qrURL: URL?
@@ -113,18 +149,37 @@ final class CaptureModule: NotchModule, ObservableObject {
         busy = worker != nil || sampler != nil
         qrURL = nil
         status = "Choose a capture tool."
+        CaptureRecorder.shared.shutdown()
+        CapturePinManager.closeAll()
+        CaptureEditorWindow.closeAll()
+        MediaToolsHub.close()
         LiveActivityCenter.shared.remove(id)
     }
 
     func notchView() -> AnyView { AnyView(CaptureNotchView(module: self)) }
     func settingsView() -> AnyView? { AnyView(CaptureSettingsView(module: self)) }
 
+    func widgetView() -> AnyView? { AnyView(CaptureWidgetView(module: self)) }
+
     func quickActions() -> [QuickAction] {
-        CaptureAction.allCases.map { action in
-            QuickAction(id: "\(id).\(action.rawValue)", title: action.title, symbol: action.symbol) { [weak self] in
+        var list = CaptureAction.allCases.map { action in
+            QuickAction(id: "\(id).\(action.rawValue)", title: action.title, symbol: action.symbol,
+                        keywords: ["capture", "screenshot", "record", "pin", "annotate"]) { [weak self] in
                 self?.run(action)
             }
         }
+        list.append(QuickAction(id: "\(id).closePins", title: "Close All Pins", symbol: "pin.slash", keywords: ["unpin"]) {
+            CapturePinManager.closeAll()
+        })
+        list.append(QuickAction(id: "\(id).batchImages", title: "Convert / Watermark Images", symbol: "photo.stack",
+                                keywords: ["batch", "resize", "heic", "jpeg", "png", "pdf"]) {
+            MediaToolsHub.open(tab: .images)
+        })
+        list.append(QuickAction(id: "\(id).video", title: "Trim / Compress Video, Make GIF", symbol: "film",
+                                keywords: ["trim", "compress", "gif", "mp4"]) {
+            MediaToolsHub.open(tab: .video)
+        })
+        return list
     }
 
     fileprivate func register(_ action: CaptureAction) {
@@ -138,9 +193,27 @@ final class CaptureModule: NotchModule, ObservableObject {
     }
 
     fileprivate func run(_ action: CaptureAction) {
-        guard active, !busy else { return }
+        guard active else { return }
+        // No-screen actions run right away.
+        switch action {
+        case .library:
+            MediaToolsHub.open(tab: .library)
+            return
+        case .pinClipboard:
+            if !CapturePinManager.pinClipboard() { feedback("No image", detail: "The clipboard has no image.", symbol: action.symbol) }
+            return
+        case .annotateClipboard:
+            if let image = CaptureStore.clipboardImage() { CaptureEditorWindow.open(image: image) }
+            else { feedback("No image", detail: "The clipboard has no image.", symbol: action.symbol) }
+            return
+        case .record:
+            toggleRecording()
+            return
+        default: break
+        }
+        guard !busy else { return }
         qrURL = nil
-        if action != .color, !Permissions.isGranted(.screenRecording) {
+        if action.needsScreen, !Permissions.isGranted(.screenRecording) {
             feedback("Access needed", detail: "Grant Screen Recording access, then try again.", symbol: "lock.shield")
             Permissions.request(.screenRecording)
             return
@@ -159,6 +232,30 @@ final class CaptureModule: NotchModule, ObservableObject {
             self.pending = nil
             if action == .color { self.pickColor(token: token) }
             else { self.captureScreen(action, token: token) }
+        }
+    }
+
+    // MARK: Recording
+
+    fileprivate func toggleRecording() {
+        let recorder = CaptureRecorder.shared
+        if recorder.busy { recorder.stop(); return }
+        guard Permissions.isGranted(.screenRecording) else {
+            feedback("Access needed", detail: "Grant Screen Recording access, then try again.", symbol: "lock.shield")
+            Permissions.request(.screenRecording)
+            return
+        }
+        status = "Recording starts…"
+        recorder.start(target: recordTarget, microphone: recordMic, systemAudio: recordSystemAudio,
+                       showClicks: recordClicks, delay: recordTarget == .area ? 0 : max(0, recordDelay)) { [weak self] url, message in
+            guard let self else { return }
+            if let url {
+                self.feedback("Recording saved", detail: "Saved \(url.lastPathComponent)", symbol: "record.circle")
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+                if self.openAfterRecord { MediaToolsHub.open(tab: .video, video: url) }
+            } else {
+                self.feedback("Recording", detail: message ?? "Recording ended.", symbol: "record.circle")
+            }
         }
     }
 
@@ -194,7 +291,9 @@ final class CaptureModule: NotchModule, ObservableObject {
         let pasteboardCount = NSPasteboard.general.changeCount
         let command = CaptureCommand()
         self.command = command
-        let worker = Task.detached(priority: .userInitiated) { command.capture(action) }
+        let saveFolder = CaptureStore.screenshotFolder
+        let toFile = saveScreenshots
+        let worker = Task.detached(priority: .userInitiated) { command.capture(action, saveFolder: saveFolder, saveToFile: toFile) }
         self.worker = worker
         Task { [weak self] in
             let result = await worker.value
@@ -211,6 +310,25 @@ final class CaptureModule: NotchModule, ObservableObject {
                     self.feedback("Copied image", detail: "Screenshot copied to the clipboard.", symbol: action.symbol)
                 } else {
                     self.status = "No screenshot copied."
+                }
+            case .file(let url):
+                switch action {
+                case .annotate:
+                    self.status = "Annotating \(url.lastPathComponent)"
+                    CaptureEditorWindow.open(url: url)
+                case .file:
+                    self.feedback("Saved", detail: "Saved \(url.lastPathComponent)", symbol: action.symbol)
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                default:
+                    if let image = NSImage(contentsOf: url) { CaptureStore.copyImageToPasteboard(image) }
+                    self.feedback("Saved & copied", detail: "Saved \(url.lastPathComponent) and copied it.", symbol: action.symbol)
+                }
+            case .imageData(let data):
+                if let image = NSImage(data: data) {
+                    CapturePinManager.pin(image: image)
+                    self.feedback("Pinned", detail: "Pinned. Drag to move, scroll to resize, right-click for more.", symbol: action.symbol)
+                } else {
+                    self.status = "Could not read the capture."
                 }
             case .text(let value):
                 self.copy(value)
@@ -235,7 +353,7 @@ final class CaptureModule: NotchModule, ObservableObject {
         NSPasteboard.general.setString(value, forType: .string)
     }
 
-    private func feedback(_ label: String, detail: String, symbol: String) {
+    fileprivate func feedback(_ label: String, detail: String, symbol: String) {
         status = detail
         LiveActivityCenter.shared.flash(LiveActivity(
             id: id,
@@ -243,10 +361,16 @@ final class CaptureModule: NotchModule, ObservableObject {
             trailing: AnyView(Text(label).font(.system(size: 10, weight: .semibold)).lineLimit(1))
         ))
     }
+
+    fileprivate func chooseFolder() {
+        let p = NSOpenPanel()
+        p.canChooseFiles = false; p.canChooseDirectories = true; p.canCreateDirectories = true
+        if p.runModal() == .OK, let url = p.url { folder = url.path }
+    }
 }
 
 private enum CaptureResult: Sendable {
-    case canceled, screenshot, text(String), message(String, String)
+    case canceled, screenshot, text(String), message(String, String), file(URL), imageData(Data)
 }
 
 private final class CaptureCommand: @unchecked Sendable {
@@ -261,9 +385,36 @@ private final class CaptureCommand: @unchecked Sendable {
         }
     }
 
-    func capture(_ action: CaptureAction) -> CaptureResult {
-        if action == .screenshot {
+    func capture(_ action: CaptureAction, saveFolder: URL, saveToFile: Bool) -> CaptureResult {
+        switch action {
+        case .screenshot where !saveToFile:
             return run(["-i", "-c"]) ?? .screenshot
+        case .screenshot, .file, .annotate:
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                defer { try? FileManager.default.removeItem(at: directory) }
+                let image = directory.appendingPathComponent("capture.png")
+                if let failure = run(["-i", "-x", image.path]) { return failure }
+                guard !Task.isCancelled, FileManager.default.fileExists(atPath: image.path) else { return .canceled }
+                let url = CaptureStore.newURL(prefix: "Screenshot", ext: "png", in: saveFolder)
+                try FileManager.default.copyItem(at: image, to: url)
+                return .file(url)
+            } catch { return .message("Capture failed", error.localizedDescription) }
+        case .pin:
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("BetterNotch-\(UUID().uuidString)")
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                defer { try? FileManager.default.removeItem(at: directory) }
+                let image = directory.appendingPathComponent("pin.png")
+                if let failure = run(["-i", "-x", image.path]) { return failure }
+                guard !Task.isCancelled, let data = try? Data(contentsOf: image) else { return .canceled }
+                return .imageData(data)
+            } catch {
+                return .message("Capture failed", error.localizedDescription)
+            }
+        default:
+            break
         }
 
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("BetterNotch-\(UUID().uuidString)")
@@ -325,21 +476,52 @@ private final class CaptureCommand: @unchecked Sendable {
     }
 }
 
+// MARK: - Views
+
 private struct CaptureNotchView: View {
     @ObservedObject var module: CaptureModule
+    @ObservedObject private var recorder = CaptureRecorder.shared
 
     var body: some View {
         NotchCard {
-            VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    ForEach(CaptureAction.allCases) { action in
+                    ForEach([CaptureAction.color, .text, .qr, .screenshot]) { action in
                         Button { module.run(action) } label: {
                             Label(action.title, systemImage: action.symbol)
-                                .frame(maxWidth: .infinity, minHeight: 25)
+                                .frame(maxWidth: .infinity, minHeight: 22)
                         }
                         .buttonStyle(.bordered)
                         .disabled(module.busy)
                     }
+                }
+                HStack(spacing: 8) {
+                    Button { module.toggleRecording() } label: {
+                        Label(recorder.isRecording ? "Stop \(CaptureRecorder.format(recorder.elapsed))"
+                              : recorder.countdown > 0 ? "Cancel (\(recorder.countdown))" : recorder.busy ? "Cancel" : "Record Screen",
+                              systemImage: recorder.busy ? "stop.circle.fill" : "record.circle")
+                            .foregroundStyle(recorder.busy ? .red : .white)
+                            .frame(maxWidth: .infinity, minHeight: 22)
+                    }
+                    .buttonStyle(.bordered)
+                    Button { module.run(.annotate) } label: {
+                        Label("Annotate", systemImage: CaptureAction.annotate.symbol).frame(maxWidth: .infinity, minHeight: 22)
+                    }
+                    .buttonStyle(.bordered).disabled(module.busy)
+                    Menu {
+                        Button("Pin Screen Area") { module.run(.pin) }
+                        Button("Pin Clipboard Image") { module.run(.pinClipboard) }
+                        Button("Annotate Clipboard Image") { module.run(.annotateClipboard) }
+                        Button("Screenshot to File") { module.run(.file) }
+                        if CapturePinManager.count > 0 { Button("Close All Pins") { CapturePinManager.closeAll() } }
+                    } label: {
+                        Label("Pin & More", systemImage: "pin").frame(maxWidth: .infinity, minHeight: 22)
+                    }
+                    .menuStyle(.button).buttonStyle(.bordered)
+                    Button { module.run(.library) } label: {
+                        Label("Media Tools", systemImage: CaptureAction.library.symbol).frame(maxWidth: .infinity, minHeight: 22)
+                    }
+                    .buttonStyle(.bordered)
                 }
                 HStack(spacing: 6) {
                     Text("Recent colors").foregroundStyle(Theme.secondary)
@@ -373,13 +555,58 @@ private struct CaptureNotchView: View {
     }
 }
 
+private struct CaptureWidgetView: View {
+    @ObservedObject var module: CaptureModule
+    @ObservedObject private var recorder = CaptureRecorder.shared
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                NotchIconButton(symbol: "camera.viewfinder", size: 30, help: "Screenshot area") { module.run(.screenshot) }
+                NotchIconButton(symbol: "pencil.and.scribble", size: 30, help: "Screenshot & annotate") { module.run(.annotate) }
+            }
+            HStack(spacing: 6) {
+                NotchIconButton(symbol: recorder.busy ? "stop.circle.fill" : "record.circle", size: 30,
+                                help: recorder.busy ? "Stop recording" : "Record screen", tint: recorder.busy ? .red : .white) { module.toggleRecording() }
+                NotchIconButton(symbol: "pin", size: 30, help: "Pin screen area") { module.run(.pin) }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 private struct CaptureSettingsView: View {
     @ObservedObject var module: CaptureModule
 
     var body: some View {
         Form {
-            Picker("Copy colors as", selection: $module.format) {
-                ForEach(CaptureColorFormat.allCases) { format in Text(format.rawValue).tag(format) }
+            Section("Screenshots") {
+                Picker("Copy colors as", selection: $module.format) {
+                    ForEach(CaptureColorFormat.allCases) { format in Text(format.rawValue).tag(format) }
+                }
+                Toggle("Also save “Screenshot Area” to a file", isOn: $module.saveScreenshots)
+                LabeledContent("Save folder") {
+                    HStack {
+                        Text(module.folder.isEmpty ? "Pictures/Better Notch" : (module.folder as NSString).abbreviatingWithTildeInPath)
+                            .foregroundStyle(.secondary).lineLimit(1)
+                        Button("Choose…") { module.chooseFolder() }
+                        if !module.folder.isEmpty { Button("Reset") { module.folder = "" } }
+                    }
+                }
+                Text("Annotating, “to File” and pinning never modify the original capture; edits are saved as new files.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Screen recording") {
+                Picker("Records", selection: $module.recordTarget) {
+                    ForEach(CaptureRecordTarget.allCases) { Text($0.rawValue).tag($0) }
+                }
+                Toggle("Show mouse clicks", isOn: $module.recordClicks)
+                Toggle("Record microphone", isOn: $module.recordMic)
+                Toggle("Record system audio", isOn: $module.recordSystemAudio)
+                Stepper("Countdown (full screen): \(module.recordDelay) s", value: $module.recordDelay, in: 0...10)
+                Toggle("Open in Media Tools when finished", isOn: $module.openAfterRecord)
+                Text("Uses the macOS screen recorder. Recordings are saved to Movies/Better Notch. Press the record shortcut again, or the notch button, to stop.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Global shortcuts") {
                 ForEach(CaptureAction.allCases) { action in

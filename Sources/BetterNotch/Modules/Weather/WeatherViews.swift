@@ -22,9 +22,11 @@ struct WeatherTabView: View {
             if let s = module.snapshot {
                 content(s)
             } else if let err = module.errorText {
-                VStack(spacing: 8) {
+                VStack(spacing: 6) {
                     Image(systemName: "cloud.slash.fill").font(.system(size: 22)).foregroundStyle(Theme.accent)
-                    Text(err).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                    Text("Weather unavailable").font(.system(size: 12, weight: .semibold))
+                    Text(err).font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                        .multilineTextAlignment(.center).lineLimit(2).frame(maxWidth: 320)
                     Button("Try again") { module.refresh() }.buttonStyle(.borderedProminent).controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -39,48 +41,76 @@ struct WeatherTabView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    @AppStorage(prefKey("weather", "compact")) private var compact = false
+    @AppStorage(prefKey("weather", "fillNotch")) private var fillNotch = false
+    @AppStorage(prefKey("weather", "animateSky")) private var animateSky = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private func content(_ s: WeatherSnapshot) -> some View {
         let cond = WeatherCondition(code: s.now.code)
-        let palette = cond.palette(isDay: s.now.isDay)
         let today = s.days.first
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 14) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text(s.place).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary).lineLimit(1)
-                        if let note = module.note {
-                            Image(systemName: "location.slash").font(.system(size: 9)).foregroundStyle(Theme.tertiary).help(note)
-                        }
-                    }
-                    HStack(spacing: 8) {
-                        Image(systemName: cond.symbol(isDay: s.now.isDay))
-                            .font(.system(size: 30))
-                            .symbolRenderingMode(.multicolor)
-                        Text(WeatherFormat.temp(s.now.temperature, fahrenheit: fahrenheit))
-                            .font(.system(size: 40, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                    }
-                    Text(WeatherCondition.text(for: s.now.code))
-                        .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(1)
-                    Text(hiLoFeels(today, s.now.feelsLike))
-                        .font(.system(size: 10)).foregroundStyle(Theme.tertiary).lineLimit(1)
+        let sky = WeatherSky(condition: cond, isDay: s.now.isDay, sunProgress: s.now.sunProgress, animate: animateSky && !reduceMotion)
+        return Group {
+            if compact {
+                HStack(alignment: .center, spacing: 12) {
+                    current(s, cond, today, big: false)
+                        .frame(width: 176, alignment: .leading)
+                    hourlyStrip(s, perHour: 40, max: 8)
                 }
-                .frame(width: 200, alignment: .leading)
-
-                chips(s)
-                    .frame(maxWidth: .infinity)
+            } else {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(alignment: .top, spacing: 14) {
+                        current(s, cond, today, big: true)
+                            .frame(width: 190, alignment: .leading)
+                        chips(s).frame(maxWidth: .infinity)
+                    }
+                    hourlyStrip(s, perHour: 38, max: 12)
+                    dailyStrip(s)
+                }
             }
-
-            hourlyStrip(s)
-            dailyStrip(s)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(
-            WeatherBackdrop(top: palette.0, bottom: palette.1)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
-        )
+        .background {
+            if fillNotch {
+                sky.padding(.horizontal, -14).padding(.bottom, -14)
+            } else {
+                sky.clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+            }
+        }
+        .onChange(of: compact) { ModuleRegistry.shared.objectWillChange.send() }
+        .contextMenu {
+            Toggle("Compact height", isOn: $compact)
+            Toggle("Fill the whole notch", isOn: $fillNotch)
+            Toggle("Animated sky", isOn: $animateSky)
+            Button("Refresh") { module.refresh() }
+        }
+    }
+
+    private func current(_ s: WeatherSnapshot, _ cond: WeatherCondition, _ today: WeatherSnapshot.Day?, big: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Text(s.place).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
+                    .lineLimit(1).truncationMode(.tail).help(s.place)
+                if let note = module.note {
+                    Image(systemName: "location.slash").font(.system(size: 9)).foregroundStyle(Theme.tertiary).help(note)
+                }
+            }
+            HStack(spacing: 8) {
+                Image(systemName: cond.symbol(isDay: s.now.isDay))
+                    .font(.system(size: big ? 30 : 24))
+                    .symbolRenderingMode(.multicolor)
+                Text(WeatherFormat.temp(s.now.temperature, fahrenheit: fahrenheit))
+                    .font(.system(size: big ? 40 : 32, weight: .semibold, design: .rounded))
+                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+            }
+            Text(WeatherCondition.text(for: s.now.code))
+                .font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.8)).lineLimit(1)
+            Text(hiLoFeels(today, s.now.feelsLike))
+                .font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
+        }
+        .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
     }
 
     private func hiLoFeels(_ day: WeatherSnapshot.Day?, _ feels: Double) -> String {
@@ -105,43 +135,92 @@ struct WeatherTabView: View {
         }
     }
 
-    private func hourlyStrip(_ s: WeatherSnapshot) -> some View {
-        HStack(spacing: 0) {
-            ForEach(Array(s.hours.enumerated()), id: \.element.id) { i, h in
-                VStack(spacing: 3) {
-                    Text(i == 0 ? "Now" : h.label)
-                        .font(.system(size: 9, weight: .medium)).foregroundStyle(Theme.secondary)
-                    Image(systemName: WeatherCondition(code: h.code).symbol(isDay: h.isDay))
-                        .font(.system(size: 13)).symbolRenderingMode(.multicolor)
-                    Text(WeatherFormat.temp(h.temperature, fahrenheit: fahrenheit))
-                        .font(.system(size: 11, weight: .semibold)).monospacedDigit()
-                }
-                .frame(maxWidth: .infinity)
-            }
+    private func hourlyStrip(_ s: WeatherSnapshot, perHour: CGFloat, max maxCount: Int) -> some View {
+        GeometryReader { g in
+            let count = Swift.max(3, Swift.min(maxCount, Int(g.size.width / perHour)))
+            WeatherHourRow(hours: Array(s.hours.prefix(count)), fahrenheit: fahrenheit)
+                .frame(maxHeight: .infinity)
         }
-        .padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))
+        .frame(height: 56)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.22)))
     }
 
     private func dailyStrip(_ s: WeatherSnapshot) -> some View {
-        HStack(spacing: 0) {
-            ForEach(Array(s.days.enumerated()), id: \.element.id) { i, d in
-                HStack(spacing: 3) {
-                    Text(i == 0 ? "Today" : d.weekday.capitalized.replacingOccurrences(of: ".", with: ""))
-                        .font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary)
-                        .lineLimit(1).fixedSize()
-                    Image(systemName: WeatherCondition(code: d.code).symbol(isDay: true))
-                        .font(.system(size: 11)).symbolRenderingMode(.multicolor)
-                    Text(WeatherFormat.temp(d.high, fahrenheit: fahrenheit))
-                        .font(.system(size: 10, weight: .semibold)).monospacedDigit().lineLimit(1).fixedSize()
-                    Text(WeatherFormat.temp(d.low, fahrenheit: fahrenheit))
-                        .font(.system(size: 10)).foregroundStyle(Theme.tertiary).monospacedDigit().lineLimit(1).fixedSize()
+        GeometryReader { g in
+            let count = Swift.max(3, Swift.min(s.days.count, Int(g.size.width / 78)))
+            HStack(spacing: 0) {
+                ForEach(Array(s.days.prefix(count).enumerated()), id: \.element.id) { i, d in
+                    WeatherDayCell(day: d, today: i == 0, fahrenheit: fahrenheit)
                 }
-                .frame(maxWidth: .infinity)
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .frame(height: 26)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.22)))
+    }
+
+}
+
+private struct WeatherHourRow: View {
+    let hours: [WeatherSnapshot.Hour]
+    let fahrenheit: Bool
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Array(hours.enumerated()), id: \.element.id) { i, h in
+                WeatherHourCell(hour: h, now: i == 0, fahrenheit: fahrenheit)
             }
         }
         .padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))
+    }
+}
+
+private struct WeatherHourCell: View {
+    let hour: WeatherSnapshot.Hour
+    let now: Bool
+    let fahrenheit: Bool
+    @State private var hover = false
+    var body: some View {
+        VStack(spacing: 3) {
+            Text(now ? "Now" : hour.label)
+                .font(.system(size: 9, weight: .medium)).foregroundStyle(now ? Theme.accent : Theme.secondary).lineLimit(1)
+            Image(systemName: WeatherCondition(code: hour.code).symbol(isDay: hour.isDay))
+                .font(.system(size: 13)).symbolRenderingMode(.multicolor)
+            Text(WeatherFormat.temp(hour.temperature, fahrenheit: fahrenheit))
+                .font(.system(size: 11, weight: .semibold)).monospacedDigit().lineLimit(1)
+            if let r = hour.rainChance, r >= 20 {
+                Text("\(r)%").font(.system(size: 8, weight: .semibold)).foregroundStyle(Color(red: 0.55, green: 0.8, blue: 1)).monospacedDigit()
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.white.opacity(hover ? 0.1 : 0)))
+        .onHover { hover = $0 }
+        .help("\(hour.label): \(WeatherCondition.text(for: hour.code))\(hour.rainChance.map { ", \($0)% rain" } ?? "")")
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct WeatherDayCell: View {
+    let day: WeatherSnapshot.Day
+    let today: Bool
+    let fahrenheit: Bool
+    @State private var hover = false
+    var body: some View {
+        HStack(spacing: 3) {
+            Text(today ? "Today" : day.weekday.capitalized.replacingOccurrences(of: ".", with: ""))
+                .font(.system(size: 10, weight: .medium)).foregroundStyle(today ? Theme.accent : Theme.secondary)
+                .lineLimit(1).fixedSize()
+            Image(systemName: WeatherCondition(code: day.code).symbol(isDay: true))
+                .font(.system(size: 11)).symbolRenderingMode(.multicolor)
+            Text(WeatherFormat.temp(day.high, fahrenheit: fahrenheit))
+                .font(.system(size: 10, weight: .semibold)).monospacedDigit().lineLimit(1).fixedSize()
+            Text(WeatherFormat.temp(day.low, fahrenheit: fahrenheit))
+                .font(.system(size: 10)).foregroundStyle(Theme.tertiary).monospacedDigit().lineLimit(1).fixedSize()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.white.opacity(hover ? 0.1 : 0)))
+        .onHover { hover = $0 }
+        .help(day.rainChance.map { "\($0)% chance of rain" } ?? "")
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -157,24 +236,16 @@ private struct WeatherChip: View {
                 .foregroundStyle(Theme.accent)
                 .frame(width: 14)
             VStack(alignment: .leading, spacing: 0) {
-                Text(label).font(.system(size: 9)).foregroundStyle(Theme.tertiary)
-                Text(value).font(.system(size: 11, weight: .semibold)).monospacedDigit().lineLimit(1)
+                Text(label).font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1)
+                Text(value).font(.system(size: 11, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.black.opacity(0.25)))
-    }
-}
-
-private struct WeatherBackdrop: View {
-    let top: Color
-    let bottom: Color
-
-    var body: some View {
-        LinearGradient(colors: [top.opacity(0.55), bottom.opacity(0.35)], startPoint: .topLeading, endPoint: .bottomTrailing)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -184,23 +255,36 @@ struct WeatherWidgetView: View {
     @ObservedObject var module: WeatherModule
     @AppStorage(prefKey("weather", "fahrenheit")) private var fahrenheit = false
 
+    private func widgetBody(_ s: WeatherSnapshot, _ cond: WeatherCondition, showHiLo: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .center) {
+                Image(systemName: cond.symbol(isDay: s.now.isDay))
+                    .font(.system(size: 22))
+                    .symbolRenderingMode(.multicolor)
+                Spacer(minLength: 0)
+                Text(WeatherFormat.temp(s.now.temperature, fahrenheit: fahrenheit))
+                    .font(.system(size: 26, weight: .semibold, design: .rounded))
+                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+            }
+            Spacer(minLength: 0)
+            Text(s.place).font(.system(size: 11, weight: .semibold)).lineLimit(1).truncationMode(.tail)
+            Text(WeatherCondition.text(for: s.now.code))
+                .font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
+            if showHiLo, let d = s.days.first {
+                Text("H \(WeatherFormat.temp(d.high, fahrenheit: fahrenheit))  L \(WeatherFormat.temp(d.low, fahrenheit: fahrenheit))")
+                    .font(.system(size: 9)).foregroundStyle(Theme.tertiary).monospacedDigit().lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .help("\(s.place): \(WeatherCondition.text(for: s.now.code))")
+    }
+
     var body: some View {
         if let s = module.snapshot {
             let cond = WeatherCondition(code: s.now.code)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .center) {
-                    Image(systemName: cond.symbol(isDay: s.now.isDay))
-                        .font(.system(size: 22))
-                        .symbolRenderingMode(.multicolor)
-                    Spacer(minLength: 0)
-                    Text(WeatherFormat.temp(s.now.temperature, fahrenheit: fahrenheit))
-                        .font(.system(size: 26, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                }
-                Spacer(minLength: 0)
-                Text(s.place).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                Text(WeatherCondition.text(for: s.now.code))
-                    .font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
+            ViewThatFits(in: .vertical) {
+                widgetBody(s, cond, showHiLo: true)
+                widgetBody(s, cond, showHiLo: false)
             }
         } else {
             VStack(spacing: 6) {
@@ -222,6 +306,10 @@ struct WeatherSettingsView: View {
     @AppStorage(prefKey("weather", "cityLat")) private var cityLat = WeatherPrefs.defaultLat
     @AppStorage(prefKey("weather", "cityLon")) private var cityLon = WeatherPrefs.defaultLon
     @AppStorage(prefKey("weather", "fahrenheit")) private var fahrenheit = false
+    @AppStorage(prefKey("weather", "compact")) private var compact = false
+    @AppStorage(prefKey("weather", "fillNotch")) private var fillNotch = false
+    @AppStorage(prefKey("weather", "animateSky")) private var animateSky = true
+    @AppStorage(prefKey("weather", "showInStrip")) private var showInStrip = false
 
     @State private var query = ""
     @State private var results: [WeatherAPI.Place] = []
@@ -269,7 +357,17 @@ struct WeatherSettingsView: View {
                     Text("°F").tag(true)
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: fahrenheit) { module.reload() }
+                .onChange(of: fahrenheit) { module.reload(); module.updateLiveActivity() }
+            }
+            Section("Display") {
+                Toggle("Compact height", isOn: $compact)
+                    .onChange(of: compact) { ModuleRegistry.shared.objectWillChange.send() }
+                Toggle("Fill the whole notch with the sky", isOn: $fillNotch)
+                Toggle("Animated sky (clouds, rain, snow, stars)", isOn: $animateSky)
+                Toggle("Show temperature in the collapsed notch", isOn: $showInStrip)
+                    .onChange(of: showInStrip) { module.updateLiveActivity() }
+                Text("Compact keeps temperature, condition, high/low, feels-like and the next hours. Full height adds humidity, wind, UV, pressure, sunrise, sunset and 7 days.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section {
                 Button("Refresh now") { module.reload() }

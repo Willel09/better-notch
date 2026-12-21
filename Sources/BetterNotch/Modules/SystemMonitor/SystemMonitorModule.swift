@@ -29,6 +29,7 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
     private var sampler: SystemSampler?
     private var timer: Timer?
     private var sampleWork: DispatchWorkItem?
+    private var visibleViews = 0
     private var highCPUSince: TimeInterval?
     private var cpuAlerted = false
     private var batteryAlerted = false
@@ -42,6 +43,7 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
     func start() {
         guard sampler == nil else { return }
         sampler = SystemSampler()
+        SystemExtras.shared.start()
         scheduleTimer()
         refresh()
     }
@@ -52,6 +54,7 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
         sampler = nil
         sampleWork?.cancel()
         sampleWork = nil
+        SystemExtras.shared.stop()
         history.removeAll()
         resetAlerts()
     }
@@ -59,21 +62,28 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
     private func scheduleTimer() {
         timer?.invalidate()
         guard sampler != nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: max(1, interval), repeats: true) { [weak self] _ in
+        let period = max(1, interval)
+        timer = Timer.scheduledTimer(withTimeInterval: period, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        timer?.tolerance = period * 0.1
     }
 
     private func refresh() {
         guard let sampler, sampleWork == nil else { return }
+        let showProcesses = visibleViews > 0 && cards.contains(.cpu)
         let work = DispatchWorkItem { [weak self] in
-            let result = sampler.sample()
+            let result = autoreleasepool { sampler.sample(showProcesses: showProcesses) }
+            let networkBaseline = sampler.physicalNetworkBaseline
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.sampler === sampler else { return }
                 self.sampleWork = nil
                 self.checkAlerts(result)
-                self.history.append(result)
-                if self.history.count > 60 { self.history.removeFirst() }
+                var history = self.history
+                if history.count == 60 { history.removeFirst() }
+                history.append(result)
+                self.history = history
+                SystemExtras.shared.updateSystemSample(cpu: result.cpu, networkBaseline: networkBaseline)
             }
         }
         sampleWork = work
@@ -127,11 +137,20 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
         ), seconds: id == "system.cpu" ? 6 : 3)
     }
 
-    func notchView() -> AnyView { AnyView(SystemMonitorView(module: self)) }
+    func notchView() -> AnyView {
+        AnyView(SystemMonitorView(module: self)
+            .onAppear {
+                self.visibleViews += 1
+                self.refresh()
+            }
+            .onDisappear { self.visibleViews = max(0, self.visibleViews - 1) })
+    }
 
     func widgetView() -> AnyView? { AnyView(SystemMonitorWidget(module: self)) }
 
     func settingsView() -> AnyView? { AnyView(SystemMonitorSettings(module: self)) }
+
+    func quickActions() -> [QuickAction] { SystemExtras.shared.quickActions() }
 
     fileprivate func setVisible(_ visible: Bool, for card: SystemMonitorCard) {
         let current = cards
@@ -160,8 +179,11 @@ private struct SystemMonitorSettings: View {
                                                         set: { module.setVisible($0, for: card) }))
                 }
             }
+            SystemExtras.shared.settingsView()
         }
         .formStyle(.grouped)
+        .onAppear { SystemExtras.shared.setSettingsVisible(true) }
+        .onDisappear { SystemExtras.shared.setSettingsVisible(false) }
     }
 }
 
@@ -184,9 +206,12 @@ private struct SystemMonitorView: View {
 
     var body: some View {
         if module.cards.isEmpty {
-            Text("Show cards in System settings.")
-                .foregroundStyle(Theme.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 6) {
+                Image(systemName: "cpu").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+                Text("No cards shown").font(.system(size: 12, weight: .semibold))
+                Text("Turn cards on in System settings.").font(.system(size: 11)).foregroundStyle(Theme.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             HStack(spacing: 7) {
                 ForEach(module.cards) { card in
@@ -195,6 +220,8 @@ private struct SystemMonitorView: View {
                             Label(card.rawValue, systemImage: card.symbol)
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(Theme.secondary)
+                                .labelStyle(.titleAndIcon)
+                                .symbolRenderingMode(.hierarchical)
                             contents(card)
                         }
                         .lineLimit(1)
@@ -258,9 +285,10 @@ private struct SystemMonitorView: View {
 
     private func metric(_ value: String) -> some View {
         Text(value)
-            .font(.system(size: 20, weight: .semibold, design: .rounded))
+            .font(.system(size: 22, weight: .semibold, design: .rounded))
             .monospacedDigit()
-            .minimumScaleFactor(0.65)
+            .minimumScaleFactor(0.6)
+            .lineLimit(1)
     }
 
     private func detail(_ name: String, _ value: String, tint: Color = .white) -> some View {
@@ -298,6 +326,8 @@ private struct SystemMonitorSparkline: View {
 
     var body: some View {
         GeometryReader { geometry in
+            ZStack(alignment: .bottom) {
+            Rectangle().fill(Color.white.opacity(0.06)).frame(height: 0.5)
             Path { path in
                 var previousPoint: CGPoint?
                 for (index, value) in values.enumerated() {
@@ -316,7 +346,8 @@ private struct SystemMonitorSparkline: View {
                     previousPoint = point
                 }
             }
-            .stroke(tint, style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+            .stroke(tint, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+            }
         }
         .frame(height: 27)
         .accessibilityHidden(true)
@@ -341,14 +372,14 @@ private struct SystemMonitorWidget: View {
         let percent = value?.formatted(.percent.precision(.fractionLength(0))) ?? "—"
         return VStack(spacing: 4) {
             ZStack {
-                Circle().stroke(Theme.stroke, lineWidth: 3)
+                Circle().stroke(Color.white.opacity(0.1), lineWidth: 4)
                 Circle().trim(from: 0, to: value ?? 0)
-                    .stroke(Theme.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .stroke((value ?? 0) > 0.9 ? Color.orange : Theme.accent, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                 Text(percent).font(.system(size: 11, weight: .semibold)).monospacedDigit()
             }
-            .frame(width: 42, height: 42)
-            Text(label).font(.system(size: 10)).foregroundStyle(Theme.secondary)
+            .frame(width: 46, height: 46)
+            Text(label).font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)

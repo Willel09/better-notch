@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import CoreGraphics
 
-private let mouseMarker: Int64 = 0x42_4E_4D_53 // "BNMS"
+private let mouseMarker: Int64 = MouseActionRunner.marker
 
 private func mouseTapCallback(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event: CGEvent, _ refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
     guard let refcon else { return Unmanaged.passUnretained(event) }
@@ -17,14 +17,27 @@ final class MouseModule: NotchModule, ObservableObject {
     let title = "Mouse"
     let symbol = "computermouse.fill"
     let category = ModuleCategory.windows
-    let summary = "Mouse-only scroll direction, linear and smooth scrolling, side buttons for back/forward."
+    let summary = "Mouse scrolling, button mapping, pointer speed, focus follows pointer, click and key debounce, super key."
     let hasNotchTab = false
     var permissions: [PermissionKind] { [.accessibility] }
 
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
+    private var tapMask: CGEventMask = 0
     private var retryTimer: Timer?
     private var swallowedButtons = Set<Int64>()
+    private var defaultsObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var speedTimer: Timer?
+    private var running = false
+
+    private let focusFollower = MouseFocusFollower()
+    private let keyboard = KeyboardTweaks()
+
+    // Click debounce state (per button number).
+    private var lastClickUp: [Int64: UInt64] = [:]
+    private var swallowedClickUps = Set<Int64>()
+    @Published fileprivate private(set) var droppedClicks = 0
 
     // Smooth scrolling animation
     private struct Anim {
@@ -51,33 +64,102 @@ final class MouseModule: NotchModule, ObservableObject {
     // MARK: lifecycle
 
     func start() {
-        installTap()
-        if tap == nil {
-            retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    if self.tap == nil { self.installTap() }
-                    if self.tap != nil { self.retryTimer?.invalidate(); self.retryTimer = nil }
+        guard !running else { return }
+        running = true
+        // A previous session may have ended without restoring the pointer speed (crash, force quit).
+        if !bool("speedOverride") { MouseSpeed.restore() }
+        defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reconfigure() }
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applySpeed() }
+        }
+        reconfigure()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.reconfigure()
+                if self.tap != nil && (self.keyboard.isRunning || !self.wantsKeyboard) {
+                    self.retryTimer?.invalidate(); self.retryTimer = nil
                 }
             }
         }
     }
 
     func stop() {
+        running = false
         retryTimer?.invalidate(); retryTimer = nil
         animTimer?.invalidate(); animTimer = nil
+        speedTimer?.invalidate(); speedTimer = nil
+        if let o = defaultsObserver { NotificationCenter.default.removeObserver(o); defaultsObserver = nil }
+        if let o = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); wakeObserver = nil }
         anims.removeAll(); remX = 0; remY = 0
         swallowedButtons.removeAll()
+        lastClickUp.removeAll(); swallowedClickUps.removeAll()
+        focusFollower.stop()
+        keyboard.stop()
+        MouseSpeed.restore()
         removeTap()
+    }
+
+    private var wantsKeyboard: Bool { bool("keyDebounce") || bool("superKey") }
+
+    /// Applies preference changes live: rebuilds the tap when the needed events change,
+    /// starts or stops the focus follower, keyboard tap and speed override.
+    private func reconfigure() {
+        guard running else { return }
+        let mask = desiredMask()
+        if tap != nil && mask != tapMask { removeTap() }
+        installTap()
+
+        focusFollower.delay = max(0.05, num("focusDelay", 0.3))
+        focusFollower.excluded = excluded
+        if bool("focusFollows") { focusFollower.start() } else { focusFollower.stop() }
+
+        keyboard.debounceEnabled = bool("keyDebounce")
+        keyboard.debounceMs = max(5, num("keyDebounceMs", 40))
+        keyboard.superEnabled = bool("superKey")
+        keyboard.superKey = KeyboardSuperKey(rawValue: d.string(forKey: pref("superKeyChoice")) ?? "") ?? .rightCommand
+        keyboard.excluded = excluded
+        if wantsKeyboard { keyboard.start() } else { keyboard.stop() }
+
+        if bool("speedOverride") {
+            if speedTimer == nil {
+                applySpeed()
+                // Re-apply when a mouse is reconnected or the system resets HID parameters.
+                speedTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+                    Task { @MainActor in self?.applySpeed() }
+                }
+            } else {
+                applySpeed()
+            }
+        } else if speedTimer != nil {
+            speedTimer?.invalidate(); speedTimer = nil
+            MouseSpeed.restore()
+        }
+    }
+
+    private func applySpeed() {
+        guard running, bool("speedOverride") else { return }
+        MouseSpeed.apply(min(3, max(0, num("speed", 1.0))))
+    }
+
+    private func desiredMask() -> CGEventMask {
+        var mask: CGEventMask = (1 << CGEventType.scrollWheel.rawValue) | (1 << CGEventType.otherMouseDown.rawValue) | (1 << CGEventType.otherMouseUp.rawValue)
+        if bool("clickDebounce") {
+            for t in [CGEventType.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp] { mask |= 1 << t.rawValue }
+        }
+        return mask
     }
 
     private func installTap() {
         guard tap == nil, AXIsProcessTrusted() else { return }
-        let mask: CGEventMask = (1 << CGEventType.scrollWheel.rawValue) | (1 << CGEventType.otherMouseDown.rawValue) | (1 << CGEventType.otherMouseUp.rawValue)
+        let mask = desiredMask()
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                         eventsOfInterest: mask, callback: mouseTapCallback, userInfo: refcon) else { return }
         tap = t
+        tapMask = mask
         let s = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
         source = s
         CFRunLoopAddSource(CFRunLoopGetMain(), s, .commonModes)
@@ -87,7 +169,8 @@ final class MouseModule: NotchModule, ObservableObject {
     private func removeTap() {
         if let t = tap { CGEvent.tapEnable(tap: t, enable: false); CFMachPortInvalidate(t) }
         if let s = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
-        tap = nil; source = nil
+        tap = nil; source = nil; tapMask = 0
+        swallowedButtons.removeAll(); swallowedClickUps.removeAll()
     }
 
     // MARK: events — returns true to swallow
@@ -98,6 +181,15 @@ final class MouseModule: NotchModule, ObservableObject {
             return false
         }
         if event.getIntegerValueField(.eventSourceUserData) == mouseMarker { return false }
+
+        // Debounce runs before the app exclusion check only for the matching up event,
+        // so a swallowed press never leaves an orphan release behind.
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            if debounce(type: type, event: event) { return true }
+        default: break
+        }
+
         if let front = InputAppList.frontmostID(), excluded.contains(front) { return false }
 
         switch type {
@@ -105,6 +197,26 @@ final class MouseModule: NotchModule, ObservableObject {
         case .otherMouseDown, .otherMouseUp: return handleButton(type: type, event: event)
         default: return false
         }
+    }
+
+    /// Drops a press that arrives within the threshold after the same button's release
+    /// (worn switches "double-click"). Synthetic clicks are never touched.
+    private func debounce(type: CGEventType, event: CGEvent) -> Bool {
+        let b = event.getIntegerValueField(.mouseEventButtonNumber)
+        let isUp = type == .leftMouseUp || type == .rightMouseUp || type == .otherMouseUp
+        if isUp {
+            if swallowedClickUps.remove(b) != nil { return true }
+            if bool("clickDebounce") { lastClickUp[b] = event.timestamp }
+            return false
+        }
+        guard bool("clickDebounce"),
+              event.getIntegerValueField(.eventSourceStateID) == Int64(CGEventSourceStateID.hidSystemState.rawValue),
+              let up = lastClickUp[b] else { return false }
+        let ms = Double(event.timestamp &- up) / 1_000_000
+        guard ms >= 0, ms < max(5, num("clickDebounceMs", 60)) else { return false }
+        swallowedClickUps.insert(b)
+        droppedClicks &+= 1
+        return true
     }
 
     private func modifierFlag() -> CGEventFlags? {
@@ -208,30 +320,28 @@ final class MouseModule: NotchModule, ObservableObject {
         }
     }
 
-    // MARK: side buttons
+    // MARK: button mapping
 
     private func handleButton(type: CGEventType, event: CGEvent) -> Bool {
         let b = event.getIntegerValueField(.mouseEventButtonNumber)
-        guard bool("sideButtons", true), b == 3 || b == 4 else { return false }
         if type == .otherMouseUp {
             return swallowedButtons.remove(b) != nil
         }
+        guard let slot = MouseButtonSlot(rawValue: Int(b)) else { return false }
+        let action = slot.action
+        guard action != .passThrough else { return false }
+        if action == .custom && Shortcut.load(slot.shortcutKey, default: nil) == nil { return false }
         swallowedButtons.insert(b)
-        let key: CGKeyCode = b == 3 ? 33 : 30 // [ and ]
-        for down in [true, false] {
-            if let e = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down) {
-                e.flags = .maskCommand
-                e.setIntegerValueField(.eventSourceUserData, value: mouseMarker)
-                e.post(tap: .cgSessionEventTap)
-            }
-        }
+        // Post outside the tap callback so the callback returns quickly.
+        DispatchQueue.main.async { MainActor.assumeIsolated { MouseActionRunner.perform(action, slot: slot) } }
         return true
     }
 
-    func settingsView() -> AnyView? { AnyView(MouseSettings()) }
+    func settingsView() -> AnyView? { AnyView(MouseSettings(module: self)) }
 }
 
 private struct MouseSettings: View {
+    @ObservedObject var module: MouseModule
     @StateObject private var trust = InputTrustWatcher()
     @AppStorage(prefKey("mouse", "reverseV")) private var reverseV = false
     @AppStorage(prefKey("mouse", "reverseH")) private var reverseH = false
@@ -241,7 +351,17 @@ private struct MouseSettings: View {
     @AppStorage(prefKey("mouse", "smoothSpeed")) private var smoothSpeed = 1.0
     @AppStorage(prefKey("mouse", "hScroll")) private var hScroll = false
     @AppStorage(prefKey("mouse", "hModifier")) private var hModifier = "option"
-    @AppStorage(prefKey("mouse", "sideButtons")) private var sideButtons = true
+    @AppStorage(prefKey("mouse", "focusFollows")) private var focusFollows = false
+    @AppStorage(prefKey("mouse", "focusDelay")) private var focusDelay = 0.3
+    @AppStorage(prefKey("mouse", "speedOverride")) private var speedOverride = false
+    @AppStorage(prefKey("mouse", "speed")) private var speed = 1.0
+    @AppStorage(prefKey("mouse", "clickDebounce")) private var clickDebounce = false
+    @AppStorage(prefKey("mouse", "clickDebounceMs")) private var clickDebounceMs = 60.0
+    @AppStorage(prefKey("mouse", "keyDebounce")) private var keyDebounce = false
+    @AppStorage(prefKey("mouse", "keyDebounceMs")) private var keyDebounceMs = 40.0
+    @AppStorage(prefKey("mouse", "superKey")) private var superKey = false
+    @AppStorage(prefKey("mouse", "superKeyChoice")) private var superKeyChoice = KeyboardSuperKey.rightCommand.rawValue
+    @State private var speedError: String?
 
     var body: some View {
         if !trust.trusted {
@@ -279,11 +399,102 @@ private struct MouseSettings: View {
                     }
                 }
                 Section("Buttons") {
-                    Toggle("Side buttons: back (⌘[) and forward (⌘])", isOn: $sideButtons)
+                    ForEach(MouseButtonSlot.allCases) { slot in
+                        MouseButtonRow(slot: slot)
+                    }
+                    Text("Mission Control, App Exposé and Show desktop use macOS's own Mission Control, so they work even when their keyboard shortcuts are off.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Pointer speed") {
+                    Toggle("Override mouse tracking speed", isOn: $speedOverride)
+                    if speedOverride {
+                        HStack {
+                            Slider(value: $speed, in: 0...3, step: 0.05) { Text("Speed") }
+                            Text(String(format: "%.2f", speed)).monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        if let speedError {
+                            Label(speedError, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.caption)
+                        }
+                    }
+                    Text("Applies to mice only, for this login session. Your own System Settings value is restored when this is turned off or the module stops.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .onChange(of: speedOverride) { refreshSpeedError() }
+                .onChange(of: speed) { refreshSpeedError() }
+                Section("Focus follows pointer") {
+                    Toggle("Focus the window under the pointer", isOn: $focusFollows)
+                    if focusFollows {
+                        HStack {
+                            Slider(value: $focusDelay, in: 0.1...1.5, step: 0.05) { Text("Delay") }
+                            Text(String(format: "%.2f s", focusDelay)).monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("The pointer must rest on a window, with no button or modifier held. The menu bar, Dock and floating panels never take focus. macOS has no public way to focus without raising, so the window also comes to the front.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Debounce") {
+                    Toggle("Ignore accidental double clicks", isOn: $clickDebounce)
+                    if clickDebounce {
+                        HStack {
+                            Slider(value: $clickDebounceMs, in: 20...150, step: 5) { Text("Window") }
+                            Text("\(Int(clickDebounceMs)) ms").monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        if module.droppedClicks > 0 {
+                            Text("Filtered \(module.droppedClicks) bounced clicks since launch.").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Toggle("Ignore chattering key presses", isOn: $keyDebounce)
+                    if keyDebounce {
+                        HStack {
+                            Slider(value: $keyDebounceMs, in: 10...120, step: 5) { Text("Window") }
+                            Text("\(Int(keyDebounceMs)) ms").monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("A press that follows the release of the same button or key faster than this is dropped. Only physical input is filtered; nothing you type is stored.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Super key") {
+                    Toggle("Turn a key into ⌃⌥⇧⌘", isOn: $superKey)
+                    if superKey {
+                        Picker("Key", selection: $superKeyChoice) {
+                            ForEach(KeyboardSuperKey.allCases) { Text($0.label).tag($0.rawValue) }
+                        }
+                    }
+                    Text("While held, every key you press gets all four modifiers, so shortcuts like ⌃⌥⇧⌘K never clash with apps.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 InputAppListEditor(title: "Excluded apps", storageKey: prefKey("mouse", "excluded"))
             }
             .formStyle(.grouped)
+            .onAppear(perform: refreshSpeedError)
+        }
+    }
+
+    private func refreshSpeedError() {
+        // The module applies the change on the next main-queue turn; read the result after it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            MainActor.assumeIsolated { speedError = speedOverride ? MouseSpeed.lastError : nil }
+        }
+    }
+}
+
+private struct MouseButtonRow: View {
+    let slot: MouseButtonSlot
+    @AppStorage private var raw: String
+
+    init(slot: MouseButtonSlot) {
+        self.slot = slot
+        _raw = AppStorage(wrappedValue: slot.defaultAction.rawValue, slot.actionKey)
+    }
+
+    var body: some View {
+        Picker(slot.label, selection: $raw) {
+            ForEach(MouseButtonAction.allCases) { Text($0.label).tag($0.rawValue) }
+        }
+        if raw == MouseButtonAction.custom.rawValue {
+            LabeledContent("Shortcut for \(slot.label.lowercased())") {
+                ShortcutRecorder(key: slot.shortcutKey)
+            }
         }
     }
 }

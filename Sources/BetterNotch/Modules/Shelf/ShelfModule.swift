@@ -221,11 +221,16 @@ final class ShelfModule: NotchModule, NotchDropZoneProvider, ObservableObject {
     let summary = "Park files in the notch and drag them out later."
     let hasNotchTab = true
     let dropZoneOrder = 0
-    var preferredHeight: CGFloat { 150 }
+    var preferredHeight: CGFloat { ShelfDownloads.isEnabled ? 192 : 150 }
 
     private let store = ShelfStore.shared
 
-    func start() { store.load() }
+    func start() {
+        store.load()
+        ShelfDownloads.shared.start()
+    }
+
+    func stop() { ShelfDownloads.shared.stop() }
 
     func notchView() -> AnyView { AnyView(ShelfTabView(store: store)) }
     func dropZoneView() -> AnyView { AnyView(ShelfDropZone(store: store)) }
@@ -253,8 +258,10 @@ private struct ShelfDropZone: View {
             Image(systemName: targeted ? "tray.and.arrow.down.fill" : "tray.full.fill")
                 .font(.system(size: 26, weight: .semibold))
                 .foregroundStyle(targeted ? Theme.accent : .white)
-            Text("Shelf").font(.system(size: 12, weight: .semibold))
-            Text(store.items.isEmpty ? "Drop to park" : "\(store.items.count) parked")
+                .scaleEffect(targeted ? 1.1 : 1)
+                .animation(.spring(response: 0.3, dampingFraction: 0.7), value: targeted)
+            Text(targeted ? "Release to park" : "Shelf").font(.system(size: 12, weight: .semibold))
+            Text(store.items.isEmpty ? "Files, links or text" : "\(store.items.count) parked")
                 .font(.system(size: 10)).foregroundStyle(Theme.secondary)
         }
         .notchStyle()
@@ -272,8 +279,9 @@ private struct ShelfWidget: View {
         VStack(alignment: .leading, spacing: 4) {
             Image(systemName: "tray.full.fill").foregroundStyle(Theme.accent)
             Spacer()
-            Text("\(store.items.count)").font(.system(size: 22, weight: .bold, design: .rounded))
-            Text(store.items.count == 1 ? "item parked" : "items parked").font(.system(size: 10)).foregroundStyle(Theme.secondary)
+            Text("\(store.items.count)").font(.system(size: 26, weight: .semibold, design: .rounded)).monospacedDigit()
+            Text(store.items.isEmpty ? "Drop files here" : (store.items.count == 1 ? "item parked" : "items parked"))
+                .font(.system(size: 10)).foregroundStyle(Theme.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(10)
@@ -283,26 +291,38 @@ private struct ShelfWidget: View {
 
 private struct ShelfTabView: View {
     @ObservedObject var store: ShelfStore
+    @AppStorage(ShelfDownloads.prefEnabledKey) var showDownloads = false
     @State private var targeted = false
 
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 6) {
                 NotchLabel(text: "Shelf")
-                Text("\(store.items.count)").font(.system(size: 10)).foregroundStyle(Theme.tertiary)
+                if !store.items.isEmpty {
+                    Text("\(store.items.count)").font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(Capsule().fill(Theme.card)).foregroundStyle(Theme.secondary)
+                }
                 Spacer()
                 if !store.items.isEmpty {
                     NotchIconButton(symbol: "airplayaudio", size: 22, help: "AirDrop all") { store.airDropAll() }
                     NotchIconButton(symbol: "xmark", size: 22, help: "Clear shelf") { store.clear() }
                 }
             }
+            if showDownloads {
+                ShelfDownloadsStrip()
+            }
             if store.items.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "tray.and.arrow.down").font(.system(size: 24)).foregroundStyle(Theme.tertiary)
-                    Text("Drag files, links or text to the notch to park them here")
-                        .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                VStack(spacing: 5) {
+                    Image(systemName: targeted ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
+                        .font(.system(size: 22)).foregroundStyle(targeted ? Theme.accent : Theme.tertiary)
+                    Text("Shelf is empty").font(.system(size: 12, weight: .semibold))
+                    Text("Drop files, links or text on the notch, then drag them out anywhere.")
+                        .font(.system(size: 11)).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
+                    .strokeBorder(targeted ? Theme.accent : Theme.stroke, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -329,7 +349,7 @@ private struct ShelfItemView: View {
     var body: some View {
         VStack(spacing: 4) {
             ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card)
+                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(hover ? Theme.cardHover : Theme.card)
                 content
             }
             .frame(width: 74, height: 74)
@@ -342,7 +362,7 @@ private struct ShelfItemView: View {
                 }
             }
             Text(item.name).font(.system(size: 10)).lineLimit(1).truncationMode(.middle)
-                .foregroundStyle(Theme.secondary).frame(width: 74)
+                .foregroundStyle(hover ? .white : Theme.secondary).frame(width: 74)
         }
         .onHover { hover = $0 }
         .onTapGesture(count: 2) { store.open(item) }
@@ -387,6 +407,9 @@ private struct ShelfItemView: View {
 
 private struct ShelfSettings: View {
     @ObservedObject var store: ShelfStore
+    @ObservedObject var downloads = ShelfDownloads.shared
+    @AppStorage(ShelfDownloads.prefEnabledKey) var showDownloads = false
+
     var body: some View {
         Form {
             Section("Shelf") {
@@ -394,8 +417,18 @@ private struct ShelfSettings: View {
                 Button("Clear shelf", role: .destructive) { store.clear() }.disabled(store.items.isEmpty)
                 Button("AirDrop all") { store.airDropAll() }.disabled(store.items.isEmpty)
             }
+            Section("Downloads") {
+                Toggle("Show browser downloads", isOn: $showDownloads)
+                    .onChange(of: showDownloads) { _, on in ShelfDownloads.shared.preferenceChanged(on) }
+                if downloads.needsAccess {
+                    Button("Allow access to Downloads") { downloads.requestAccess() }
+                    Button("Open Privacy & Security settings") { ShelfDownloads.openPrivacySettings() }
+                }
+            }
             Section {
                 Text("Stored in ~/Library/Application Support/BetterNotch/shelf.json. Files are referenced, not copied.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Text("Off by default. When on, the Downloads folder is watched for file events (no polling) and only while this module is enabled. Downloads are listed in memory and cleared when turned off. Nothing is read until you allow access.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }

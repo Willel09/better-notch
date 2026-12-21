@@ -71,8 +71,19 @@ struct MixerAudioState {
 }
 
 struct MixerAudioProcess {
+    let objectID: UInt32
     let pid: pid_t
     let bundleID: String?
+    let running: Bool
+}
+
+/// Opt-in behaviour; every field defaults to "off".
+struct MixerAudioConfig: Equatable {
+    var speakerLimit: Double?
+    var headphoneLimit: Double?
+    var enforceHeadphoneLimit = false
+    var preferredInputUID: String?
+    var preferredOutputUID: String?
 }
 
 private struct MixerControl: Hashable {
@@ -226,12 +237,12 @@ final class MixerAudio {
     private var state = MixerAudioState()
     private var micBackup: [String: [MixerControl: Double]] = [:]
     private var outputBackup: [String: [MixerControl: Double]] = [:]
-    private var speakerLimit: Double?
+    private var config = MixerAudioConfig()
     private var lastOutput: MixerDevice?
 
-    func start(speakerLimit: Double?, publish: @escaping (MixerAudioState) -> Void) {
+    func start(config: MixerAudioConfig, publish: @escaping (MixerAudioState) -> Void) {
         queue.async {
-            self.speakerLimit = speakerLimit
+            self.config = config
             self.publish = publish
             self.refreshDevices()
         }
@@ -253,7 +264,55 @@ final class MixerAudio {
         }
     }
 
-    func setSpeakerLimit(_ limit: Double?) { queue.async { self.speakerLimit = limit } }
+    func setConfig(_ config: MixerAudioConfig) {
+        queue.async {
+            guard self.config != config else { return }
+            self.config = config
+            guard self.publish != nil else { return }
+            // Apply preference changes right away (headphone cap, preferred devices).
+            self.enforcePreferred(.input)
+            self.enforcePreferred(.output)
+            self.enforceHeadphoneCap(connected: true)
+            self.publishControls()
+        }
+    }
+
+    /// Hardware-key style step of the default output volume.
+    func adjustOutputVolume(by delta: Double) {
+        update { audio in
+            guard let device = audio.state.output, audio.isCurrent(device, direction: .output),
+                  audio.outputBackup[device.uid] == nil, let level = device.level else { return }
+            var target = min(1, max(0, level + delta))
+            if device.wirelessOrHeadphones, let limit = audio.config.headphoneLimit, audio.config.enforceHeadphoneLimit {
+                target = min(target, limit)
+            }
+            if !device.mute.isEmpty, delta > 0, audio.isMuted(device) {
+                _ = device.mute.map { $0.write(0, to: device.id) }
+            }
+            if !audio.writeVolume(target, device: device) { audio.state.error = "Couldn’t change volume." }
+        }
+    }
+
+    /// Switches to the preferred device when one is configured and available.
+    private func enforcePreferred(_ direction: MixerDirection) {
+        let uid = direction == .input ? config.preferredInputUID : config.preferredOutputUID
+        guard let uid else { return }
+        let devices = direction == .input ? state.inputs : state.outputs
+        let current = direction == .input ? state.inputID : state.outputID
+        guard let target = devices.first(where: { $0.uid == uid }), target.selectable, target.id != current,
+              MixerHAL.write(MixerHAL.system, direction.defaultAddress, target.id) else { return }
+        if direction == .input { state.inputID = target.id } else { state.outputID = target.id }
+    }
+
+    /// Caps volume on headphones/Bluetooth. `connected` also covers plug-in / start-up moments.
+    private func enforceHeadphoneCap(connected: Bool) {
+        guard let limit = config.headphoneLimit, let output = state.output, output.wirelessOrHeadphones,
+              outputBackup[output.uid] == nil, isCurrent(output, direction: .output),
+              connected || config.enforceHeadphoneLimit else { return }
+        for control in output.volume where (control.read(from: output.id) ?? 0) > limit + 0.001 {
+            if !control.write(limit, to: output.id) { state.error = "Couldn’t limit headphone volume." }
+        }
+    }
 
     func select(_ device: MixerDevice, direction: MixerDirection) {
         queue.async {
@@ -325,10 +384,11 @@ final class MixerAudio {
             let processes: [MixerAudioProcess]?
             if #available(macOS 14.2, *), self.publish != nil {
                 processes = MixerHAL.ids(MixerHAL.system, MixerHAL.address(kAudioHardwarePropertyProcessObjectList))?.compactMap { id in
-                    guard MixerHAL.read(id, MixerHAL.address(kAudioProcessPropertyIsRunningOutput), UInt32(0)) == 1,
-                          let pid = MixerHAL.read(id, MixerHAL.address(kAudioProcessPropertyPID), pid_t(0)),
+                    guard let pid = MixerHAL.read(id, MixerHAL.address(kAudioProcessPropertyPID), pid_t(0)),
                           pid > 0 else { return nil }
-                    return MixerAudioProcess(pid: pid, bundleID: MixerHAL.string(id, kAudioProcessPropertyBundleID))
+                    let running = MixerHAL.read(id, MixerHAL.address(kAudioProcessPropertyIsRunningOutput), UInt32(0)) == 1
+                    return MixerAudioProcess(objectID: id, pid: pid, bundleID: MixerHAL.string(id, kAudioProcessPropertyBundleID),
+                                             running: running)
                 }
             } else {
                 processes = nil
@@ -361,7 +421,7 @@ final class MixerAudio {
         return !results.isEmpty && !results.contains(false)
     }
 
-    private func refreshDevices() {
+    private func refreshDevices(deviceListChanged: Bool = false) {
         guard let ids = MixerHAL.ids(MixerHAL.system, MixerHAL.address(kAudioHardwarePropertyDevices)) else {
             refreshListeners()
             return
@@ -371,13 +431,27 @@ final class MixerAudio {
         state.outputID = MixerHAL.read(MixerHAL.system, MixerDirection.output.defaultAddress, kAudioObjectUnknown) ?? kAudioObjectUnknown
         state.inputID = MixerHAL.read(MixerHAL.system, MixerDirection.input.defaultAddress, kAudioObjectUnknown) ?? kAudioObjectUnknown
 
+        if deviceListChanged {
+            enforcePreferred(.input)
+            enforcePreferred(.output)
+            // Bluetooth devices often grab the default a moment after they appear.
+            queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, self.publish != nil else { return }
+                self.enforcePreferred(.input)
+                self.enforcePreferred(.output)
+                self.publishControls()
+            }
+        }
+
         if let output = state.output {
-            if let limit = speakerLimit, lastOutput?.wirelessOrHeadphones == true,
+            if let limit = config.speakerLimit, lastOutput?.wirelessOrHeadphones == true,
                output.builtInSpeakers, isCurrent(output, direction: .output) {
                 for control in output.volume where (control.read(from: output.id) ?? 0) > limit {
                     if !control.write(limit, to: output.id) { state.error = "Couldn’t lower speaker volume." }
                 }
             }
+            let alreadyProtected = lastOutput?.id == output.id && lastOutput?.wirelessOrHeadphones == true
+            enforceHeadphoneCap(connected: !alreadyProtected)
             lastOutput = output
         }
         applyMicMute()
@@ -466,9 +540,10 @@ final class MixerAudio {
             let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                 guard let self, self.publish != nil, self.listeners[listener] != nil else { return }
                 if listener.id == MixerHAL.system || listener.selector == kAudioDevicePropertyDataSource {
-                    self.refreshDevices()
+                    self.refreshDevices(deviceListChanged: listener.selector == kAudioHardwarePropertyDevices)
                 } else {
                     if listener.scope == kAudioDevicePropertyScopeInput && self.state.micMuted { self.applyMicMute() }
+                    if listener.scope == kAudioDevicePropertyScopeOutput { self.enforceHeadphoneCap(connected: false) }
                     self.publishControls()
                 }
             }

@@ -9,7 +9,7 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
     let title = "Command Bar"
     let symbol = "command"
     let category = ModuleCategory.utilities
-    let summary = "Search apps, actions and the clipboard from one field. Calculator built in."
+    let summary = "Search apps, files, windows, menu commands, snippets, emoji, actions and the clipboard from one field. Calculator built in."
     let hasNotchTab = false
 
     @AppStorage(prefKey("commandbar", "apps")) fileprivate var searchApps = true
@@ -18,6 +18,11 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
     @AppStorage(prefKey("commandbar", "calculator")) fileprivate var useCalculator = true
     @AppStorage(prefKey("commandbar", "links")) fileprivate var openLinks = true
     @AppStorage(prefKey("commandbar", "web")) fileprivate var searchWeb = true
+    @AppStorage(prefKey("commandbar", "files")) fileprivate var searchFiles = true
+    @AppStorage(prefKey("commandbar", "windows")) fileprivate var searchWindows = true
+    @AppStorage(prefKey("commandbar", "menus")) fileprivate var searchMenus = true
+    @AppStorage(prefKey("commandbar", "snippets")) fileprivate var searchSnippets = true
+    @AppStorage(prefKey("commandbar", "emoji")) fileprivate var searchEmoji = true
     @AppStorage(prefKey("commandbar", "recents")) private var savedRecents: Data?
 
     fileprivate static let shortcutKey = prefKey("commandbar", "shortcut")
@@ -33,11 +38,22 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
         var terms: [String] = []
         var clipboardItem: ClipboardModule.Item? = nil
         var remembers = true
+        /// Emoji results show their glyph instead of an SF Symbol.
+        var glyph: String? = nil
+        /// Secondary action on ⌘↩ (reveal in Finder, copy instead of paste…).
+        var alternateLabel: String? = nil
+        var alternate: (() -> Void)? = nil
+        /// Score adjustment so broad sources (menus, files) rank below exact apps and actions.
+        var bias = 0
         let perform: () -> Void
     }
 
     @Published fileprivate var query = "" {
-        didSet { if query != oldValue { refresh(resetSelection: true) } }
+        didSet {
+            guard query != oldValue else { return }
+            refresh(resetSelection: true)
+            updateFileSearch()
+        }
     }
     @Published fileprivate private(set) var results: [Result] = []
     @Published fileprivate private(set) var selection = 0
@@ -49,9 +65,19 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
     private var globalMonitor: Any?
     private var indexTask: Task<Void, Never>?
     private var clipboardObserver: AnyCancellable?
+    private var clipboardLockObserver: AnyCancellable?
     private var apps: [CommandBarApp] = []
     private var lastAppScan: Date?
     private var recents: [String] = []
+    private let fileSearch = CommandBarFileSearch()
+    private var fileHits: [CommandBarFileSearch.Hit] = []
+    private var windowEntries: [CommandBarWindowEntry] = []
+    private var menuEntries: [CommandBarMenuEntry] = []
+    private var menuAppName = ""
+    private var windowTask: Task<Void, Never>?
+    private var menuTask: Task<Void, Never>?
+    private var emojiTask: Task<Void, Never>?
+    private static var emojiIndex: [CommandBarEmoji]?
 
     func start() {
         guard !running else { return }
@@ -94,6 +120,9 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
     }
 
     private func show() {
+        // The panel never activates Better Notch, so this stays the app the user is working in.
+        let target = NSWorkspace.shared.frontmostApplication
+        loadDynamicSources(target: target)
         let pointer = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main else { return }
         let visible = screen.visibleFrame
@@ -122,6 +151,13 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
             clipboardObserver = clipboard.$items.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
                 self?.refresh()
             }
+            // @Published emits before the value changes, so act on the emitted value: purge clipboard rows
+            // synchronously the moment history locks, then rebuild once the new state is visible.
+            clipboardLockObserver = clipboard.$isLocked.dropFirst().sink { [weak self] locked in
+                guard let self else { return }
+                if locked { self.purgeClipboardResults() }
+                DispatchQueue.main.async { [weak self] in self?.refresh() }
+            }
         }
 
         let host = NSHostingView(rootView: CommandBarView(module: self))
@@ -130,6 +166,52 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
         panel.setFrame(frame, display: false)
         installMonitors()
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func loadDynamicSources(target: NSRunningApplication?) {
+        fileSearch.onResults = { [weak self] hits in
+            guard let self, self.panel != nil else { return }
+            self.fileHits = hits
+            self.refresh()
+        }
+        if searchWindows && Permissions.isGranted(.accessibility) {
+            windowTask = Task { [weak self] in
+                let entries = await CommandBarWindows.load()
+                guard !Task.isCancelled, let self, self.panel != nil else { return }
+                self.windowEntries = entries
+                self.refresh()
+            }
+        }
+        if searchMenus, Permissions.isGranted(.accessibility), let target,
+           target.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            let pid = target.processIdentifier
+            menuAppName = target.localizedName ?? "App"
+            menuTask = Task { [weak self] in
+                let entries = await Task.detached(priority: .userInitiated) { CommandBarMenus.collect(pid: pid) }.value
+                guard !Task.isCancelled, let self, self.panel != nil else { return }
+                self.menuEntries = entries
+                self.refresh()
+            }
+        }
+        if searchEmoji && Self.emojiIndex == nil && emojiTask == nil {
+            emojiTask = Task { [weak self] in
+                let index = await Task.detached(priority: .utility) { CommandBarEmojiIndex.build() }.value
+                Self.emojiIndex = index
+                self?.emojiTask = nil
+                self?.refresh()
+            }
+        }
+    }
+
+    private func updateFileSearch() {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard panel != nil, searchFiles, !text.hasPrefix(":"), !text.hasPrefix(">"),
+              CommandBarMath.answer(for: text) == nil, Self.webURL(text) == nil else {
+            fileSearch.search("")
+            fileHits = []
+            return
+        }
+        fileSearch.search(text)
     }
 
     private func installMonitors() {
@@ -152,7 +234,13 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
                 case kVK_UpArrow: self.moveSelection(by: -1)
                 case kVK_DownArrow: self.moveSelection(by: 1)
                 case kVK_Return, kVK_ANSI_KeypadEnter:
-                    if self.results.indices.contains(self.selection) { self.run(self.results[self.selection]) }
+                    guard self.results.indices.contains(self.selection) else { break }
+                    let result = self.results[self.selection]
+                    if event.modifierFlags.contains(.command), result.alternate != nil {
+                        self.run(result, alternate: true)
+                    } else {
+                        self.run(result)
+                    }
                 default: return false
                 }
                 return true
@@ -175,6 +263,13 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
         localMonitor = nil
         globalMonitor = nil
         clipboardObserver = nil
+        clipboardLockObserver = nil
+        windowTask?.cancel(); windowTask = nil
+        menuTask?.cancel(); menuTask = nil
+        fileSearch.stop()
+        fileHits = []
+        windowEntries = []
+        menuEntries = []
         query = ""
         results = []
     }
@@ -184,7 +279,22 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
         selection = max(0, min(results.count - 1, selection + step))
     }
 
-    fileprivate func run(_ result: Result) {
+    private var clipboardLocked: Bool {
+        (ModuleRegistry.shared.module("clipboard") as? ClipboardModule)?.isLocked ?? true
+    }
+
+    private func purgeClipboardResults() {
+        let previous = results.indices.contains(selection) ? results[selection].id : nil
+        results.removeAll { $0.clipboardItem != nil }
+        selection = results.firstIndex { $0.id == previous } ?? 0
+    }
+
+    fileprivate func run(_ result: Result, alternate: Bool = false) {
+        // A row built before the history locked must not act on it.
+        if result.clipboardItem != nil && clipboardLocked {
+            purgeClipboardResults()
+            return
+        }
         if result.remembers {
             recents.removeAll { $0 == result.id }
             recents.insert(result.id, at: 0)
@@ -192,7 +302,7 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
             savedRecents = try? JSONEncoder().encode(recents)
         }
         dismiss()
-        result.perform()
+        if alternate, let other = result.alternate { other() } else { result.perform() }
     }
 
     fileprivate func sourcesChanged() {
@@ -204,12 +314,24 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
         guard panel != nil else { return }
         let previous = results.indices.contains(selection) ? results[selection].id : nil
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix(":") && searchEmoji {
+            results = emojiResults(String(text.dropFirst()), limit: 60)
+            selection = resetSelection ? 0 : min(selection, max(0, results.count - 1))
+            return
+        }
+        if text.hasPrefix(">") && searchMenus {
+            let words = Self.normalized(String(text.dropFirst())).split(whereSeparator: \.isWhitespace).map(String.init)
+            results = menuCandidates().compactMap { r in Self.score(r, words: words).map { (r, $0) } }
+                .sorted { $0.1 > $1.1 }.prefix(60).map(\.0)
+            selection = resetSelection ? 0 : min(selection, max(0, results.count - 1))
+            return
+        }
         let recentScores = Dictionary(recents.enumerated().map { ($0.element, 20 - $0.offset) },
                                       uniquingKeysWith: max)
         let words = Self.normalized(text).split(whereSeparator: \.isWhitespace).map(String.init)
         let matches = candidates().compactMap { result -> (Result, Int)? in
             guard let score = Self.score(result, words: words) else { return nil }
-            return (result, score + (recentScores[result.id] ?? 0))
+            return (result, score + result.bias + (recentScores[result.id] ?? 0))
         }
         .sorted { lhs, rhs in
             if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
@@ -232,7 +354,11 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
                 NSWorkspace.shared.open(url)
             })
         }
-        updated.append(contentsOf: matches.prefix(40).map(\.0))
+        updated.append(contentsOf: matches.prefix(50).map(\.0))
+        if searchEmoji, words.count >= 1, text.count >= 3 {
+            // A few emoji at the end for plain queries; ":" shows the full emoji search.
+            updated.append(contentsOf: emojiResults(text, limit: 3).filter { e in !updated.contains { $0.id == e.id } })
+        }
         if url == nil, searchWeb, !text.isEmpty, let search = Self.searchURL(text) {
             updated.append(Result(id: "web", title: "Search the web for “\(text)”", source: "Web", symbol: "globe",
                                   remembers: false) {
@@ -261,15 +387,86 @@ final class CommandBarModule: NSObject, NotchModule, ObservableObject, NSWindowD
                        terms: action.keywords, perform: action.perform)
             }
         }
-        if searchClipboard, registry.isEnabled("clipboard"), let clipboard = registry.module("clipboard") as? ClipboardModule {
+        if searchClipboard, registry.isEnabled("clipboard"), let clipboard = registry.module("clipboard") as? ClipboardModule,
+           !clipboard.isLocked {
             candidates += clipboard.items.map { item in
                 Result(id: "clipboard:\(item.id)", title: item.title, source: "Copy from Clipboard", symbol: item.symbol,
                        clipboardItem: item) { [weak clipboard] in
-                    clipboard?.copy(item)
+                    guard let clipboard, !clipboard.isLocked else { return }
+                    clipboard.copy(item)
+                }
+            }
+        }
+        if searchFiles {
+            candidates += fileHits.map { hit in
+                Result(id: "file:\(hit.url.path)", title: hit.name, source: hit.folder, symbol: "doc",
+                       terms: [hit.folder], alternateLabel: "Reveal in Finder",
+                       alternate: { NSWorkspace.shared.activateFileViewerSelecting([hit.url]) },
+                       bias: -8) {
+                    NSWorkspace.shared.open(hit.url)
+                }
+            }
+        }
+        if searchWindows {
+            candidates += windowEntries.map { entry in
+                Result(id: "window:\(entry.pid):\(entry.window.id.index)", title: entry.window.title,
+                       source: "Window · \(entry.appName)", symbol: entry.window.minimized ? "minus.square" : "macwindow",
+                       terms: [entry.appName], remembers: false, bias: -2) {
+                    CommandBarWindows.focus(entry)
+                }
+            }
+        }
+        if searchMenus { candidates += menuCandidates().map { var r = $0; r.bias = -10; return r } }
+        if searchSnippets, registry.isEnabled("snippets"), let snippets = registry.module("snippets") as? SnippetsModule {
+            candidates += snippets.snippets.map { item in
+                let preview = item.text.replacingOccurrences(of: "\n", with: " ")
+                return Result(id: "snippet:\(item.id)", title: "\(item.trigger)  \(preview.prefix(60))", source: "Snippet",
+                              symbol: "text.badge.plus", terms: [item.trigger, String(item.text.prefix(200))],
+                              alternateLabel: "Copy",
+                              alternate: {
+                                  let rendered = SnippetTemplate.render(item.text, clipboard: NSPasteboard.general.string(forType: .string) ?? "")
+                                  NSPasteboard.general.clearContents()
+                                  NSPasteboard.general.setString(rendered.text, forType: .string)
+                              }) { [weak snippets] in
+                    snippets?.insert(item)
                 }
             }
         }
         return candidates
+    }
+
+    private func menuCandidates() -> [Result] {
+        let app = menuAppName
+        var seen = Set<String>()
+        return menuEntries.compactMap { entry -> Result? in
+            let path = (entry.path + [entry.title]).joined(separator: " › ")
+            guard seen.insert(path).inserted else { return nil }
+            let source = entry.shortcut.isEmpty ? app : "\(app)  \(entry.shortcut)"
+            return Result(id: "menu:\(path)", title: path, source: source, symbol: "filemenu.and.selection",
+                          terms: entry.path, remembers: false) {
+                CommandBarMenus.press(entry.ref)
+            }
+        }
+    }
+
+    private func emojiResults(_ text: String, limit: Int) -> [Result] {
+        guard let index = Self.emojiIndex else { return [] }
+        return CommandBarEmojiIndex.search(text, in: index, limit: limit).map { emoji in
+            Result(id: "emoji:\(emoji.glyph)", title: emoji.name.capitalized, source: "Emoji", symbol: "face.smiling",
+                   remembers: false, glyph: emoji.glyph, alternateLabel: "Copy",
+                   alternate: {
+                       NSPasteboard.general.clearContents()
+                       NSPasteboard.general.setString(emoji.glyph, forType: .string)
+                   }) {
+                if Permissions.isGranted(.accessibility) {
+                    // Pastes into the app in front, then restores the previous clipboard.
+                    SnippetPaster.type(emoji.glyph, cursorTail: 0, deleting: 0)
+                } else {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(emoji.glyph, forType: .string)
+                }
+            }
+        }
     }
 
     private static func normalized(_ text: String) -> String {
@@ -377,7 +574,7 @@ private struct CommandBarView: View {
         VStack(spacing: 0) {
             HStack(spacing: 13) {
                 Image(systemName: "magnifyingglass").foregroundStyle(Theme.accent)
-                TextField("Search apps, actions, and more…", text: $module.query)
+                TextField("Search apps, files, windows, menus…", text: $module.query)
                     .textFieldStyle(.plain)
                     .focused($searchFocused)
                     .accessibilityLabel("Command Bar search")
@@ -404,12 +601,16 @@ private struct CommandBarView: View {
                                 let selected = index == module.selection
                                 Button { module.run(result) } label: {
                                     HStack(spacing: 11) {
-                                        Image(systemName: result.symbol)
-                                            .foregroundStyle(selected ? Theme.accent : Theme.secondary)
-                                            .frame(width: 19)
-                                        Text(result.title).lineLimit(1)
+                                        if let glyph = result.glyph {
+                                            Text(glyph).font(.system(size: 17)).frame(width: 19)
+                                        } else {
+                                            Image(systemName: result.symbol)
+                                                .foregroundStyle(selected ? Theme.accent : Theme.secondary)
+                                                .frame(width: 19)
+                                        }
+                                        Text(result.title).lineLimit(1).truncationMode(.middle)
                                         Spacer(minLength: 10)
-                                        Text(result.source).font(.system(size: 11))
+                                        Text(result.source).font(.system(size: 11)).lineLimit(1).truncationMode(.head)
                                             .foregroundStyle(Theme.secondary)
                                     }
                                     .font(.system(size: 13, weight: .medium))
@@ -437,7 +638,11 @@ private struct CommandBarView: View {
             HStack(spacing: 15) {
                 Label("Navigate", systemImage: "arrow.up.arrow.down")
                 Label("Run", systemImage: "return")
+                if module.results.indices.contains(module.selection), let alt = module.results[module.selection].alternateLabel {
+                    Text("⌘↩ \(alt)")
+                }
                 Spacer()
+                Text(": emoji   > menu").foregroundStyle(Theme.tertiary)
                 Text(module.title)
             }
             .font(.system(size: 11))
@@ -470,6 +675,18 @@ private struct CommandBarSettings: View {
                 Toggle("Calculator and unit conversions", isOn: $module.useCalculator)
                 Toggle("Open URLs", isOn: $module.openLinks)
                 Toggle("Web search", isOn: $module.searchWeb)
+                Toggle("Files (Spotlight, your home folder)", isOn: $module.searchFiles)
+                Toggle("Open windows", isOn: $module.searchWindows)
+                Toggle("Menu commands of the app in front", isOn: $module.searchMenus)
+                Toggle("Snippets", isOn: $module.searchSnippets)
+                Toggle("Emoji", isOn: $module.searchEmoji)
+            }
+            Section("Tips") {
+                Text("Start with “:” to search emoji only, or “>” to search the menus of the app you were using. ⌘↩ runs the secondary action: reveal a file in Finder, or copy a snippet or emoji instead of typing it.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !Permissions.isGranted(.accessibility) {
+                    Button("Grant Accessibility for windows, menus and typing") { Permissions.request(.accessibility) }
+                }
             }
         }
         .formStyle(.grouped)

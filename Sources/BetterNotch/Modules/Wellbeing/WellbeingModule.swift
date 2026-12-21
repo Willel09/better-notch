@@ -9,27 +9,88 @@ private struct WellbeingDay: Codable {
 }
 
 private enum WellbeingReminder: Equatable {
-    case breakPrompt, takingBreak(Date), eyes(Date)
+    case breakPrompt, takingBreak(Date), eyePrompt, eyes(Date), stretch(Int, Date), bedtime(Date)
+}
+
+private enum WellbeingGoal: String, CaseIterable {
+    case breaks = "Breaks"
+    case water = "Water"
+    case mindful = "Mindful min"
+
+    func value(in day: WellbeingDay) -> Int {
+        switch self {
+        case .breaks: day.breaks
+        case .water: day.water
+        case .mindful: Int(day.mindfulSeconds / 60)
+        }
+    }
+
+    func progress(in day: WellbeingDay) -> Double {
+        self == .mindful ? day.mindfulSeconds / 60 : Double(value(in: day))
+    }
+
+    var historyLabel: String {
+        switch self {
+        case .breaks: "Breaks"
+        case .water: "Glasses"
+        case .mindful: "Minutes"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .breaks: .green
+        case .water: .cyan
+        case .mindful: .purple
+        }
+    }
+}
+
+private struct WellbeingStretch {
+    let title: String
+    let instruction: String
+
+    static let sequence = [
+        Self(title: "Shoulder rolls", instruction: "Slowly roll your shoulders up, back, and down."),
+        Self(title: "Look left", instruction: "Gently turn your head left. Keep your shoulders relaxed."),
+        Self(title: "Look right", instruction: "Gently turn your head right. Keep your shoulders relaxed."),
+        Self(title: "Reach upward", instruction: "Gently reach both hands up, then lower your arms.")
+    ]
 }
 
 @MainActor
 final class WellbeingModule: NotchModule, ObservableObject {
     let id = "wellbeing", title = "Wellbeing", symbol = "heart.fill", category = ModuleCategory.productivity
-    let summary = "Take breaks, rest your eyes and track water and mindful minutes."
+    let summary = "Take breaks, stretch, wind down and follow your daily goals."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 194
+    let preferredHeight: CGFloat = 226
 
     @AppStorage(prefKey("wellbeing", "breakGoal")) fileprivate var breakGoal = 8 { didSet { objectWillChange.send() } }
     @AppStorage(prefKey("wellbeing", "waterGoal")) fileprivate var waterGoal = 8 { didSet { objectWillChange.send() } }
     @AppStorage(prefKey("wellbeing", "mindfulGoal")) fileprivate var mindfulGoal = 10 { didSet { objectWillChange.send() } }
-    @AppStorage(prefKey("wellbeing", "interval")) fileprivate var interval = 50 { didSet { objectWillChange.send() } }
-    @AppStorage(prefKey("wellbeing", "eyeRest")) fileprivate var eyeRest = false {
-        didSet {
-            eyeActive = 0
-            if !eyeRest, case .eyes = reminder { setReminder(nil) }
-            objectWillChange.send()
-        }
+    @AppStorage(prefKey("wellbeing", "interval")) fileprivate var interval = 50 {
+        didSet { resetBreakPrompt() }
     }
+    @AppStorage(prefKey("wellbeing", "breakReminders")) fileprivate var breakReminders = true {
+        didSet { resetBreakPrompt() }
+    }
+    @AppStorage(prefKey("wellbeing", "eyeRest")) fileprivate var eyeRest = false {
+        didSet { resetEyePrompt() }
+    }
+    @AppStorage(prefKey("wellbeing", "eyeInterval")) fileprivate var eyeInterval = 20 {
+        didSet { resetEyePrompt() }
+    }
+    @AppStorage(prefKey("wellbeing", "snoozeMinutes")) fileprivate var snoozeMinutes = 10 {
+        didSet { objectWillChange.send() }
+    }
+    @AppStorage(prefKey("wellbeing", "bedtimeEnabled")) fileprivate var bedtimeEnabled = false {
+        didSet { resetBedtimePrompt() }
+    }
+    @AppStorage(prefKey("wellbeing", "bedtimeMinute")) fileprivate var bedtimeMinute = 22 * 60 + 30 {
+        didSet { resetBedtimePrompt() }
+    }
+    @AppStorage(prefKey("wellbeing", "bedtimeResolvedDay")) private var bedtimeResolvedDay = ""
+    @AppStorage(prefKey("wellbeing", "bedtimeSnoozedUntil")) private var bedtimeSnoozedUntil = 0.0
     @AppStorage(prefKey("wellbeing", "dailyProgress")) private var dailyProgress = Data()
     @Published fileprivate private(set) var progress = WellbeingDay()
     @Published fileprivate private(set) var breathStart: TimeInterval?
@@ -41,13 +102,16 @@ final class WellbeingModule: NotchModule, ObservableObject {
     private var timer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var locked = false
-    private var asleep = false
+    private var suspendedBy: Set<Notification.Name> = []
     private var lastTick = 0.0
     private var lastBreathCredit = 0.0
     private var unsavedBreath = 0.0
     private var breakActive = 0.0
     private var eyeActive = 0.0
-    private var snoozedUntil: Date?
+    private var breakSnoozedUntil: Date?
+    private var eyeSnoozedUntil: Date?
+
+    private var isSuspended: Bool { locked || !suspendedBy.isEmpty }
 
     func start() {
         guard timer == nil else { return }
@@ -59,22 +123,31 @@ final class WellbeingModule: NotchModule, ObservableObject {
         distributed.addObserver(self, selector: #selector(lock), name: Notification.Name("com.apple.screenIsLocked"), object: nil)
         distributed.addObserver(self, selector: #selector(unlock), name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
         let workspace = NSWorkspace.shared.notificationCenter
-        workspaceObservers.append(workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.asleep = true
-                self?.pause()
-            }
-        })
-        workspaceObservers.append(workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.asleep = false
-                self?.lastTick = ProcessInfo.processInfo.systemUptime
-            }
-        })
+        let suspensionEvents = [
+            (NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification),
+            (NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification),
+            (NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification)
+        ]
+        for (suspend, resume) in suspensionEvents {
+            workspaceObservers.append(workspace.addObserver(forName: suspend, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.suspendedBy.insert(suspend)
+                    self?.pause()
+                }
+            })
+            workspaceObservers.append(workspace.addObserver(forName: resume, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.suspendedBy.remove(suspend)
+                    self?.lastTick = ProcessInfo.processInfo.systemUptime
+                }
+            })
+        }
         lastTick = ProcessInfo.processInfo.systemUptime
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     func stop() {
@@ -86,8 +159,9 @@ final class WellbeingModule: NotchModule, ObservableObject {
         workspaceObservers.removeAll()
         setReminder(nil)
         resetUsage()
-        snoozedUntil = nil
-        asleep = false
+        breakSnoozedUntil = nil
+        eyeSnoozedUntil = nil
+        suspendedBy.removeAll()
         locked = false
     }
 
@@ -113,7 +187,9 @@ final class WellbeingModule: NotchModule, ObservableObject {
     }
 
     private func dayKey(for date: Date) -> String {
-        let parts = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: date)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 
@@ -131,8 +207,8 @@ final class WellbeingModule: NotchModule, ObservableObject {
         keys.forEach { defaults.removeObject(forKey: $0) }
     }
 
-    private func refreshDay() {
-        let today = dayKey(for: .now)
+    private func refreshDay(at date: Date = .now) {
+        let today = dayKey(for: date)
         guard today != currentDay else { return }
         currentDay = today
         progress = days[today] ?? WellbeingDay()
@@ -154,7 +230,7 @@ final class WellbeingModule: NotchModule, ObservableObject {
         if breathStart != nil {
             stopBreathing()
         } else {
-            guard !locked, !asleep, reminder == nil else { return }
+            guard !isSuspended, reminder == nil else { return }
             let now = ProcessInfo.processInfo.systemUptime
             lastBreathCredit = now
             breathStart = now
@@ -172,15 +248,15 @@ final class WellbeingModule: NotchModule, ObservableObject {
         guard breathStart != nil else { return }
         let elapsed = min(2, max(0, uptime - lastBreathCredit))
         lastBreathCredit = uptime
-        refreshDay()
+        refreshDay(at: date)
         let midnight = Calendar.current.startOfDay(for: date)
         let today = min(date.timeIntervalSince(midnight), elapsed)
         if today < elapsed {
             let yesterday = dayKey(for: midnight.addingTimeInterval(-1))
             days[yesterday, default: WellbeingDay()].mindfulSeconds += elapsed - today
         }
-        progress.mindfulSeconds += today
-        days[currentDay] = progress
+        days[currentDay, default: WellbeingDay()].mindfulSeconds += today
+        progress = days[currentDay] ?? WellbeingDay()
         unsavedBreath += elapsed
         if unsavedBreath >= 10 { saveProgress() }
     }
@@ -190,51 +266,106 @@ final class WellbeingModule: NotchModule, ObservableObject {
         eyeActive = 0
     }
 
+    private func resetBreakPrompt() {
+        breakActive = 0
+        breakSnoozedUntil = nil
+        if reminder == .breakPrompt { setReminder(nil) }
+        objectWillChange.send()
+    }
+
+    private func resetEyePrompt() {
+        eyeActive = 0
+        eyeSnoozedUntil = nil
+        if reminder == .eyePrompt { setReminder(nil) }
+        if !eyeRest, case .eyes = reminder { setReminder(nil) }
+        objectWillChange.send()
+    }
+
+    private func resetBedtimePrompt() {
+        bedtimeSnoozedUntil = 0
+        if case .bedtime = reminder { setReminder(nil) }
+        objectWillChange.send()
+    }
+
+    private func dueBedtime(at date: Date) -> Date? {
+        guard bedtimeEnabled else { return nil }
+        let calendar = Calendar.autoupdatingCurrent
+        let minute = min(max(bedtimeMinute, 0), 1439)
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: date) ?? date
+        for day in [date, yesterday] {
+            guard let bedtime = calendar.date(bySettingHour: minute / 60, minute: minute % 60, second: 0, of: day),
+                  calendar.isDate(bedtime, inSameDayAs: day), bedtime <= date else { continue }
+            guard dayKey(for: bedtime) != bedtimeResolvedDay else { return nil }
+            let snooze = Date(timeIntervalSince1970: bedtimeSnoozedUntil)
+            let earliest = max(bedtime, snooze)
+            let latest = max(bedtime.addingTimeInterval(3600), snooze.addingTimeInterval(600))
+            return (earliest..<latest).contains(date) ? bedtime : nil
+        }
+        return nil
+    }
+
     private func tick() {
         let date = Date()
         let uptime = ProcessInfo.processInfo.systemUptime
         let elapsed = min(2, max(0, uptime - lastTick))
         lastTick = uptime
-        refreshDay()
-        guard !locked, !asleep else { return }
+        refreshDay(at: date)
+        guard !isSuspended else { return }
         creditBreathing(until: uptime, date: date)
         if let reminder {
             switch reminder {
-            case .breakPrompt:
+            case .breakPrompt, .eyePrompt:
                 // Other modules can replace the overlay. Make the reminder eligible again.
                 if NotchOverlay.shared.item?.id != id {
+                    setReminder(nil)
+                }
+            case .bedtime(let bedtime):
+                if NotchOverlay.shared.item?.id != id || dueBedtime(at: date) != bedtime {
                     setReminder(nil)
                 }
             case .takingBreak(let end):
                 updateCountdown(end: end, now: date)
                 if remaining == 0 {
-                    let completionDay = dayKey(for: end)
-                    days[completionDay, default: WellbeingDay()].breaks += 1
-                    progress = days[currentDay] ?? WellbeingDay()
-                    saveProgress()
-                    setReminder(nil)
+                    completeBreak(at: end)
                 } else if NotchOverlay.shared.item == nil {
                     showOverlay()
                 }
             case .eyes(let end):
                 updateCountdown(end: end, now: date)
-                if remaining == 0 || NotchOverlay.shared.item?.id != id { endEyeRest() }
+                if remaining == 0 || NotchOverlay.shared.item?.id != id { endEyeRest(snooze: false) }
+            case .stretch(let step, let end):
+                if NotchOverlay.shared.item?.id != id {
+                    setReminder(nil)
+                } else {
+                    updateCountdown(end: end, now: date)
+                    if remaining == 0 {
+                        if step + 1 == WellbeingStretch.sequence.count {
+                            completeBreak(at: end)
+                        } else {
+                            setReminder(.stretch(step + 1, date.addingTimeInterval(20)))
+                        }
+                    }
+                }
             }
             return
         }
         guard breathStart == nil else { return }
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
-        guard idle <= 120 else {
+        if idle > 120 {
             resetUsage()
-            return
+        } else {
+            if breakReminders && breakSnoozedUntil == nil { breakActive += elapsed }
+            if eyeRest && eyeSnoozedUntil == nil { eyeActive += elapsed }
         }
-        if snoozedUntil == nil { breakActive += elapsed }
-        if eyeRest { eyeActive += elapsed }
         guard NotchOverlay.shared.item == nil else { return }
-        if snoozedUntil.map({ date >= $0 }) ?? (breakActive >= Double(interval) * 60) {
+        if let bedtime = dueBedtime(at: date) {
+            setReminder(.bedtime(bedtime))
+        } else if idle > 120 {
+            return
+        } else if breakReminders, breakSnoozedUntil.map({ date >= $0 }) ?? (breakActive >= Double(interval) * 60) {
             setReminder(.breakPrompt)
-        } else if eyeRest, eyeActive >= 20 * 60 {
-            setReminder(.eyes(date.addingTimeInterval(20)))
+        } else if eyeRest, eyeSnoozedUntil.map({ date >= $0 }) ?? (eyeActive >= Double(eyeInterval) * 60) {
+            setReminder(.eyePrompt)
         }
     }
 
@@ -250,33 +381,105 @@ final class WellbeingModule: NotchModule, ObservableObject {
             return
         }
         switch reminder {
-        case .breakPrompt: remaining = 0
-        case .takingBreak(let end), .eyes(let end): updateCountdown(end: end, now: .now)
+        case .breakPrompt, .eyePrompt, .bedtime: remaining = 0
+        case .takingBreak(let end), .eyes(let end), .stretch(_, let end):
+            updateCountdown(end: end, now: .now)
         }
-        showOverlay()
+        if NotchOverlay.shared.item?.id != id { showOverlay() }
     }
 
     private func showOverlay() {
         let view = WellbeingOverlay(module: self).notchStyle()
-        NotchOverlay.shared.present(id: id, size: CGSize(width: 350, height: 112), AnyView(view))
+        NotchOverlay.shared.present(id: id, size: CGSize(width: 400, height: 128), AnyView(view))
     }
 
     fileprivate func startBreak() {
-        guard reminder == .breakPrompt else { return }
+        guard !isSuspended, reminder == .breakPrompt else { return }
         resetUsage()
-        snoozedUntil = nil
+        breakSnoozedUntil = nil
         setReminder(.takingBreak(Date().addingTimeInterval(300)))
     }
 
     fileprivate func endBreak(snooze: Bool = false) {
         breakActive = 0
-        snoozedUntil = snooze ? Date().addingTimeInterval(600) : nil
+        breakSnoozedUntil = snooze ? snoozeDate : nil
         setReminder(nil)
     }
 
-    fileprivate func endEyeRest() {
+    fileprivate func startEyeRest() {
+        guard !isSuspended, reminder == .eyePrompt else { return }
+        eyeSnoozedUntil = nil
+        setReminder(.eyes(Date().addingTimeInterval(20)))
+    }
+
+    fileprivate func endEyeRest(snooze: Bool) {
         eyeActive = 0
+        eyeSnoozedUntil = snooze ? snoozeDate : nil
         setReminder(nil)
+    }
+
+    private var snoozeDate: Date { Date().addingTimeInterval(Double(snoozeMinutes) * 60) }
+
+    fileprivate func dismissBedtime(snooze: Bool) {
+        guard case .bedtime(let bedtime) = reminder else { return }
+        if !snooze { bedtimeResolvedDay = dayKey(for: bedtime) }
+        bedtimeSnoozedUntil = snooze ? snoozeDate.timeIntervalSince1970 : 0
+        setReminder(nil)
+    }
+
+    fileprivate func startStretch() {
+        guard !isSuspended, breathStart == nil,
+              reminder == .breakPrompt || (reminder == nil && NotchOverlay.shared.item == nil) else { return }
+        resetUsage()
+        breakSnoozedUntil = nil
+        setReminder(.stretch(0, Date().addingTimeInterval(20)))
+    }
+
+    fileprivate func cancelStretch() {
+        guard case .stretch = reminder else { return }
+        setReminder(nil)
+    }
+
+    private func completeBreak(at date: Date) {
+        days[dayKey(for: date), default: WellbeingDay()].breaks += 1
+        progress = days[currentDay] ?? WellbeingDay()
+        saveProgress()
+        setReminder(nil)
+    }
+
+    fileprivate func target(for goal: WellbeingGoal) -> Int {
+        switch goal {
+        case .breaks: breakGoal
+        case .water: waterGoal
+        case .mindful: mindfulGoal
+        }
+    }
+
+    fileprivate var recentDays: [(date: Date, totals: WellbeingDay)] {
+        let calendar = Calendar.autoupdatingCurrent
+        let today = calendar.startOfDay(for: .now)
+        return (-6...0).compactMap { offset in
+            guard let date = calendar.date(byAdding: .day, value: offset, to: today) else { return nil }
+            return (date, days[dayKey(for: date)] ?? WellbeingDay())
+        }
+    }
+
+    fileprivate func streak(for goal: WellbeingGoal) -> Int {
+        let calendar = Calendar.autoupdatingCurrent
+        let today = calendar.startOfDay(for: .now)
+        let target = target(for: goal)
+        var date = today
+        var count = 0
+        while true {
+            if let totals = days[dayKey(for: date)], goal.value(in: totals) >= target {
+                count += 1
+            } else if date != today {
+                break
+            }
+            guard let previous = calendar.date(byAdding: .day, value: -1, to: date) else { break }
+            date = previous
+        }
+        return count
     }
 
     func notchView() -> AnyView { AnyView(WellbeingPane(module: self).notchStyle()) }
@@ -295,18 +498,42 @@ private struct WellbeingOverlay: View {
                 Text("Step away and move around for a few minutes.").foregroundStyle(Theme.secondary)
                 HStack {
                     Button("Start 5-min break") { module.startBreak() }.buttonStyle(.borderedProminent)
+                    Button("Stretch") { module.startStretch() }
                     Button("Skip") { module.endBreak() }
-                    Button("Snooze 10 min") { module.endBreak(snooze: true) }
+                    Button(snoozeTitle) { module.endBreak(snooze: true) }
                 }
             case .takingBreak:
                 Label("Break in progress", systemImage: "figure.walk").font(.headline)
                 Text(String(format: "%d:%02d", module.remaining / 60, module.remaining % 60))
                     .font(.system(size: 24, weight: .semibold)).monospacedDigit()
                 Button("End break early") { module.endBreak() }
+            case .eyePrompt:
+                Label("Time to rest your eyes", systemImage: "eye").font(.headline)
+                Text("Focus on something 20 feet away for 20 seconds.").foregroundStyle(Theme.secondary)
+                HStack {
+                    Button("Start eye rest") { module.startEyeRest() }.buttonStyle(.borderedProminent)
+                    Button("Skip") { module.endEyeRest(snooze: false) }
+                    Button(snoozeTitle) { module.endEyeRest(snooze: true) }
+                }
             case .eyes:
                 Label("Look 20 feet away", systemImage: "eye").font(.headline)
                 Text("\(module.remaining) seconds").font(.system(size: 19, weight: .semibold)).monospacedDigit()
-                Button("Skip") { module.endEyeRest() }
+                Button("End eye rest") { module.endEyeRest(snooze: false) }
+            case .stretch(let step, _):
+                let stretch = WellbeingStretch.sequence[step]
+                Label(stretch.title, systemImage: "figure.flexibility").font(.headline)
+                Text(stretch.instruction).foregroundStyle(Theme.secondary)
+                Text("Step \(step + 1) of \(WellbeingStretch.sequence.count) · \(module.remaining)s")
+                    .monospacedDigit()
+                Button("End stretch") { module.cancelStretch() }
+            case .bedtime:
+                Label("Time to wind down", systemImage: "moon.stars").font(.headline)
+                Text("Wrap up what you’re doing and step away from the screen.").foregroundStyle(Theme.secondary)
+                HStack {
+                    Button("Done") { module.dismissBedtime(snooze: false) }.buttonStyle(.borderedProminent)
+                    Button("Skip tonight") { module.dismissBedtime(snooze: false) }
+                    Button(snoozeTitle) { module.dismissBedtime(snooze: true) }
+                }
             case nil:
                 EmptyView()
             }
@@ -316,6 +543,8 @@ private struct WellbeingOverlay: View {
         .tint(Theme.accent)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+
+    private var snoozeTitle: String { "Snooze \(module.snoozeMinutes) min" }
 }
 
 private struct WellbeingRing: View {
@@ -346,9 +575,7 @@ private struct WellbeingPane: View {
                 VStack(spacing: 10) {
                     HStack { NotchLabel(text: "Daily goals"); Spacer() }
                     HStack(spacing: 9) {
-                        goal("Breaks", value: Double(module.progress.breaks), target: module.breakGoal, color: .green)
-                        goal("Water", value: Double(module.progress.water), target: module.waterGoal, color: .cyan)
-                        goal("Mindful min", value: module.progress.mindfulSeconds / 60, target: module.mindfulGoal, color: .purple)
+                        ForEach(WellbeingGoal.allCases, id: \.self) { goal($0) }
                     }
                     Spacer(minLength: 0)
                     HStack {
@@ -362,6 +589,7 @@ private struct WellbeingPane: View {
                     }
                 }
             }
+            WellbeingHistory(module: module)
             NotchCard {
                 VStack(spacing: 6) {
                     HStack { NotchLabel(text: "Box breathing"); Spacer() }
@@ -369,6 +597,9 @@ private struct WellbeingPane: View {
                         .frame(maxHeight: .infinity)
                     Button(module.breathStart == nil ? "Start breathing" : "Finish") { module.toggleBreathing() }
                         .controlSize(.small)
+                    Button("Guided stretch · 80 sec") { module.startStretch() }
+                        .controlSize(.small)
+                        .disabled(module.breathStart != nil || module.reminder != nil)
                 }
             }
         }
@@ -378,18 +609,74 @@ private struct WellbeingPane: View {
         .onDisappear { module.stopBreathing() }
     }
 
-    private func goal(_ title: String, value: Double, target: Int, color: Color) -> some View {
-        VStack(spacing: 5) {
+    private func goal(_ goal: WellbeingGoal) -> some View {
+        let value = goal.progress(in: module.progress)
+        let target = module.target(for: goal)
+        let streak = module.streak(for: goal)
+        return VStack(spacing: 5) {
             ZStack {
-                WellbeingRing(progress: value / Double(max(1, target)), color: color, size: 52)
+                WellbeingRing(progress: value / Double(max(1, target)), color: goal.color, size: 44)
                 Text("\(Int(value))/\(target)").monospacedDigit().fontWeight(.semibold)
             }
-            Text(title).foregroundStyle(Theme.secondary).lineLimit(1)
+            Text(goal.rawValue).foregroundStyle(Theme.secondary).lineLimit(1)
+            Label("\(streak)d", systemImage: "flame")
+                .foregroundStyle(streak > 0 ? goal.color : Theme.secondary)
+                .monospacedDigit()
         }
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue("\(Int(value)) of \(target)")
+        .accessibilityLabel(goal.rawValue)
+        .accessibilityValue("\(Int(value)) of \(target), streak: \(streak) days")
+        .help("\(goal.rawValue) streak: \(streak) days")
+    }
+}
+
+private struct WellbeingHistory: View {
+    @ObservedObject var module: WellbeingModule
+
+    var body: some View {
+        let days = module.recentDays
+        NotchCard {
+            VStack(alignment: .leading, spacing: 10) {
+                NotchLabel(text: "Last 7 days")
+                HStack(alignment: .top, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Day").foregroundStyle(Theme.secondary)
+                        ForEach(WellbeingGoal.allCases, id: \.self) { goal in
+                            Text(goal.historyLabel).foregroundStyle(goal.color)
+                        }
+                    }
+                    .accessibilityHidden(true)
+                    ForEach(days, id: \.date) { day in
+                        let isToday = Calendar.current.isDateInToday(day.date)
+                        VStack(spacing: 6) {
+                            Text(day.date.formatted(.dateTime.weekday(.narrow)))
+                                .fontWeight(isToday ? .bold : .regular)
+                                .foregroundStyle(isToday ? .white : Theme.secondary)
+                            ForEach(WellbeingGoal.allCases, id: \.self) { goal in
+                                let value = goal.value(in: day.totals)
+                                Text(value, format: .number)
+                                    .fontWeight(value >= module.target(for: goal) ? .bold : .regular)
+                                    .foregroundStyle(value > 0 ? goal.color : Theme.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.65)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(day.date.formatted(date: .complete, time: .omitted))
+                        .accessibilityValue(daySummary(day.totals))
+                        .help("\(day.date.formatted(date: .abbreviated, time: .omitted)): \(daySummary(day.totals))")
+                    }
+                }
+                .font(.system(size: 10))
+            }
+            .monospacedDigit()
+        }
+    }
+
+    private func daySummary(_ totals: WellbeingDay) -> String {
+        "\(totals.breaks) breaks, \(totals.water) glasses of water, \(WellbeingGoal.mindful.value(in: totals)) mindful minutes"
     }
 }
 
@@ -454,17 +741,42 @@ private struct WellbeingSettings: View {
     var body: some View {
         Form {
             Section("Reminders") {
-                Stepper("Break every \(module.interval) active minutes", value: $module.interval, in: 10...180, step: 5)
-                Toggle("20-20-20 eye-rest reminders", isOn: $module.eyeRest)
-                Text("Reminders pause when the screen locks. Two minutes without input resets the active-use timers.")
+                Toggle("Break reminders", isOn: $module.breakReminders)
+                if module.breakReminders {
+                    Stepper("Break every \(module.interval) active minutes", value: $module.interval, in: 10...180, step: 5)
+                }
+                Toggle("Eye-rest reminders", isOn: $module.eyeRest)
+                if module.eyeRest {
+                    Stepper("Eye rest every \(module.eyeInterval) active minutes", value: $module.eyeInterval, in: 5...60, step: 5)
+                }
+                Toggle("Bedtime reminder", isOn: $module.bedtimeEnabled)
+                if module.bedtimeEnabled {
+                    DatePicker("Bedtime (local time)", selection: bedtime, displayedComponents: .hourAndMinute)
+                }
+                Stepper("Snooze for \(module.snoozeMinutes) minutes", value: $module.snoozeMinutes, in: 5...30, step: 5)
+                Text("Reminders pause while locked. Two minutes without input resets the break and eye-rest timers.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Daily goals") {
                 Stepper("Breaks: \(module.breakGoal)", value: $module.breakGoal, in: 1...20)
                 Stepper("Water glasses: \(module.waterGoal)", value: $module.waterGoal, in: 1...20)
                 Stepper("Mindful minutes: \(module.mindfulGoal)", value: $module.mindfulGoal, in: 1...60)
+                Text("Streaks count consecutive days that meet each current goal. Progress stays on this Mac.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var bedtime: Binding<Date> {
+        let calendar = Calendar.autoupdatingCurrent
+        return Binding {
+            calendar.date(from: DateComponents(year: 2001, month: 1, day: 15,
+                                               hour: module.bedtimeMinute / 60,
+                                               minute: module.bedtimeMinute % 60)) ?? .now
+        } set: { date in
+            let parts = calendar.dateComponents([.hour, .minute], from: date)
+            module.bedtimeMinute = (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
+        }
     }
 }

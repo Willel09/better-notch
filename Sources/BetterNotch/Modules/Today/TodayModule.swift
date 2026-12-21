@@ -1,4 +1,5 @@
 import EventKit
+import Combine
 import SwiftUI
 
 private struct TodayEntry: Identifiable, Sendable {
@@ -58,6 +59,7 @@ final class TodayModule: NotchModule, ObservableObject {
     private var eventFetch: Task<Void, Never>?
     private var reminderFetch: Any?
     private var generation = 0
+    private var taskChanges: AnyCancellable?
 
     /// Tasks module items due today (skips ones already shown as reminders).
     fileprivate var tasks: [TodayEntry] {
@@ -114,6 +116,10 @@ final class TodayModule: NotchModule, ObservableObject {
 
     func start() {
         guard timer == nil else { return }
+        if let tasks = ModuleRegistry.shared.module("tasks") as? TasksModule {
+            taskChanges = tasks.objectWillChange.merge(with: ModuleRegistry.shared.objectWillChange)
+                .sink { [weak self] _ in self?.objectWillChange.send() }
+        }
         observer = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
@@ -124,6 +130,7 @@ final class TodayModule: NotchModule, ObservableObject {
     }
 
     func stop() {
+        taskChanges = nil
         timer?.invalidate()
         timer = nil
         if let observer { NotificationCenter.default.removeObserver(observer) }
@@ -259,18 +266,23 @@ private struct TodayNotchView: View {
     var body: some View {
         HStack(spacing: 10) {
             NotchCard {
-                VStack(alignment: .leading, spacing: 7) {
-                    NotchLabel(text: "Today")
-                    Text(module.now.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
-                        .font(.system(size: 15, weight: .semibold))
-                    Divider()
-                    Text(module.hasCalendarAccess ? "\(module.events.count) events" : "Events unavailable")
-                    if module.showReminders {
-                        Text(module.hasReminderAccess ? "\(module.reminders.count) reminders" : "Reminders unavailable")
+                VStack(alignment: .leading, spacing: 5) {
+                    NotchLabel(text: module.now.formatted(.dateTime.weekday(.wide)))
+                    Text(module.now.formatted(.dateTime.month(.abbreviated).day()))
+                        .font(.system(size: 22, weight: .semibold, design: .rounded))
+                    Divider().overlay(Theme.stroke)
+                    Group {
+                        Label(module.hasCalendarAccess ? "\(module.events.count) events" : "Events unavailable", systemImage: "calendar")
+                        if module.showReminders {
+                            Label(module.hasReminderAccess ? "\(module.reminders.count) reminders" : "Reminders unavailable", systemImage: "list.bullet")
+                        }
+                        if ModuleRegistry.shared.isEnabled("tasks") {
+                            Label("\(module.tasks.filter { !$0.completed }.count) tasks left", systemImage: "checkmark.circle")
+                        }
                     }
-                    Text("Local task count unavailable")
+                    .font(.system(size: 11)).lineLimit(1)
                     Spacer(minLength: 3)
-                    Text(module.freeTime).fontWeight(.semibold).foregroundStyle(Theme.accent)
+                    Text(module.freeTime).fontWeight(.semibold).foregroundStyle(Theme.accent).lineLimit(1)
                     if !module.hasCalendarAccess {
                         Button("Grant Calendar access") { module.request(.calendars) }
                             .controlSize(.small)
@@ -280,11 +292,21 @@ private struct TodayNotchView: View {
             }
             .frame(width: 162)
             NotchCard {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 7) {
-                        ForEach(module.timeline) { entry in row(entry) }
+                if module.timeline.count <= 1, module.hasCalendarAccess {
+                    VStack(spacing: 6) {
+                        Image(systemName: "sun.horizon").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+                        Text("Your day is clear").font(.system(size: 12, weight: .semibold))
+                        Text("Events and due items will appear on this timeline.")
+                            .font(.system(size: 11)).foregroundStyle(Theme.secondary)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView(showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(module.timeline) { entry in row(entry) }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
         }
@@ -295,15 +317,21 @@ private struct TodayNotchView: View {
         HStack(spacing: 7) {
             Text(entry.allDay ? "All day" : entry.date.formatted(date: .omitted, time: .shortened))
                 .monospacedDigit()
+                .font(.system(size: 11, weight: entry.kind == .now ? .semibold : .regular))
+                .foregroundStyle(entry.kind == .now ? Theme.accent : Theme.secondary)
                 .frame(width: 70, alignment: .trailing)
             Image(systemName: entry.symbol)
+                .font(.system(size: entry.kind == .now ? 6 : 11))
                 .frame(width: 16)
+                .foregroundStyle(entry.kind == .now ? Theme.accent : (entry.kind == .event ? Theme.accent.opacity(0.85) : Color.white.opacity(0.75)))
                 .accessibilityHidden(true)
             Text(entry.title).lineLimit(1).strikethrough(entry.completed)
+                .font(.system(size: 12, weight: entry.kind == .now ? .semibold : .regular))
             if entry.kind == .now {
-                Rectangle().fill(Theme.accent).frame(height: 1).accessibilityHidden(true)
+                Rectangle().fill(Theme.accent.opacity(0.7)).frame(height: 1).accessibilityHidden(true)
             }
         }
+        .padding(.vertical, 2)
         .foregroundStyle(entry.kind == .now ? Theme.accent : .white)
         .opacity(entry.isPast(at: module.now) ? 0.53 : 1)
         .accessibilityElement(children: .combine)
@@ -314,17 +342,27 @@ private struct TodayWidget: View {
     @ObservedObject var module: TodayModule
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            NotchLabel(text: "Today")
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                NotchLabel(text: "Today")
+                Spacer(minLength: 0)
+                Text(module.now.formatted(.dateTime.weekday(.abbreviated).day())).foregroundStyle(Theme.tertiary)
+            }
             if module.upcoming.isEmpty {
+                Spacer(minLength: 0)
+                Image(systemName: module.hasCalendarAccess ? "checkmark.circle" : "lock").foregroundStyle(Theme.accent)
                 Text(module.hasCalendarAccess ? "Nothing else today" : "Calendar access needed")
                     .foregroundStyle(Theme.secondary)
+                Spacer(minLength: 0)
             }
             ForEach(module.upcoming) { entry in
-                Label(entry.title, systemImage: entry.symbol).fontWeight(.medium).lineLimit(1)
-                Text(entry.allDay ? "All day" : entry.date.formatted(date: .omitted, time: .shortened))
-                    .foregroundStyle(Theme.secondary)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(entry.title).fontWeight(.medium).lineLimit(1)
+                    Text(entry.allDay ? "All day" : entry.date.formatted(date: .omitted, time: .shortened))
+                        .font(.system(size: 10)).foregroundStyle(Theme.accent)
+                }
             }
+            if !module.upcoming.isEmpty { Spacer(minLength: 0) }
         }
         .font(.system(size: 11))
     }

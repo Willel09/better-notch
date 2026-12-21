@@ -6,47 +6,58 @@ final class AIAgentsModule: NotchModule, ObservableObject {
     let title = "AI Agents"
     let symbol = "sparkles"
     let category = ModuleCategory.dev
-    let summary = "Follow Claude Code, Codex and OpenCode sessions: tokens, cost estimate and live work."
+    let summary = "Follow Claude Code, Codex, OpenCode, Copilot CLI and Cursor from local logs."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 190
+    let preferredHeight: CGFloat = 220
 
     @Published private(set) var snapshot = AISnapshot()
+    @AppStorage(prefKey("aiagents", "codexHomes")) private var codexHomes = ""
+    @AppStorage(prefKey("aiagents", "cursorStreams")) private var cursorStreams = ""
 
     private let engine = AIAgentsEngine()
     private var timer: Timer?
     private var busy = false
     private var workStart: [String: Date] = [:]
     private var lastWorking: [String: AIActiveSession] = [:]
+    private var activityProject: String?
     private let activityID = "aiagents.live"
 
     func start() {
         guard timer == nil else { return }
-        tick()
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        timer?.tolerance = 0.5
+        tick()
     }
 
     func stop() {
         timer?.invalidate(); timer = nil
         LiveActivityCenter.shared.remove(activityID)
+        LiveActivityCenter.shared.remove(activityID + ".done")
+        activityProject = nil
         workStart = [:]; lastWorking = [:]
     }
 
     func tick() {
         guard !busy else { return }
         busy = true
-        engine.refresh { [weak self] snap in
+        let sources = AIAgentsEngine.Sources(codexHomes: paths(codexHomes), cursorStreams: paths(cursorStreams))
+        engine.refresh(sources: sources) { [weak self] snap in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.busy = false
                     guard self.timer != nil else { return }
-                    self.snapshot = snap
+                    if self.snapshot != snap { self.snapshot = snap }
                     self.updateActivity(snap)
                 }
             }
         }
+    }
+
+    private func paths(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
     private func updateActivity(_ snap: AISnapshot) {
@@ -64,8 +75,10 @@ final class AIAgentsModule: NotchModule, ObservableObject {
             }
             lastWorking[sid] = nil
         }
-        if let s = working.first {
-            let name = s.project
+        let project = working.first?.project
+        guard project != activityProject else { return }
+        activityProject = project
+        if let name = project {
             LiveActivityCenter.shared.set(LiveActivity(
                 id: activityID, priority: 20,
                 leading: AnyView(Image(systemName: "sparkles").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.accent).symbolEffect(.pulse)),
@@ -85,8 +98,23 @@ final class AIAgentsModule: NotchModule, ObservableObject {
 
     func widgetView() -> AnyView? { AnyView(AIAgentsWidget(module: self)) }
 
+    func settingsView() -> AnyView {
+        AnyView(Form {
+            Section {
+                TextField("Additional Codex homes", text: $codexHomes, axis: .vertical)
+                    .lineLimit(1...4)
+                TextField("Saved Cursor stream-json files", text: $cursorStreams, axis: .vertical)
+                    .lineLimit(1...4)
+            } header: {
+                Text("Local usage sources")
+            } footer: {
+                Text("Enter one absolute or ~/ path per line. Codex also checks ~/.codex, ~/.codex-* and CODEX_HOME. Cursor’s native transcripts show sessions; saved CLI output supplies token counts when reported.")
+            }
+        }.formStyle(.grouped))
+    }
+
     func quickActions() -> [QuickAction] {
-        [QuickAction(id: "aiagents.open", title: "Show AI Agents", symbol: "sparkles", keywords: ["claude", "codex", "tokens"]) { Notch.open(tab: "aiagents") }]
+        [QuickAction(id: "aiagents.open", title: "Show AI Agents", symbol: "sparkles", keywords: ["claude", "codex", "copilot", "cursor", "tokens"]) { Notch.open(tab: "aiagents") }]
     }
 }
 
@@ -109,6 +137,7 @@ private struct AIAgentsWidget: View {
 
 private struct AIAgentsView: View {
     @ObservedObject var module: AIAgentsModule
+    @State private var showCodexLimits = false
 
     var body: some View {
         let snap = module.snapshot
@@ -123,16 +152,41 @@ private struct AIAgentsView: View {
                     }
                     ForEach(AITool.allCases, id: \.self) { t in
                         let u = snap.todayUsage(t)
+                        let hasReportedUsage = snap.days[snap.today]?[t] != nil
+                        let hasPricing = snap.days[snap.today]?[t]?.keys.contains { AIPricing.rates($0) != nil } ?? false
                         HStack(spacing: 6) {
                             Image(systemName: t.symbol).font(.system(size: 10)).foregroundStyle(Theme.accent).frame(width: 14)
                             Text(t.rawValue).font(.system(size: 11))
                             Spacer()
-                            Text(AIFormat.tokens(u.total)).font(.system(size: 11, weight: .semibold, design: .rounded))
-                            Text(String(format: "$%.2f", snap.cost(t))).font(.system(size: 10)).foregroundStyle(Theme.tertiary).frame(width: 40, alignment: .trailing)
+                            Text(hasReportedUsage ? AIFormat.tokens(u.total) : "—")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .help(hasReportedUsage ? "Reported tokens today" : "No local token counts reported today")
+                            Text(hasPricing ? String(format: "$%.2f", snap.cost(t)) : "—")
+                                .font(.system(size: 10)).foregroundStyle(Theme.tertiary).frame(width: 40, alignment: .trailing)
                         }
                     }
-                    if let lim = snap.codexLimit {
-                        Text("Codex: \(lim)").font(.system(size: 10)).foregroundStyle(Theme.tertiary)
+                    if let firstLimit = snap.codexLimits.first {
+                        Button {
+                            showCodexLimits.toggle()
+                        } label: {
+                            Label(snap.codexLimits.count == 1 ? firstLimit : "Codex limits · \(snap.codexLimits.count) groups",
+                                  systemImage: "gauge.with.dots.needle.67percent")
+                                .lineLimit(1).font(.system(size: 10)).foregroundStyle(Theme.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Show local Codex limits")
+                        .popover(isPresented: $showCodexLimits) {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(Array(snap.codexLimits.enumerated()), id: \.offset) { _, limit in
+                                        Text(limit).font(.system(size: 11))
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                            }
+                            .frame(width: 275, height: min(160, CGFloat(snap.codexLimits.count) * 32 + 22))
+                        }
                     }
                     Spacer(minLength: 0)
                     NotchLabel(text: "Last 7 days")
@@ -151,9 +205,14 @@ private struct AIAgentsView: View {
                         ForEach(snap.sessions.prefix(4)) { s in
                             VStack(alignment: .leading, spacing: 1) {
                                 HStack(spacing: 5) {
-                                    Circle().fill(s.working ? Theme.accent : Theme.tertiary).frame(width: 6, height: 6)
-                                    Text(s.project).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                                    Spacer()
+                                        Image(systemName: s.tool.symbol).font(.system(size: 10))
+                                            .foregroundStyle(s.working ? Theme.accent : Theme.tertiary)
+                                            .help("\(s.tool.rawValue) · \(s.working ? "Working" : "Recently active")")
+                                        Text(s.project).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+                                        Spacer()
+                                        if let profile = s.profile {
+                                            Text(profile).font(.system(size: 9)).foregroundStyle(Theme.secondary).lineLimit(1)
+                                        }
                                     Text(s.model).font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1)
                                 }
                                 if !s.snippet.isEmpty {

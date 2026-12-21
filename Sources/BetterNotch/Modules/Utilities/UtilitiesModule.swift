@@ -7,22 +7,34 @@ fileprivate enum UtilitiesTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+fileprivate enum UtilitiesCleanerPage: String, CaseIterable {
+    case cache = "Caches & Logs"
+    case downloads = "Messaging Downloads"
+}
+
 fileprivate enum UtilitiesConfirmation {
-    case stop(UtilitiesPort), trashApps, clean
+    case stop(UtilitiesPort), trashApps, clean, trashDownloads([UtilitiesDownload])
 
     var title: String {
         switch self {
         case .stop(let port): "Stop \(port.process) (PID \(port.pid))?"
         case .trashApps: "Move the selected items to Trash?"
         case .clean: "Move the contents of the selected folders to Trash?"
+        case .trashDownloads(let files): "Move \(files.count) selected download\(files.count == 1 ? "" : "s") to Trash?"
         }
     }
 
     var button: String {
         switch self {
         case .stop: "Stop Process"
-        case .trashApps, .clean: "Move to Trash"
+        case .trashApps, .clean, .trashDownloads: "Move to Trash"
         }
+    }
+
+    var details: String? {
+        guard case .trashDownloads(let files) = self else { return nil }
+        let names = files.prefix(3).map { $0.url.lastPathComponent }.joined(separator: ", ")
+        return files.count > 3 ? "\(names), and \(files.count - 3) more" : names
     }
 }
 
@@ -35,7 +47,7 @@ final class UtilitiesModule: NotchModule, ObservableObject, NotchDropZoneProvide
     let summary = "Uninstaller, cache cleaner, port manager and quit-all in one place."
     let hasNotchTab = true
     let preferredHeight: CGFloat = 230
-    let permissions: [PermissionKind] = [.fullDiskAccess]
+    var permissions: [PermissionKind] { [.fullDiskAccess] + (finderTools.enabled ? [.automation] : []) }
     let dropZoneOrder = 50
 
     @Published fileprivate var tab: UtilitiesTab = .apps {
@@ -51,9 +63,20 @@ final class UtilitiesModule: NotchModule, ObservableObject, NotchDropZoneProvide
     @Published fileprivate private(set) var applications: [UtilitiesFile] = []
     @Published fileprivate private(set) var leftovers: [UtilitiesFile] = []
     @Published fileprivate private(set) var folders: [UtilitiesFile] = []
+    @Published fileprivate private(set) var downloads: [UtilitiesDownload] = []
+    @Published fileprivate private(set) var unavailableFolders = 0
+    @Published fileprivate var cleanerPage: UtilitiesCleanerPage = .cache {
+        didSet {
+            guard cleanerPage != oldValue, tab == .cleaner else { return }
+            confirmation = nil
+            message = ""
+            refresh()
+        }
+    }
     @Published fileprivate private(set) var chosenApp: URL?
     @Published fileprivate var selectedLeftovers: Set<URL> = []
     @Published fileprivate var selectedFolders: Set<URL> = []
+    @Published fileprivate var selectedDownloads: Set<URL> = []
     @Published fileprivate var confirmation: UtilitiesConfirmation?
     @Published fileprivate private(set) var message = ""
     @Published fileprivate private(set) var scanning = false
@@ -61,18 +84,46 @@ final class UtilitiesModule: NotchModule, ObservableObject, NotchDropZoneProvide
 
     private var scan: Task<Void, Never>?
     private var active = false
+    private var reviewSession = 0
+    private let finderTools = FinderTools()
+    fileprivate let downloadPreferences = UtilitiesDownloadPreferences()
+    fileprivate let reviewReminder = UtilitiesReviewReminder()
 
-    func start() { active = true }
+    func start() {
+        active = true
+        finderTools.start()
+        reviewReminder.start()
+        downloadPreferences.onChange = { [weak self] in self?.downloadPreferencesChanged() }
+    }
 
     func stop() {
         active = false
+        reviewSession += 1
         scan?.cancel()
         scan = nil
         scanning = false
         confirmation = nil
+        finderTools.stop()
+        selectedDownloads = []
+        downloads = []
+        unavailableFolders = 0
+        downloadPreferences.onChange = nil
+        downloadPreferences.stop()
+        reviewReminder.stop()
     }
 
     func notchView() -> AnyView { AnyView(UtilitiesNotchView(module: self)) }
+
+    func settingsView() -> AnyView? {
+        AnyView(Form {
+            FinderToolsSettings(tools: finderTools)
+            UtilitiesDownloadSettings(preferences: downloadPreferences)
+            Section("Cleaner Reminders") {
+                UtilitiesReviewReminderPicker(reminder: reviewReminder)
+                UtilitiesReviewReminderStatus(reminder: reviewReminder)
+            }
+        }.formStyle(.grouped))
+    }
 
     func dropZoneView() -> AnyView {
         AnyView(
@@ -91,8 +142,15 @@ final class UtilitiesModule: NotchModule, ObservableObject, NotchDropZoneProvide
                 guard let self else { return }
                 self.tab = .cleaner
                 Notch.open(tab: self.id)
+            },
+            QuickAction(id: "\(id).downloads", title: "Review Messaging Downloads", symbol: "bubble.left.and.bubble.right",
+                        keywords: ["cleaner", "retention", "files"]) { [weak self] in
+                guard let self else { return }
+                self.cleanerPage = .downloads
+                self.tab = .cleaner
+                Notch.open(tab: self.id)
             }
-        ]
+        ] + finderTools.quickActions()
     }
 
     fileprivate func refresh() {
@@ -111,11 +169,37 @@ final class UtilitiesModule: NotchModule, ObservableObject, NotchDropZoneProvide
             if let chosenApp { scanApp(chosenApp) }
             else { performScan({ UtilitiesScans.applications() }) { $0.applications = $1 } }
         case .cleaner:
-            performScan({ UtilitiesScans.cleaner() }) { module, folders in
-                module.folders = folders
-                module.selectedFolders.formIntersection(folders.map(\.url))
+            switch cleanerPage {
+            case .cache:
+                performScan({ UtilitiesScans.cleaner() }) { module, folders in
+                    module.folders = folders
+                    module.selectedFolders.formIntersection(folders.map(\.url))
+                }
+            case .downloads:
+                let folders = downloadPreferences.folders
+                let age = downloadPreferences.ageDays
+                performScan({ UtilitiesDownload.scan(folders: folders, olderThan: age) }) { module, result in
+                    let old = Dictionary(uniqueKeysWithValues: module.downloads.map { ($0.url, $0) })
+                    module.selectedDownloads.formIntersection(result.downloads.compactMap { old[$0.url] == $0 ? $0.url : nil })
+                    module.downloads = result.downloads
+                    module.unavailableFolders = result.unavailable
+                }
             }
         }
+    }
+
+    private func downloadPreferencesChanged() {
+        selectedDownloads = []
+        downloads = []
+        unavailableFolders = 0
+        if case .trashDownloads = confirmation { confirmation = nil }
+        if tab == .cleaner, cleanerPage == .downloads { refresh() }
+    }
+
+    fileprivate func reviewSelectedDownloads() {
+        guard active, !working, !scanning else { return }
+        let selected = downloads.filter { selectedDownloads.contains($0.url) }
+        if !selected.isEmpty { confirmation = .trashDownloads(selected) }
     }
 
     private func performScan<Result: Sendable>(_ work: @escaping @Sendable () -> Result,
@@ -237,6 +321,24 @@ final class UtilitiesModule: NotchModule, ObservableObject, NotchDropZoneProvide
                 }.value
                 await recycle(contents, from: .cleaner)
             }
+        case .trashDownloads(let downloads):
+            let folders = Set(downloadPreferences.folders.map(\.path))
+            let age = downloadPreferences.ageDays
+            let session = reviewSession
+            Task {
+                let reviewedItemsStillMatch = await Task.detached(priority: .utility) {
+                    downloads.allSatisfy { folders.contains($0.url.deletingLastPathComponent().path) } &&
+                        UtilitiesDownload.stillMatches(downloads, olderThan: age)
+                }.value
+                guard session == reviewSession else { finish("Review canceled.", from: .cleaner); return }
+                guard reviewedItemsStillMatch, folders == Set(downloadPreferences.folders.map(\.path)),
+                      age == downloadPreferences.ageDays else {
+                    finish("The files or review settings changed. Review the refreshed list before moving anything.", from: .cleaner)
+                    return
+                }
+                selectedDownloads = []
+                await recycle(downloads.map(\.trashItem), from: .cleaner)
+            }
         }
     }
 
@@ -292,6 +394,9 @@ private struct UtilitiesNotchView: View {
                 if let confirmation = module.confirmation {
                     VStack(spacing: 10) {
                         Text(confirmation.title).fontWeight(.semibold)
+                        if let details = confirmation.details {
+                            Text(details).lineLimit(2).foregroundStyle(Theme.secondary).help(details)
+                        }
                         HStack {
                             Button("Cancel") { module.confirmation = nil }
                             Button(confirmation.button, role: .destructive) { module.confirm() }
@@ -399,6 +504,26 @@ private struct UtilitiesNotchView: View {
     }
 
     private var cleaner: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Picker("Cleaner Review", selection: $module.cleanerPage) {
+                    ForEach(UtilitiesCleanerPage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .disabled(module.working)
+                Spacer()
+                UtilitiesReviewReminderPicker(reminder: module.reviewReminder)
+                    .frame(maxWidth: 225)
+            }
+            switch module.cleanerPage {
+            case .cache: cacheCleaner
+            case .downloads: downloadCleaner
+            }
+        }
+    }
+
+    private var cacheCleaner: some View {
         VStack(spacing: 5) {
             fileRows(module.folders, selection: $module.selectedFolders, empty: "No cache folders found.")
             HStack {
@@ -411,13 +536,56 @@ private struct UtilitiesNotchView: View {
         }
     }
 
+    private var downloadCleaner: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                UtilitiesDownloadCaption(preferences: module.downloadPreferences, unavailable: module.unavailableFolders)
+                Spacer()
+                Button("Add Folders…") { module.downloadPreferences.addFolders() }
+                    .disabled(module.working)
+            }
+            rows(module.downloads, id: \.id, empty: "No eligible files found in the selected folders.") { item in
+                HStack {
+                    Toggle(isOn: selected(item.url, in: $module.selectedDownloads)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                            Text(item.url.deletingLastPathComponent().lastPathComponent)
+                                .lineLimit(1).foregroundStyle(Theme.secondary)
+                        }
+                        .help(item.url.path)
+                    }
+                    .toggleStyle(.checkbox)
+                    .disabled(module.scanning || module.working)
+                    Spacer()
+                    Text(item.activity.formatted(date: .abbreviated, time: .omitted))
+                        .foregroundStyle(Theme.secondary)
+                    Text(utilitiesBytes(item.bytes)).monospacedDigit().foregroundStyle(Theme.secondary)
+                    NotchIconButton(symbol: "folder", help: "Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([item.url])
+                    }
+                    .accessibilityLabel("Show \(item.url.lastPathComponent) in Finder")
+                }
+            }
+            HStack {
+                Text("\(module.selectedDownloads.count) selected").foregroundStyle(Theme.secondary)
+                Spacer()
+                Button("Move Selected to Trash…") { module.reviewSelectedDownloads() }
+                    .disabled(module.selectedDownloads.isEmpty || module.scanning || module.working)
+            }
+        }
+    }
+
+    private func selected(_ url: URL, in selection: Binding<Set<URL>>) -> Binding<Bool> {
+        Binding(get: { selection.wrappedValue.contains(url) }, set: { selected in
+            if selected { selection.wrappedValue.insert(url) }
+            else { selection.wrappedValue.remove(url) }
+        })
+    }
+
     private func fileRows(_ items: [UtilitiesFile], selection: Binding<Set<URL>>, empty: String) -> some View {
         rows(items, id: \.id, empty: empty) { file in
             HStack {
-                Toggle(isOn: Binding(get: { selection.wrappedValue.contains(file.url) }, set: { selected in
-                    if selected { selection.wrappedValue.insert(file.url) }
-                    else { selection.wrappedValue.remove(file.url) }
-                })) {
+                Toggle(isOn: selected(file.url, in: selection)) {
                     Text(file.name).lineLimit(1).truncationMode(.middle).help(file.url.path)
                 }
                 .toggleStyle(.checkbox)
@@ -438,6 +606,21 @@ private struct UtilitiesNotchView: View {
             .padding(.trailing, 10)
         }
         .frame(maxHeight: .infinity)
+    }
+}
+
+private struct UtilitiesDownloadCaption: View {
+    @ObservedObject var preferences: UtilitiesDownloadPreferences
+    let unavailable: Int
+
+    var body: some View {
+        let folders = preferences.folders.count
+        let note = unavailable > 0 ? " · \(unavailable) unavailable" : ""
+        Text(preferences.pickerMessage.isEmpty
+             ? "\(folders) folder\(folders == 1 ? "" : "s") · \(preferences.ageDays)+ days old\(note)"
+             : preferences.pickerMessage)
+            .foregroundStyle(Theme.secondary)
+            .lineLimit(1)
     }
 }
 

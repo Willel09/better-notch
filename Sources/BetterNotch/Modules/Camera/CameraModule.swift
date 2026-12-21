@@ -10,10 +10,11 @@ final class CameraModule: NotchModule, ObservableObject {
     let title = "Mirror"
     let symbol = "camera.fill"
     let category = ModuleCategory.utilities
-    let summary = "Check your camera in the notch before a call."
+    let summary = "Check your camera or watch a selected window in the notch."
     let hasNotchTab = true
     let defaultEnabled = false
-    let permissions: [PermissionKind] = [.camera]
+    var permissions: [PermissionKind] { watchMode ? [.screenRecording] : [.camera] }
+    @Published var watchMode = false
     let preferredHeight: CGFloat = 170
 
     @Published private(set) var authorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
@@ -68,6 +69,7 @@ final class CameraModule: NotchModule, ObservableObject {
 
     func stop() {
         enabled = false
+        watchMode = false
         stopSession()
     }
 
@@ -107,7 +109,35 @@ final class CameraModule: NotchModule, ObservableObject {
         }
     }
 
-    func notchView() -> AnyView { AnyView(CameraNotchView(module: self)) }
+    func notchView() -> AnyView { AnyView(MirrorSwitcher(module: self)) }
+
+    func quickActions() -> [QuickAction] {
+        [QuickAction(id: "camera.watch", title: "Watch a Window", symbol: "macwindow") { [weak self] in
+            self?.watchMode = true
+            Notch.open(tab: "camera")
+        }]
+    }
+}
+
+private struct MirrorSwitcher: View {
+    @ObservedObject var module: CameraModule
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach([false, true], id: \.self) { watch in
+                    Button {
+                        module.watchMode = watch
+                    } label: {
+                        Label(watch ? "Watch" : "Mirror", systemImage: watch ? "macwindow" : "camera")
+                            .frame(width: 92, alignment: .leading).padding(8)
+                            .background(module.watchMode == watch ? Theme.cardHover : .clear, in: RoundedRectangle(cornerRadius: 9))
+                    }.buttonStyle(.plain)
+                }
+            }
+            if module.watchMode { WatchWindowView() }
+            else { CameraNotchView(module: module) }
+        }
+    }
 }
 
 private struct CameraNotchView: View {

@@ -1,7 +1,7 @@
 import Foundation
 
-struct DeviceBatteryReading: Identifiable {
-    struct Level: Identifiable {
+struct DeviceBatteryReading: Identifiable, Equatable {
+    struct Level: Identifiable, Equatable {
         let label: String
         let percent: Int
         var id: String { label }

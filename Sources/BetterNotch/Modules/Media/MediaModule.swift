@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ImageIO
 
 enum MediaPlayerKind: String, CaseIterable {
     case spotify, music
@@ -41,11 +42,15 @@ final class MediaModule: NotchModule, ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var distObservers: [NSObjectProtocol] = []
     private var busy = false
+    private var pollRequested = false
+    private var discardPollResult = false
     private var generation = 0
     private var lastActive: MediaPlayerKind?
     private let queue = DispatchQueue(label: "betternotch.media.applescript")
     private var lyricsTask: Task<Void, Never>?
     private var artTask: Task<Void, Never>?
+    private var activityTrack: String?
+    private var activityArtwork: NSImage?
 
     // MARK: Prefs
     private var sourcePref: String { UserDefaults.standard.string(forKey: prefKey("media", "source")) ?? "auto" }
@@ -63,10 +68,13 @@ final class MediaModule: NotchModule, ObservableObject {
 
     // MARK: Lifecycle
     func start() {
+        guard observers.isEmpty else { return }
         let generation = self.generation
         let ws = NSWorkspace.shared.notificationCenter
         for n in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-            observers.append(ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in
+            observers.append(ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] notice in
+                guard let app = notice.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      MediaPlayerKind.allCases.contains(where: { $0.bundleID == app.bundleIdentifier }) else { return }
                 MainActor.assumeIsolated {
                     guard let self, self.generation == generation else { return }
                     self.evaluateRunning()
@@ -78,7 +86,7 @@ final class MediaModule: NotchModule, ObservableObject {
             distObservers.append(dc.addObserver(forName: NSNotification.Name(n), object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.generation == generation else { return }
-                    self.poll()
+                    self.schedulePoll(after: 0.15)
                 }
             })
         }
@@ -88,6 +96,7 @@ final class MediaModule: NotchModule, ObservableObject {
     func stop() {
         generation += 1
         busy = false
+        pollRequested = false
         timer?.invalidate(); timer = nil
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         observers = []
@@ -95,31 +104,28 @@ final class MediaModule: NotchModule, ObservableObject {
         distObservers = []
         lyricsTask?.cancel(); artTask?.cancel()
         clearState()
+        activityTrack = nil
+        activityArtwork = nil
         LiveActivityCenter.shared.remove("media")
         LiveActivityCenter.shared.remove("media.track")
     }
 
     private func evaluateRunning() {
-        let any = MediaPlayerKind.allCases.contains { AppleScript.isRunning($0.bundleID) }
-        if any {
-            if timer == nil {
-                let generation = self.generation
-                timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        guard let self, self.generation == generation else { return }
-                        self.poll()
-                    }
-                }
-            }
-            poll()
-        } else {
-            timer?.invalidate(); timer = nil
+        if MediaPlayerKind.allCases.contains(where: { AppleScript.isRunning($0.bundleID) }) {
+            schedulePoll(after: 0)
+        } else if player != nil || busy || timer != nil {
+            discardPollResult = busy
+            pollRequested = false
+            timer?.invalidate()
+            timer = nil
             clearState()
             updateActivity()
         }
     }
 
     private func clearState() {
+        lyricsTask?.cancel(); lyricsTask = nil
+        artTask?.cancel(); artTask = nil
         player = nil; title_ = ""; artist = ""; album = ""; isPlaying = false
         duration = 0; position = 0; trackKey = ""; artwork = nil; lyrics = []; lyricsStatus = ""
     }
@@ -136,20 +142,58 @@ final class MediaModule: NotchModule, ObservableObject {
         var repeatMode: Int
     }
 
+    private func schedulePoll(after delay: TimeInterval) {
+        if busy {
+            pollRequested = true
+            return
+        }
+        let deadline = Date().addingTimeInterval(delay)
+        if let timer, timer.fireDate <= deadline { return }
+        timer?.invalidate()
+        let generation = self.generation
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == generation else { return }
+                self.timer = nil
+                self.poll()
+            }
+        }
+        timer.tolerance = delay >= 1 ? delay * 0.1 : 0
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
     private func poll() {
-        guard !busy else { return }
-        let kinds = MediaPlayerKind.allCases.filter { AppleScript.isRunning($0.bundleID) }
-        guard !kinds.isEmpty else { evaluateRunning(); return }
+        if busy {
+            pollRequested = true
+            return
+        }
+        let running = MediaPlayerKind.allCases.filter { AppleScript.isRunning($0.bundleID) }
+        guard !running.isEmpty else { evaluateRunning(); return }
+        let source = MediaPlayerKind(rawValue: sourcePref)
+        let kinds = running.filter { source == nil || $0 == source }
+        guard !kinds.isEmpty else {
+            apply([])
+            schedulePoll(after: 5)
+            return
+        }
+        timer?.invalidate()
+        timer = nil
         busy = true
+        discardPollResult = false
         let generation = self.generation
         queue.async { [weak self] in
             var infos: [Info] = []
-            for k in kinds { if let i = MediaModule.query(k) { infos.append(i) } }
+            for k in kinds { if let i = autoreleasepool(invoking: { MediaModule.query(k) }) { infos.append(i) } }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.generation == generation else { return }
                     self.busy = false
-                    self.apply(infos)
+                    if !self.discardPollResult { self.apply(infos) }
+                    guard !self.discardPollResult || self.pollRequested else { return }
+                    let delay: TimeInterval = self.pollRequested ? 0.15 : self.isPlaying ? 2 : 5
+                    self.pollRequested = false
+                    self.schedulePoll(after: delay)
                 }
             }
         }
@@ -216,13 +260,17 @@ final class MediaModule: NotchModule, ObservableObject {
         lastActive = i.kind
         let key = "\(i.kind.rawValue)|\(i.title)|\(i.artist)|\(i.album)"
         let changed = key != trackKey
-        let wasPlaying = isPlaying
-        player = i.kind
-        title_ = i.title; artist = i.artist; album = i.album
-        isPlaying = i.playing
-        duration = i.duration
+        if !isPlaying, !i.playing, position != i.position { objectWillChange.send() }
+        if player != i.kind { player = i.kind }
+        if title_ != i.title { title_ = i.title }
+        if artist != i.artist { artist = i.artist }
+        if album != i.album { album = i.album }
+        if isPlaying != i.playing { isPlaying = i.playing }
+        if duration != i.duration { duration = i.duration }
         position = i.position; positionStamp = Date()
-        volume = i.volume; shuffle = i.shuffle; repeatMode = i.repeatMode
+        if volume != i.volume { volume = i.volume }
+        if shuffle != i.shuffle { shuffle = i.shuffle }
+        if repeatMode != i.repeatMode { repeatMode = i.repeatMode }
         if changed {
             trackKey = key
             artwork = nil
@@ -231,7 +279,6 @@ final class MediaModule: NotchModule, ObservableObject {
             loadLyrics(i)
         }
         updateActivity(announce: changed && i.playing)
-        if changed == false && wasPlaying != i.playing { updateActivity() }
     }
 
     // MARK: Artwork
@@ -241,7 +288,11 @@ final class MediaModule: NotchModule, ObservableObject {
         artTask = Task { [weak self] in
             var image: NSImage?
             if i.kind == .spotify, let url = URL(string: i.artURL), !i.artURL.isEmpty {
-                if let (data, _) = try? await URLSession.shared.data(from: url) { image = NSImage(data: data) }
+                if let (data, _) = try? await URLSession.shared.data(from: url) {
+                    image = await Task.detached(priority: .utility) {
+                        MediaModule.thumbnail(CGImageSourceCreateWithData(data as CFData, nil))
+                    }.value
+                }
             } else if i.kind == .music {
                 image = await Task.detached { MediaModule.musicArtwork() }.value
             }
@@ -272,10 +323,18 @@ final class MediaModule: NotchModule, ObservableObject {
         end if
         return "none"
         """
-        guard AppleScript.run(script) == "ok", let img = NSImage(contentsOfFile: path) else { return nil }
-        // Force decode into memory before the temp file is removed.
-        guard let tiff = img.tiffRepresentation else { return nil }
-        return NSImage(data: tiff)
+        guard AppleScript.run(script) == "ok" else { return nil }
+        return thumbnail(CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil))
+    }
+
+    nonisolated private static func thumbnail(_ source: CGImageSource?) -> NSImage? {
+        guard let source, let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 384
+        ] as CFDictionary) else { return nil }
+        return NSImage(cgImage: image, size: .zero)
     }
 
     // MARK: Lyrics (lrclib.net, optional, cached)
@@ -363,16 +422,20 @@ final class MediaModule: NotchModule, ObservableObject {
     // MARK: Live activity
     private func updateActivity(announce: Bool = false) {
         let center = LiveActivityCenter.shared
-        guard liveOn, hasTrack else {
-            center.remove("media"); center.remove("media.track")
+        let enabled = liveOn && hasTrack
+        if !enabled, center.activities["media.track"] != nil { center.remove("media.track") }
+        guard enabled, isPlaying else {
+            if activityTrack != nil { center.remove("media") }
+            activityTrack = nil
+            activityArtwork = nil
             return
         }
-        if isPlaying {
+        if activityTrack != trackKey || activityArtwork !== artwork {
+            activityTrack = trackKey
+            activityArtwork = artwork
             center.set(LiveActivity(id: "media", priority: 10,
                                     leading: AnyView(MediaArtworkThumb(image: artwork)),
                                     trailing: AnyView(MediaBars(playing: true, tint: Theme.accent))))
-        } else {
-            center.remove("media")
         }
         if announce {
             let line = artist.isEmpty ? title_ : "\(title_) – \(artist)"
@@ -402,7 +465,11 @@ final class MediaModule: NotchModule, ObservableObject {
 // MARK: - Lyrics store
 
 enum MediaLyricsStore {
-    private static var memory: [String: String] = [:]
+    @MainActor private static let memory: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 64
+        return cache
+    }()
 
     private static var dir: URL {
         let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -418,10 +485,12 @@ enum MediaLyricsStore {
     /// Returns raw synced LRC text or nil. Only called when the user enabled lyrics.
     static func fetch(title: String, artist: String, album: String, duration: Double) async -> String? {
         let key = "\(artist)-\(title)-\(Int(duration))".lowercased()
-        if let m = await MainActor.run(body: { memory[key] }) { return m.isEmpty ? nil : m }
+        if let m = await MainActor.run(body: { memory.object(forKey: key as NSString).map { $0 as String } }) {
+            return m.isEmpty ? nil : m
+        }
         let file = dir.appendingPathComponent(fileName(key))
         if let s = try? String(contentsOf: file, encoding: .utf8) {
-            await MainActor.run { memory[key] = s }
+            await MainActor.run { memory.setObject(s as NSString, forKey: key as NSString) }
             return s.isEmpty ? nil : s
         }
         var c = URLComponents(string: "https://lrclib.net/api/get")!
@@ -442,7 +511,7 @@ enum MediaLyricsStore {
         if http.statusCode == 200 || http.statusCode == 404 {
             try? result.write(to: file, atomically: true, encoding: .utf8)
             let r = result
-            await MainActor.run { memory[key] = r }
+            await MainActor.run { memory.setObject(r as NSString, forKey: key as NSString) }
         }
         return result.isEmpty ? nil : result
     }
