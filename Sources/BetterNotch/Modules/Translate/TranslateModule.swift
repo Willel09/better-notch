@@ -108,8 +108,8 @@ private enum TranslateKeychain {
     private static func migrateLegacy() throws {
         let oldPreference = prefKey("translate", "apiKey")
         let defaults = UserDefaults.standard
-        guard let oldKey = defaults.string(forKey: oldPreference) else { return }
-        if !oldKey.isEmpty, try read() == nil { try write(oldKey) }
+        guard let oldKey = defaults.string(forKey: oldPreference), !oldKey.isEmpty else { return }
+        try write(oldKey)
         defaults.removeObject(forKey: oldPreference)
     }
 
@@ -226,7 +226,9 @@ final class TranslateModule: NotchModule, ObservableObject {
     @Published fileprivate private(set) var result = ""
     @Published fileprivate private(set) var loading = false
     @Published fileprivate private(set) var error: String?
+    @Published fileprivate var migrationError: String?
     private var request: Task<Void, Never>?
+    private var migration: Task<Void, Never>?
 
     fileprivate var sourceLanguage: TranslateLanguage? {
         get { TranslateLanguage(rawValue: sourcePreference) }
@@ -244,10 +246,24 @@ final class TranslateModule: NotchModule, ObservableObject {
             }
             splitModels = true
         }
-        Task { try? await TranslateKeychain.migrateIfNeeded() }
+        migration?.cancel()
+        migration = Task { [weak self] in
+            do {
+                try await TranslateKeychain.migrateIfNeeded()
+                guard !Task.isCancelled else { return }
+                self?.migrationError = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.migrationError = "Couldn’t move the saved API key to Keychain. \(error.localizedDescription)"
+            }
+        }
     }
 
-    func stop() { invalidate() }
+    func stop() {
+        migration?.cancel()
+        migration = nil
+        invalidate()
+    }
 
     private func invalidate() {
         request?.cancel()
@@ -273,6 +289,7 @@ final class TranslateModule: NotchModule, ObservableObject {
             do {
                 let translated = try await input.run()
                 guard !Task.isCancelled else { return }
+                if input.provider == .openAI { self?.migrationError = nil }
                 self?.result = translated
             } catch {
                 guard !Task.isCancelled else { return }
@@ -365,7 +382,7 @@ private struct TranslatePane: View {
                 if module.loading {
                     ProgressView().controlSize(.small).accessibilityLabel("Translating")
                 }
-                if let error = module.error {
+                if let error = module.error ?? module.migrationError {
                     Text(error).foregroundStyle(.orange).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
@@ -497,7 +514,10 @@ private struct TranslateSettings: View {
         }
         .formStyle(.grouped)
         .task {
-            do { hasKey = try await TranslateKeychain.key() != nil }
+            do {
+                hasKey = try await TranslateKeychain.key() != nil
+                module.migrationError = nil
+            }
             catch { status = error.localizedDescription }
         }
     }
@@ -508,6 +528,7 @@ private struct TranslateSettings: View {
             defer { saving = false }
             do {
                 try await TranslateKeychain.save(value)
+                module.migrationError = nil
                 hasKey = value != nil
                 key = ""
                 status = hasKey ? "API key saved in Keychain." : "API key removed."

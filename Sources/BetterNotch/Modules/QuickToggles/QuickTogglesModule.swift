@@ -110,6 +110,7 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     private static let awakeKey = prefKey("toggles", "awakeMinutes")
     private static let sleepKey = prefKey("toggles", "sleepMinutes")
     private static let awakeLiveID = "toggles.awake"
+    private static let finderLiveID = "toggles.finder"
 
     private var awakeAssertion: IOPMAssertionID = 0
     private var awakeWork: DispatchWorkItem?
@@ -150,6 +151,7 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
         themeObserver = nil
         stopAwake()
         stopSleepTimer()
+        LiveActivityCenter.shared.remove(Self.finderLiveID)
     }
 
     // MARK: state
@@ -220,7 +222,7 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
         case .emptyTrash:
             confirmEmptyTrash()
         case .ejectAll:
-            osascript(#"tell application "Finder" to eject (every disk whose ejectable is true)"#)
+            scriptFinder("eject (every disk whose ejectable is true)")
         }
     }
 
@@ -311,6 +313,34 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
         }
     }
 
+    private func scriptFinder(_ command: String) {
+        guard AppleScript.isRunning("com.apple.finder") else {
+            flashFinderUnavailable()
+            return
+        }
+        let source = """
+        if application id "com.apple.finder" is running then
+            tell application id "com.apple.finder" to \(command)
+        else
+            return "Finder is not running"
+        end if
+        """
+        Shell.async("/usr/bin/osascript", ["-e", source]) { [weak self] output, _ in
+            guard let self, ModuleRegistry.shared.isEnabled(self.id) else { return }
+            if output == "Finder is not running" { self.flashFinderUnavailable() }
+            self.refresh()
+        }
+    }
+
+    private func flashFinderUnavailable() {
+        LiveActivityCenter.shared.flash(LiveActivity(
+            id: Self.finderLiveID,
+            leading: AnyView(Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)),
+            trailing: AnyView(EmptyView()),
+            below: AnyView(Text("Finder is not running").font(.system(size: 11)).foregroundStyle(.white))
+        ))
+    }
+
     private func confirmEmptyTrash() {
         let alert = NSAlert()
         alert.messageText = "Empty the Trash?"
@@ -320,7 +350,7 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        osascript(#"tell application "Finder" to empty the trash"#)
+        scriptFinder("empty the trash")
     }
 
     // MARK: Command Bar / menu bar

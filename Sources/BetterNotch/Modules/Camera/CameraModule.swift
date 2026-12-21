@@ -22,19 +22,36 @@ final class CameraModule: NotchModule, ObservableObject {
 
     let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "bn.camera.session")
+    private var enabled = false
+    private var visiblePreviews = 0
+    private var authorizationPending = false
+
+    func start() {
+        enabled = true
+        startPreviewIfNeeded()
+    }
 
     func previewAppeared() {
+        visiblePreviews += 1
+        if visiblePreviews == 1 { startPreviewIfNeeded() }
+    }
+
+    private func startPreviewIfNeeded() {
+        guard enabled, visiblePreviews > 0 else { return }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             authorized = true
             startSession()
         case .notDetermined:
+            guard !authorizationPending else { return }
+            authorizationPending = true
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self else { return }
+                        self.authorizationPending = false
                         self.authorized = granted
-                        if granted { self.startSession() }
+                        if granted, self.enabled, self.visiblePreviews > 0 { self.startSession() }
                     }
                 }
             }
@@ -44,10 +61,13 @@ final class CameraModule: NotchModule, ObservableObject {
     }
 
     func previewDisappeared() {
-        stopSession()
+        guard visiblePreviews > 0 else { return }
+        visiblePreviews -= 1
+        if visiblePreviews == 0 { stopSession() }
     }
 
     func stop() {
+        enabled = false
         stopSession()
     }
 
@@ -69,8 +89,9 @@ final class CameraModule: NotchModule, ObservableObject {
             let isRunning = session.isRunning
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.running = isRunning
-                    self?.noCamera = !hasCamera
+                    guard let self, self.enabled, self.visiblePreviews > 0 else { return }
+                    self.running = isRunning
+                    self.noCamera = !hasCamera
                 }
             }
         }
