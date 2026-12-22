@@ -475,7 +475,7 @@ private struct UtilitiesNotchView: View {
                     VStack(spacing: 10) {
                         Text(confirmation.title).fontWeight(.semibold)
                         if let details = confirmation.details {
-                            Text(details).lineLimit(2).foregroundStyle(Theme.secondary).help(details)
+                            Text(details).lineLimit(2).foregroundStyle(Theme.secondary).notchHelp(details)
                         }
                         HStack {
                             Button("Cancel") { module.confirmation = nil }
@@ -496,7 +496,7 @@ private struct UtilitiesNotchView: View {
                     Text(module.working ? "Working…" : module.scanning ? "Scanning…" : module.message)
                         .foregroundStyle(Theme.secondary)
                         .lineLimit(1)
-                        .help(module.message)
+                        .notchHelp(module.message)
                 }
             }
             .font(.system(size: 11))
@@ -519,17 +519,17 @@ private struct UtilitiesNotchView: View {
                 HStack {
                     if let icon = app.icon { Image(nsImage: icon).resizable().frame(width: 19, height: 19) }
                      Text(app.localizedName ?? "Process \(app.processIdentifier)").lineLimit(1)
-                        .help(app.localizedName ?? "Process \(app.processIdentifier)")
+                        .notchHelp(app.localizedName ?? "Process \(app.processIdentifier)")
                     Spacer()
                     Button("Quit") { module.quit([app], force: NSEvent.modifierFlags.contains(.option)) }
-                        .help("Hold Option to force quit.")
+                        .notchHelp("Hold Option to force quit.")
                 }
             }
             HStack {
                 Text("Hold ⌥ to force quit").foregroundStyle(Theme.secondary)
                 Spacer()
                 Button("Quit Others") { module.quitAll(keepingFrontmost: true) }
-                    .help("Quit all apps except the frontmost app.")
+                    .notchHelp("Quit all apps except the frontmost app.")
                 Button("Quit All") { module.quitAll(keepingFrontmost: false) }
             }
         }
@@ -538,7 +538,7 @@ private struct UtilitiesNotchView: View {
     private var ports: some View {
         rows(module.ports, id: \.id, empty: "No TCP listeners found.") { port in
             HStack {
-                Text(port.process).lineLimit(1).help(port.process)
+                Text(port.process).lineLimit(1).notchHelp(port.process)
                 Spacer()
                 Text("PID \(port.pid)").foregroundStyle(Theme.secondary).monospacedDigit()
                 Text(":\(port.port)").monospacedDigit().frame(width: 56, alignment: .trailing)
@@ -557,7 +557,7 @@ private struct UtilitiesNotchView: View {
                 rows(module.applications, id: \.id, empty: "No removable apps found.") { app in
                     Button { module.chooseApp(app.url) } label: {
                         HStack {
-                            Text(app.name).lineLimit(1).help(app.url.path)
+                            Text(app.name).lineLimit(1).notchHelp(app.url.path)
                             Spacer()
                             Text(utilitiesBytes(app.bytes)).monospacedDigit().foregroundStyle(Theme.secondary)
                             Image(systemName: "chevron.right").foregroundStyle(Theme.secondary)
@@ -635,7 +635,7 @@ private struct UtilitiesNotchView: View {
                             Text(item.url.deletingLastPathComponent().lastPathComponent)
                                 .lineLimit(1).foregroundStyle(Theme.secondary)
                         }
-                        .help(item.url.path)
+                        .notchHelp(item.url.path)
                     }
                     .toggleStyle(.checkbox)
                     .disabled(module.scanning || module.working)
@@ -669,7 +669,7 @@ private struct UtilitiesNotchView: View {
         rows(items, id: \.id, empty: empty) { file in
             HStack {
                 Toggle(isOn: selected(file.url, in: selection)) {
-                    Text(file.name).lineLimit(1).truncationMode(.middle).help(file.url.path)
+                    Text(file.name).lineLimit(1).truncationMode(.middle).notchHelp(file.url.path)
                 }
                 .toggleStyle(.checkbox)
                 .disabled(module.scanning || module.working)

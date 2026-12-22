@@ -422,9 +422,9 @@ private struct TranslateWidget: View {
                     HStack(spacing: 5) { ProgressView().controlSize(.mini); Text("Translating…") }
                         .foregroundStyle(Theme.secondary)
                 } else if !module.result.isEmpty {
-                    Text(module.result).foregroundStyle(.white).lineLimit(3).help(module.result)
+                    Text(module.result).foregroundStyle(.white).lineLimit(3).notchHelp(module.result)
                 } else if let error = module.error {
-                    Text(error).foregroundStyle(.orange).lineLimit(2).help(error)
+                    Text(error).foregroundStyle(.orange).lineLimit(2).notchHelp(error)
                 } else {
                     Text("Copy text, then translate it here.").foregroundStyle(Theme.tertiary).lineLimit(2)
                 }
@@ -435,7 +435,7 @@ private struct TranslateWidget: View {
                 Button { module.translateClipboard() } label: {
                     Label("Clipboard", systemImage: "doc.on.clipboard").lineLimit(1)
                 }
-                .help("Translate the text on the clipboard")
+                .notchHelp("Translate the text on the clipboard")
                 Spacer(minLength: 0)
                 NotchIconButton(symbol: "arrow.up.forward", size: 20, help: "Open translator") { Notch.open(tab: module.id) }
                     .accessibilityLabel("Open translator")
@@ -471,7 +471,7 @@ private struct TranslatePane: View {
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!module.canTranslate)
                     .opacity(module.canTranslate ? 1 : 0.45)
-                    .help("Translate (⌘↩)")
+                    .notchHelp("Translate (⌘↩)")
             }
             HStack(alignment: .top, spacing: 0) {
                 pane(title: "Source text", placeholder: "Type or paste a screenshot…", text: $module.source, editable: true) {
@@ -502,7 +502,7 @@ private struct TranslatePane: View {
                 .disabled(module.recognizing)
                 if module.recognizing { ProgressView().controlSize(.mini) }
                 if let error = module.error ?? module.migrationError {
-                    Text(error).foregroundStyle(Theme.orange).lineLimit(2).font(.system(size: 10)).help(error)
+                    Text(error).foregroundStyle(Theme.orange).lineLimit(2).font(.system(size: 10)).notchHelp(error)
                 } else if module.source.count > TranslateRequest.maxCharacters {
                     Text("\(module.source.count.formatted(.number.locale(BNFormat.locale))) / \(TranslateRequest.maxCharacters.formatted(.number.locale(BNFormat.locale))) characters")
                         .foregroundStyle(Theme.orange).font(.system(size: 10))

@@ -94,11 +94,11 @@ struct WeatherTabView: View {
             }
             if module.refreshFailed {
                 Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9)).foregroundStyle(Theme.orange)
-                    .help("Couldn't refresh. Showing the last forecast.")
+                    .notchHelp("Couldn't refresh. Showing the last forecast.")
                     .accessibilityLabel("Forecast may be out of date")
             }
             if let note = module.note {
-                Image(systemName: "location.slash").font(.system(size: 9)).foregroundStyle(.white.opacity(0.7)).help(note)
+                Image(systemName: "location.slash").font(.system(size: 9)).foregroundStyle(.white.opacity(0.7)).notchHelp(note)
                     .accessibilityLabel(note)
             }
         } trailing: {
@@ -173,7 +173,7 @@ struct WeatherTabView: View {
             WeatherStat(symbol: "drop.fill", value: "\(WeatherFormat.rainNow(s))%", label: "Chance of rain")
             WeatherStat(symbol: "humidity.fill", value: "\(Int(s.now.humidity.rounded()))%", label: "Humidity")
         }
-        .help("UV index \(Int(s.now.uv.rounded())) · Pressure \(Int(s.now.pressureHpa.rounded())) hPa")
+        .notchHelp("UV index \(Int(s.now.uv.rounded())) · Pressure \(Int(s.now.pressureHpa.rounded())) hPa")
     }
 }
 
@@ -198,7 +198,7 @@ private struct WeatherSunTime: View {
         .padding(.horizontal, 3)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(label) \(time)")
-        .help(label)
+        .notchHelp(label)
     }
 }
 
@@ -266,7 +266,7 @@ private struct WeatherHourCell: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.white.opacity(hover ? 0.14 : 0)))
         .onHover { hover = $0 }
-        .help("\(hour.label): \(WeatherCondition.text(for: hour.code))\(hour.rainChance.map { ", \($0)% rain" } ?? "")")
+        .notchHelp("\(hour.label): \(WeatherCondition.text(for: hour.code))\(hour.rainChance.map { ", \($0)% rain" } ?? "")")
         .accessibilityElement(children: .combine)
     }
 }
@@ -293,7 +293,7 @@ private struct WeatherDayCell: View {
         .padding(.vertical, 3)
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.white.opacity(hover ? 0.14 : 0)))
         .onHover { hover = $0 }
-        .help("\(WeatherCondition.text(for: day.code))\(day.rainChance.map { ", \($0)% chance of rain" } ?? "")")
+        .notchHelp("\(WeatherCondition.text(for: day.code))\(day.rainChance.map { ", \($0)% chance of rain" } ?? "")")
         .accessibilityElement(children: .combine)
     }
 }
@@ -315,7 +315,7 @@ struct WeatherWidgetView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .onTapGesture { Notch.open(tab: "weather") }
-            .help("\(s.place): \(WeatherCondition.text(for: s.now.code)). Click for the forecast.")
+            .notchHelp("\(s.place): \(WeatherCondition.text(for: s.now.code)). Click for the forecast.")
         } else {
             VStack(spacing: 6) {
                 if module.errorText == nil { ProgressView().controlSize(.small) }
@@ -327,7 +327,7 @@ struct WeatherWidgetView: View {
                         .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.blue)
                 }
             }
-            .help(module.errorText ?? "Loading the forecast")
+            .notchHelp(module.errorText ?? "Loading the forecast")
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

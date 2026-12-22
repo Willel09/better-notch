@@ -65,9 +65,11 @@ struct NotchChip: View {
     var chevron = false
     var selected = false
     var action: (() -> Void)? = nil
+    var help: String? = nil
     @State private var hover = false
-    init(_ text: String, symbol: String? = nil, tint: Color = .white, chevron: Bool = false, selected: Bool = false, action: (() -> Void)? = nil) {
-        self.text = text; self.symbol = symbol; self.tint = tint; self.chevron = chevron; self.selected = selected; self.action = action
+    init(_ text: String, symbol: String? = nil, tint: Color = .white, chevron: Bool = false, selected: Bool = false,
+         help: String? = nil, action: (() -> Void)? = nil) {
+        self.text = text; self.symbol = symbol; self.tint = tint; self.chevron = chevron; self.selected = selected; self.help = help; self.action = action
     }
     var body: some View {
         let label = HStack(spacing: 4) {
@@ -81,6 +83,7 @@ struct NotchChip: View {
         .contentShape(Capsule())
         if let action {
             Button(action: action) { label }.buttonStyle(.plain).onHover { hover = $0 }.accessibilityLabel(text)
+                .notchHelp(help ?? text)
         } else { label }
     }
 }
@@ -90,6 +93,8 @@ struct NotchPillButton: View {
     let title: String
     var symbol: String? = nil
     var prominent = true
+    /// Tooltip (defaults to the title).
+    var help: String? = nil
     let action: () -> Void
     @State private var hover = false
     var body: some View {
@@ -104,6 +109,7 @@ struct NotchPillButton: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain).onHover { hover = $0 }
+        .notchHelp(help ?? title)
     }
 }
 
@@ -178,8 +184,11 @@ struct NotchCard<Content: View>: View {
 struct NotchIconButton: View {
     let symbol: String
     var size: CGFloat = 26
+    /// Tooltip + accessibility label (defaults to a label derived from the symbol name).
     var help: String = ""
     var tint: Color = .white
+    /// Where the tooltip appears.
+    var helpEdge: Edge = .bottom
     let action: () -> Void
     @State private var hover = false
     var body: some View {
@@ -193,10 +202,12 @@ struct NotchIconButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .help(help)
         // Icon-only: VoiceOver reads the help text (falls back to the symbol name).
-        .accessibilityLabel(Text(help.isEmpty ? Self.fallbackLabel(symbol) : help))
+        .accessibilityLabel(Text(label))
+        .notchHelp(label, edge: helpEdge)
     }
+
+    private var label: String { help.isEmpty ? Self.fallbackLabel(symbol) : help }
 
     static func fallbackLabel(_ symbol: String) -> String {
         symbol.replacingOccurrences(of: ".fill", with: "").replacingOccurrences(of: ".", with: " ")
@@ -246,7 +257,75 @@ struct PermissionNeededView: View {
     }
 }
 
+/// Tooltip that works inside the non-activating notch panel (SwiftUI `.help` often never shows there).
+/// Small dark rounded label, 11pt white, after 0.5s hover; drawn as an overlay (no layout shift).
+struct NotchHelpModifier: ViewModifier {
+    let text: String
+    var edge: Edge = .bottom
+    @State private var show = false
+    @State private var task: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        content
+            .help(text)
+            .accessibilityHint(Text(text))
+            .onHover { h in
+                task?.cancel()
+                if h, !text.isEmpty {
+                    task = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        if !Task.isCancelled { show = true }
+                    }
+                } else {
+                    show = false
+                }
+            }
+            .onDisappear { task?.cancel(); show = false }
+            .overlay(alignment: overlayAlignment) {
+                if show { positioned.allowsHitTesting(false).transition(.opacity) }
+            }
+            .zIndex(show ? 10 : 0)
+            .animation(.easeOut(duration: 0.12), value: show)
+    }
+
+    private var overlayAlignment: Alignment {
+        switch edge {
+        case .top: return .top
+        case .bottom: return .bottom
+        case .leading: return .leading
+        case .trailing: return .trailing
+        }
+    }
+
+    private var label: some View {
+        Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(white: 0.12)))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.4), radius: 4, y: 2)
+            .fixedSize()
+            .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder private var positioned: some View {
+        switch edge {
+        case .bottom: label.alignmentGuide(.bottom) { d in d[.top] - 5 }
+        case .top: label.alignmentGuide(.top) { d in d.height + 5 }
+        case .leading: label.alignmentGuide(.leading) { d in d.width + 6 }
+        case .trailing: label.alignmentGuide(.trailing) { _ in -6 }
+        }
+    }
+}
+
 extension View {
+    /// In-panel tooltip (also sets `.help` and an accessibility hint). `edge` = where the label appears.
+    func notchHelp(_ text: String, edge: Edge = .bottom) -> some View {
+        modifier(NotchHelpModifier(text: text, edge: edge))
+    }
+
     /// Fixes a view's color scheme for the always-dark notch.
     func notchStyle() -> some View { self.foregroundStyle(.white).environment(\.colorScheme, .dark) }
 }

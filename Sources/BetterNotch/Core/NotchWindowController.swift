@@ -72,7 +72,7 @@ final class NotchWindowController {
         observers.append(nc.addObserver(forName: .notchOpenTab, object: nil, queue: .main) { [weak self] n in
             MainActor.assumeIsolated {
                 guard let self, let id = n.object as? String, Self.openTarget === self else { return }
-                self.openProgrammatically(tab: id)
+                self.openProgrammatically(tab: id, explicit: true)
             }
         })
         observers.append(nc.addObserver(forName: .notchToggle, object: nil, queue: .main) { [weak self] _ in
@@ -81,7 +81,7 @@ final class NotchWindowController {
                 if self.vm.state == .expanded || self.vm.state == .dropping {
                     self.cancelPendingWork(); self.vm.collapse()
                 } else {
-                    self.openProgrammatically(tab: AppSettings.shared.lastTab)
+                    self.openProgrammatically(tab: AppSettings.shared.lastTab, explicit: false)
                 }
             }
         })
@@ -108,11 +108,11 @@ final class NotchWindowController {
         }.store(in: &bag)
     }
 
-    private func openProgrammatically(tab id: String) {
+    private func openProgrammatically(tab id: String, explicit: Bool) {
         cancelPendingWork()
         vm.select(id)
         if vm.state == .overlay { return }
-        if vm.state != .expanded { vm.state = .collapsed; vm.expand() }
+        if vm.state != .expanded { vm.state = .collapsed; vm.expand(keepSelection: explicit) }
         vm.holdOpenUntilVisited = true
         updateMouseIgnoring(NSEvent.mouseLocation)
     }
@@ -156,7 +156,8 @@ final class NotchWindowController {
 
     private func setIgnoresMouse(_ v: Bool) { if panel.ignoresMouseEvents != v { panel.ignoresMouseEvents = v } }
     private func setHovering(_ v: Bool) { if vm.hovering != v { vm.hovering = v } }
-    private func updateMouseIgnoring(_ p: CGPoint) { setIgnoresMouse(hidden || !vm.contains(p)) }
+    /// A transparent collapsed island (no-notch display) never takes mouse events: the menu bar stays usable.
+    private func updateMouseIgnoring(_ p: CGPoint) { setIgnoresMouse(hidden || vm.collapsedInvisible || !vm.contains(p)) }
 
     private func didCollapse() {
         guard !closed, vm.state == .collapsed else { return }
@@ -187,6 +188,13 @@ final class NotchWindowController {
         }) { monitors.append(g) }
         if let l = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] e in
             MainActor.assumeIsolated { self?.handle(e, local: true) }
+            return e
+        }) { monitors.append(l) }
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] e in
+            MainActor.assumeIsolated { self?.handleScroll(e) }
+        }) { monitors.append(g) }
+        if let l = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] e in
+            MainActor.assumeIsolated { self?.handleScroll(e) }
             return e
         }) { monitors.append(l) }
         if let k = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] e in
@@ -227,6 +235,11 @@ final class NotchWindowController {
             if inside, local, e.window === panel, vm.state == .collapsed, !hidden, e.type == .leftMouseDown, !vm.isInStripControls(p) {
                 cancelPendingWork()
                 vm.expand()
+            } else if inside, !local, vm.collapsedInvisible, AppSettings.shared.noNotchClickOpen, !hidden, e.type == .leftMouseDown {
+                // Notch-less display, "click to open": the click also reaches the menu bar beneath.
+                cancelPendingWork()
+                vm.expand()
+                vm.holdOpenUntilVisited = true
             } else if !inside, vm.state == .expanded, !vm.pinned, !belongsToNotch(e.window), !modalUIActive {
                 // Click outside closes the notch.
                 cancelPendingWork()
@@ -251,6 +264,56 @@ final class NotchWindowController {
         track(p)
     }
 
+    // MARK: swipe (displays without a notch)
+
+    /// Finger travel (pt) accumulated in the current trackpad gesture; + = fingers moving down.
+    private var swipeAccum: CGFloat = 0
+    private var swipeArmed = false
+    static let swipeThreshold: CGFloat = 25
+
+    /// Two-finger swipe down at the top centre opens; swipe up in the panel's top area closes.
+    private func handleScroll(_ e: NSEvent) {
+        guard !closed, !hidden, !vm.hasPhysicalNotch, e.hasPreciseScrollingDeltas else { return }
+        if e.momentumPhase != [] { return }
+        let p = NSEvent.mouseLocation
+        if e.phase.contains(.began) || e.phase.contains(.mayBegin) {
+            swipeAccum = 0
+            swipeArmed = zoneAllowsSwipe(p)
+        }
+        guard swipeArmed else {
+            if e.phase.contains(.ended) || e.phase.contains(.cancelled) { swipeAccum = 0 }
+            return
+        }
+        // scrollingDeltaY follows the content; with natural scrolling that equals the finger direction.
+        let fingerDown = e.isDirectionInvertedFromDevice ? e.scrollingDeltaY : -e.scrollingDeltaY
+        swipeAccum += fingerDown
+        if vm.state == .collapsed, swipeAccum >= Self.swipeThreshold {
+            swipeArmed = false
+            cancelPendingWork()
+            vm.expand()
+            vm.holdOpenUntilVisited = true
+            updateMouseIgnoring(p)
+        } else if vm.state == .expanded, swipeAccum <= -Self.swipeThreshold {
+            swipeArmed = false
+            cancelPendingWork()
+            vm.collapse()
+        }
+        if e.phase.contains(.ended) || e.phase.contains(.cancelled) { swipeAccum = 0; swipeArmed = false }
+    }
+
+    private func zoneAllowsSwipe(_ p: CGPoint) -> Bool {
+        switch vm.state {
+        case .collapsed:
+            return vm.triggerRect.contains(p)
+        case .expanded:
+            // Top band of the open panel (header row), so scroll views inside modules keep working.
+            let r = vm.islandRect
+            return r.contains(p) && p.y >= r.maxY - vm.notchSize.height - 30
+        default:
+            return false
+        }
+    }
+
     /// Windows that are part of the notch UI (the panel itself, its popovers/sheets).
     private func belongsToNotch(_ w: NSWindow?) -> Bool {
         guard let w else { return false }
@@ -263,7 +326,7 @@ final class NotchWindowController {
     private func track(_ p: CGPoint) {
         if hidden { return }
         let inside = vm.contains(p)
-        setIgnoresMouse(!inside)
+        setIgnoresMouse(!inside || vm.collapsedInvisible)
         setHovering(inside)
         let onControls = inside && vm.isInStripControls(p)
         if vm.stripHover != onControls { vm.stripHover = onControls }
@@ -272,7 +335,8 @@ final class NotchWindowController {
         case .collapsed:
             leaveWork?.cancel(); leaveWork = nil
             // Resting on inline live-activity controls never opens the notch; the rest of the strip does.
-            if inside, !onControls, AppSettings.shared.openTrigger == .hover, !mouseIsDown {
+            let hoverOpens = vm.hasPhysicalNotch ? AppSettings.shared.openTrigger == .hover : AppSettings.shared.noNotchHoverOpen
+            if inside, !onControls, hoverOpens, !mouseIsDown {
                 if hoverWork == nil {
                     let w = DispatchWorkItem { [weak self] in
                         guard let self else { return }

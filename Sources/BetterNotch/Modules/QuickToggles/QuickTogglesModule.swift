@@ -411,7 +411,7 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
             id: Self.finderLiveID,
             leading: AnyView(Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)),
             trailing: AnyView(EmptyView()),
-            below: AnyView(Text(message).font(.system(size: 11)).lineLimit(1).help(message).foregroundStyle(.white))
+            below: AnyView(Text(message).font(.system(size: 11)).lineLimit(1).notchHelp(message).foregroundStyle(.white))
         ))
     }
 
@@ -561,7 +561,7 @@ private struct QuickToggleSquare: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .help(kind.title)
+        .notchHelp(kind.title)
         .accessibilityLabel(kind.title)
         .accessibilityValue(kind.isStateful ? (on ? "On" : "Off") : "")
         .disabled(module.commandRunning && kind != .keepAwake && kind != .sleepTimer)
@@ -599,7 +599,7 @@ private struct QuickToggleTile: View {
             }
             .buttonStyle(.plain)
             .onHover { hover = $0 }
-            .help(kind.title)
+            .notchHelp(kind.title)
             .accessibilityLabel(kind.title)
             .accessibilityValue(kind.isStateful ? (on ? "On" : "Off") : "")
             .disabled(module.commandRunning && kind != .keepAwake && kind != .sleepTimer)
@@ -656,7 +656,7 @@ private struct DurationMenu: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .padding(.trailing, 4)
-        .help("Choose duration")
+        .notchHelp("Choose duration")
         .accessibilityLabel("Choose duration")
     }
 }

@@ -278,7 +278,7 @@ private struct MixerWidget: View {
                     .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.accent)
             }
             Text(module.state.output?.name ?? "No audio output")
-                .font(.system(size: 12, weight: .semibold)).lineLimit(2).help(module.state.output?.name ?? "")
+                .font(.system(size: 12, weight: .semibold)).lineLimit(2).notchHelp(module.state.output?.name ?? "")
             if let volume = module.state.outputVolume {
                 Text(module.state.outputMuted ? "Muted" : volume.bnPercent)
                     .font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.secondary)

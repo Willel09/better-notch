@@ -152,7 +152,7 @@ struct UtilitiesDownloadSettings: View {
                 .foregroundStyle(.secondary)
             ForEach(preferences.folders, id: \.self) { folder in
                 HStack {
-                    Text(folder.path).lineLimit(1).truncationMode(.middle).help(folder.path)
+                    Text(folder.path).lineLimit(1).truncationMode(.middle).notchHelp(folder.path)
                     Spacer()
                     Button("Remove Folder") { preferences.remove(folder) }
                         .accessibilityLabel("Remove \(folder.lastPathComponent) from review")

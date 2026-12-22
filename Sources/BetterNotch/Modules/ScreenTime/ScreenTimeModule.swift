@@ -1,3 +1,4 @@
+import Combine
 import AppKit
 import CoreGraphics
 import SwiftUI
@@ -218,7 +219,11 @@ final class ScreenTimeModule: NotchModule, ObservableObject {
     private var calendar: Calendar { Calendar(identifier: .gregorian) }
     private var isSuspended: Bool { locked || !suspendedBy.isEmpty }
 
+    var tabIsEmpty: Bool { loaded && storageError == nil && days.values.allSatisfy { $0.total == 0 } }
+    private var tabWatch: AnyCancellable?
+
     func start() {
+        tabWatch = NotchTabEmptyWatch.make(moduleID: "screentime", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard !running else { return }
         running = true
         refreshDay()
@@ -286,6 +291,7 @@ final class ScreenTimeModule: NotchModule, ObservableObject {
     }
 
     func stop() {
+        tabWatch = nil
         if timer != nil { sample(nextApp: currentApp) }
         running = false
         pauseTracking()
@@ -636,7 +642,7 @@ private struct ScreenTimePane: View {
                             }
                             .frame(width: 14, height: 14).accessibilityHidden(true)
                             Text(info.name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                .help(info.name)
+                                .notchHelp(info.name)
                             NotchBar(value: time / max(apps.first?.value ?? 0, 0.001), tint: tint)
                                 .frame(width: 50).accessibilityHidden(true)
                             Text(screenTimeDuration(time)).monospacedDigit().foregroundStyle(Theme.secondary)
@@ -651,7 +657,7 @@ private struct ScreenTimePane: View {
             if let error = module.storageError {
                 HStack {
                     Label(error, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(Theme.orange).lineLimit(1).help(error)
+                        .foregroundStyle(Theme.orange).lineLimit(1).notchHelp(error)
                     if !module.loaded { NotchPillButton(title: "Retry", prominent: false) { module.load() }.disabled(module.loading) }
                 }
             }
@@ -697,7 +703,7 @@ private struct ScreenTimeWidget: View {
             if !titled { Text("Screen Time").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary) }
             Text(value).font(.system(size: 13, weight: .semibold)).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.75)
-                .help(module.loaded ? "Today: \(value)" : module.loading ? "Loading" : "History unavailable")
+                .notchHelp(module.loaded ? "Today: \(value)" : module.loading ? "Loading" : "History unavailable")
         }
     }
 }
@@ -725,8 +731,8 @@ private struct ScreenTimeSettings: View {
                     } label: {
                         VStack(alignment: .leading) {
                             let name = module.info(for: app).name
-                            Text(name).lineLimit(1).help(name)
-                            Text(app).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(app)
+                            Text(name).lineLimit(1).notchHelp(name)
+                            Text(app).font(.caption).foregroundStyle(.secondary).lineLimit(1).notchHelp(app)
                         }
                     }
                 }

@@ -1,3 +1,4 @@
+import Combine
 import AppKit
 import Carbon.HIToolbox
 import ImageIO
@@ -124,7 +125,11 @@ public final class ClipboardModule: NotchModule, ObservableObject {
     /// conversions and disk merges started under an older generation are dropped instead of re-adding data.
     private let generation = ClipboardGeneration()
 
+    var tabIsEmpty: Bool { items.isEmpty && !isLocked }
+    private var tabWatch: AnyCancellable?
+
     func start() {
+        tabWatch = NotchTabEmptyWatch.make(moduleID: "clipboard", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard session == nil else { return }
         let session = UUID()
         self.session = session
@@ -163,6 +168,7 @@ public final class ClipboardModule: NotchModule, ObservableObject {
     }
 
     func stop() {
+        tabWatch = nil
         timer?.invalidate()
         timer = nil
         openHotKey = nil
@@ -785,7 +791,7 @@ private struct ClipboardHistoryView: View {
             NotchHeader("Clipboard", subtitle: "\(module.items.count) items") {
                 if module.paused {
                     NotchChip("Paused", symbol: "pause.circle.fill", tint: Theme.orange) { module.paused = false }
-                        .help("Recording is paused. Click to resume.")
+                        .notchHelp("Recording is paused. Click to resume.")
                 }
             } trailing: {
                 if module.lockEnabled {
@@ -855,7 +861,7 @@ private struct ClipboardHistoryView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(module.pasteOnClick ? "Paste \(item.title)" : "Copy \(item.title)")
+            .notchHelp(module.pasteOnClick ? "Paste \(item.title)" : "Copy \(item.title)")
             .accessibilityLabel("\(module.pasteOnClick ? "Paste" : "Copy") \(item.title)")
             NotchIconButton(symbol: item.isPinned ? "pin.fill" : "pin",
                             help: item.isPinned ? "Unpin" : "Pin",
@@ -994,9 +1000,9 @@ private struct ClipboardHistoryWidget: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(Theme.secondary)
-                .help("Unlock clipboard history with Touch ID or your password")
+                .notchHelp("Unlock clipboard history with Touch ID or your password")
                 if let error = module.lockError {
-                    Text(error).font(.system(size: 9)).foregroundStyle(.orange).lineLimit(2).help(error)
+                    Text(error).font(.system(size: 9)).foregroundStyle(.orange).lineLimit(2).notchHelp(error)
                 }
             } else {
                 if module.items.isEmpty {
@@ -1008,7 +1014,7 @@ private struct ClipboardHistoryWidget: View {
                             .lineLimit(1)
                     }
                     .buttonStyle(.plain)
-                    .help("Copy \(item.title)")
+                    .notchHelp("Copy \(item.title)")
                 }
             }
         }

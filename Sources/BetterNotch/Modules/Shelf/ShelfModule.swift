@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
@@ -311,12 +312,16 @@ final class ShelfModule: NotchModule, NotchDropZoneProvider, ObservableObject {
 
     private let store = ShelfStore.shared
 
+    var tabIsEmpty: Bool { store.items.isEmpty && ShelfDownloads.shared.active.isEmpty && ShelfDownloads.shared.recent.isEmpty && !ShelfDownloads.shared.needsAccess }
+    private var tabWatch: AnyCancellable?
+
     func start() {
+        tabWatch = NotchTabEmptyWatch.make(moduleID: "shelf", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [store.objectWillChange.map { _ in () }.eraseToAnyPublisher(), ShelfDownloads.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         store.load()
         ShelfDownloads.shared.start()
     }
 
-    func stop() { ShelfDownloads.shared.stop() }
+    func stop() { tabWatch = nil; ShelfDownloads.shared.stop() }
 
     func notchView() -> AnyView { AnyView(ShelfTabView(store: store)) }
     func dropZoneView() -> AnyView {
@@ -421,7 +426,7 @@ private struct ShelfTabView: View {
             NotchHeader("Shelf", subtitle: store.items.isEmpty ? nil : "\(store.items.count) item\(store.items.count == 1 ? "" : "s")") {
                 Image(systemName: "tray").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
                 if let error = errorText ?? store.saveError {
-                    Text(error).font(.system(size: 10)).foregroundStyle(Theme.orange).lineLimit(1).help(error)
+                    Text(error).font(.system(size: 10)).foregroundStyle(Theme.orange).lineLimit(1).notchHelp(error)
                 }
             } trailing: {
                 if !store.lastRemoved.isEmpty { NotchChip("Undo", symbol: "arrow.uturn.backward") { store.undoRemove() } }
@@ -435,7 +440,7 @@ private struct ShelfTabView: View {
                     } else { store.clear(); selected.removeAll() }
                 }
                 NotchChip(isMove ? "Move" : "Copy", symbol: "arrow.left.arrow.right") { dragMode = isMove ? "copy" : "move" }
-                    .help(isMove ? "Dragging out moves the item off the shelf" : "Dragging out keeps the item on the shelf")
+                    .notchHelp(isMove ? "Dragging out moves the item off the shelf" : "Dragging out keeps the item on the shelf")
                 NotchIconButton(symbol: "trash", size: 22, help: "Move selected files to the Trash") { trashSelected() }
                     .opacity(selected.isEmpty ? 0.35 : 1).disabled(selected.isEmpty)
                 NotchIconButton(symbol: "doc.on.clipboard", size: 22, help: "Add clipboard to shelf") { store.addFromPasteboard() }
@@ -510,7 +515,7 @@ private struct ShelfItemView: View {
         }
         .contentShape(Rectangle())
         .onHover { hover = $0 }
-        .help(item.kind == .text ? (item.text ?? item.name) : (item.kind == .link ? (item.text ?? item.name) : item.name))
+        .notchHelp(item.kind == .text ? (item.text ?? item.name) : (item.kind == .link ? (item.text ?? item.name) : item.name))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(item.name)
         .accessibilityHint(item.kind == .text ? "Double-click to copy" : "Double-click to open. Drag to move out.")

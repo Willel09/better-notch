@@ -34,6 +34,13 @@ final class AppSettings: ObservableObject {
     @AppStorage("core.simulatedNotchWidth") var simulatedNotchWidth: Double = 190 { willSet { objectWillChange.send() } didSet { layoutChanged() } }
     /// Open notch stays open when the pointer leaves (closes with Esc, a click outside or the collapse button).
     @AppStorage("core.stayOpen") var stayOpen: Bool = false { willSet { objectWillChange.send() } }
+    /// Hide notch tabs whose module reports `tabIsEmpty` (Dashboard never hides).
+    @AppStorage("core.hideEmptyTabs") var hideEmptyTabs: Bool = true { willSet { objectWillChange.send() } }
+    // Displays without a hardware notch: nothing is drawn while collapsed; a two-finger swipe down
+    // at the top centre opens the panel. Hover / click opening and a live-activity pill are opt-in.
+    @AppStorage("core.noNotch.hoverOpen") var noNotchHoverOpen: Bool = false { willSet { objectWillChange.send() } }
+    @AppStorage("core.noNotch.clickOpen") var noNotchClickOpen: Bool = false { willSet { objectWillChange.send() } }
+    @AppStorage("core.noNotch.livePill") var noNotchLivePill: Bool = false { willSet { objectWillChange.send() } }
     @AppStorage("core.compactTabs") var compactTabs: Bool = false { willSet { objectWillChange.send() } }
 
     static let defaultAccentHex = "#0A84FF"
@@ -105,6 +112,10 @@ final class AppSettings: ObservableObject {
         hideInFullscreen = true
         simulatedNotchWidth = 190
         compactTabs = false
+        hideEmptyTabs = true
+        noNotchHoverOpen = false
+        noNotchClickOpen = false
+        noNotchLivePill = false
     }
 
     /// Re-read everything after an import.
@@ -124,6 +135,8 @@ extension Notification.Name {
     static let notchOpenTab = Notification.Name("bn.notchOpenTab") // object: module id String
     static let notchCollapse = Notification.Name("bn.notchCollapse")
     static let notchToggle = Notification.Name("bn.notchToggle")
+    /// Post (object: nil, or the module id) when a module's `tabIsEmpty` changes.
+    static let notchTabContentChanged = Notification.Name("bn.notchTabContentChanged")
 }
 
 extension NSColor {

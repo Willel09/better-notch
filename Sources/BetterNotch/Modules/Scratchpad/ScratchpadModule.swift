@@ -290,7 +290,7 @@ private struct ScratchpadWidget: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Open Scratchpad")
+        .notchHelp("Open Scratchpad")
         .accessibilityLabel("Scratchpad, \(module.selectedNote?.title ?? "no note")")
     }
 }

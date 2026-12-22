@@ -34,9 +34,21 @@ struct AIClaudeUsageReading: Equatable {
     var hasData = false
 }
 
+/// Real Claude usage that Claude Code itself caches in ~/.claude.json (`cachedUsageUtilization`).
+struct AIClaudeLiveReading: Equatable {
+    var windows: [AILimitWindow]
+    var fetchedAt: Date?
+}
+
 struct AILimitsSnapshot: Equatable {
     var codex: AICodexLimitReading?
     var claude: AIClaudeUsageReading?
+    var claudeLive: AIClaudeLiveReading?
+}
+
+struct AIDetectedPlan: Equatable {
+    var provider: AIUsageProvider
+    var plan: String
 }
 
 enum AIClaudePlan: String, CaseIterable, Identifiable {
@@ -103,7 +115,10 @@ final class AILimitsEngine: @unchecked Sendable {
             var snap = AILimitsSnapshot()
             let now = Date()
             if config.codex { snap.codex = self.scanCodex(homes: config.codexHomes, now: now) }
-            if config.claude { snap.claude = self.scanClaude(now: now) }
+            if config.claude {
+                snap.claude = self.scanClaude(now: now)
+                snap.claudeLive = Self.readClaudeLive(now: now)
+            }
             completion(snap)
         }
     }
@@ -205,6 +220,76 @@ final class AILimitsEngine: @unchecked Sendable {
             if let result { return result }
         }
         return nil
+    }
+
+    // MARK: Claude live (cached by Claude Code; no token, no network)
+
+    private static func readClaudeLive(now: Date) -> AIClaudeLiveReading? {
+        let url = URL(fileURLWithPath: NSHomeDirectory() + "/.claude.json")
+        guard let data = try? Data(contentsOf: url),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let cache = root["cachedUsageUtilization"] as? [String: Any],
+              let util = cache["utilization"] as? [String: Any] else { return nil }
+        let fetched = AIAgentLogNumber.number(cache["fetchedAtMs"]).map { Date(timeIntervalSince1970: $0.doubleValue / 1000) }
+        let tooOld = fetched.map { now.timeIntervalSince($0) > 6 * 3600 } ?? true
+        var windows: [AILimitWindow] = []
+        for (key, label) in [("five_hour", "5h"), ("seven_day", "Weekly"), ("seven_day_opus", "Opus"), ("seven_day_sonnet", "Sonnet")] {
+            guard let w = util[key] as? [String: Any],
+                  let pct = (AIAgentLogNumber.number(w["utilization_precise"]) ?? AIAgentLogNumber.number(w["utilization"]))?.doubleValue
+            else { continue }
+            let resets = date(w["resets_at"] as? String)
+            let stale = tooOld || (resets.map { $0 <= now } ?? false)
+            windows.append(AILimitWindow(label: label, percent: pct, resetsAt: resets, stale: stale, observedAt: fetched))
+        }
+        return windows.isEmpty ? nil : AIClaudeLiveReading(windows: windows, fetchedAt: fetched)
+    }
+
+    /// Plan detection. Reads only plan fields: oauthAccount.{organizationType, *RateLimitTier, seatTier}
+    /// from ~/.claude.json and the `chatgpt_plan_type` claim of the Codex id_token. Nothing is stored or logged.
+    static func detectPlans(codexHomes extra: [String]) -> [AIDetectedPlan] {
+        var out: [AIDetectedPlan] = []
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: NSHomeDirectory() + "/.claude.json")),
+           let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let acct = root["oauthAccount"] as? [String: Any] {
+            let parts = ["organizationType", "userRateLimitTier", "organizationRateLimitTier", "seatTier"]
+                .compactMap { acct[$0] as? String }.joined(separator: " ").lowercased()
+            let plan: String?
+            if parts.contains("max") { plan = parts.contains("20x") ? "Max 20x" : (parts.contains("5x") ? "Max 5x" : "Max") }
+            else if parts.contains("enterprise") { plan = "Enterprise" }
+            else if parts.contains("team") { plan = "Team" }
+            else if parts.contains("pro") { plan = "Pro" }
+            else if parts.contains("free") { plan = "Free" }
+            else { plan = nil }
+            if let plan { out.append(AIDetectedPlan(provider: .claude, plan: plan)) }
+        }
+        for home in AICodexHome.discover(home: NSHomeDirectory(), additionalHomes: extra) {
+            let file = URL(fileURLWithPath: home.path).appendingPathComponent("auth.json")
+            guard let data = try? Data(contentsOf: file),
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let tokens = root["tokens"] as? [String: Any], let jwt = tokens["id_token"] as? String else { continue }
+            let seg = jwt.split(separator: ".")
+            guard seg.count >= 2 else { continue }
+            var b64 = String(seg[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            b64 += String(repeating: "=", count: (4 - b64.count % 4) % 4)
+            guard let payload = Data(base64Encoded: b64),
+                  let claims = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
+                  let auth = claims["https://api.openai.com/auth"] as? [String: Any],
+                  let raw = auth["chatgpt_plan_type"] as? String, !raw.isEmpty else { continue }
+            let plan: String
+            switch raw.lowercased() {
+            case "plus": plan = "Plus"
+            case "pro": plan = "Pro"
+            case "team": plan = "Team"
+            case "free": plan = "Free"
+            case "go": plan = "Go"
+            case "enterprise": plan = "Enterprise"
+            case let x where x.contains("business"): plan = "Business"
+            default: plan = raw.capitalized
+            }
+            out.append(AIDetectedPlan(provider: .chatgpt, plan: plan))
+            break
+        }
+        return out
     }
 
     // MARK: Claude (estimated from local token usage)

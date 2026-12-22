@@ -172,7 +172,7 @@ private struct RadialSettingsView: View {
             TextField("Title", text: Binding(get: { item.title }, set: { v in
                 mutate { if let k = $0.firstIndex(where: { $0.id == item.id }) { $0[k].title = v } }
             }))
-            Text(kindLabel(item)).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(maxWidth: 140, alignment: .trailing).help(kindLabel(item))
+            Text(kindLabel(item)).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(maxWidth: 140, alignment: .trailing).notchHelp(kindLabel(item))
             if item.kind == .submenu { Button("Edit") { path.append(item.id) }.buttonStyle(.borderless) }
             Button { move(i, -1) } label: { Image(systemName: "chevron.up") }.buttonStyle(.borderless).disabled(i == 0)
             Button { move(i, 1) } label: { Image(systemName: "chevron.down") }.buttonStyle(.borderless).disabled(i == ring.count - 1)

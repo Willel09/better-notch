@@ -618,7 +618,7 @@ private struct CalendarNotchView: View {
             .opacity(!entry.allDay && entry.end < module.now ? 0.5 : 1)
         }
         .buttonStyle(.plain)
-        .help([entry.title, entry.location].filter { !$0.isEmpty }.joined(separator: "\n"))
+        .notchHelp([entry.title, entry.location].filter { !$0.isEmpty }.joined(separator: "\n"))
         .accessibilityLabel("\(entry.title), \(top)")
     }
 
@@ -714,7 +714,7 @@ private struct CalendarWidget: View {
                     HStack(spacing: 8) {
                         Image(systemName: "calendar").font(.system(size: 12)).foregroundStyle(Theme.secondary)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(event.title).font(.system(size: 12, weight: .bold)).lineLimit(1).help(event.title)
+                            Text(event.title).font(.system(size: 12, weight: .bold)).lineLimit(1).notchHelp(event.title)
                             Text(event.allDay ? "All day"
                                  : "\(event.start.bnFormatted(date: .omitted, time: .shortened)) – \(event.end.bnFormatted(date: .omitted, time: .shortened))")
                                 .font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)

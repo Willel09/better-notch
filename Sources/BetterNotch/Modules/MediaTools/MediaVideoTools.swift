@@ -408,7 +408,7 @@ struct MediaVideoToolsView: View {
                     .disabled(model.busy)
                 }
                 HStack {
-                    Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(model.status)
+                    Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2).notchHelp(model.status)
                     Spacer()
                     if let out = model.lastOutput {
                         Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([out]) }.controlSize(.small)

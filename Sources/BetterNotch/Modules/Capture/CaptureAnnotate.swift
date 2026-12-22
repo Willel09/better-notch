@@ -366,7 +366,7 @@ private struct CaptureEditorView: View {
             Divider()
             HStack {
                 Text(status)
-                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).help(status)
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).notchHelp(status)
                 Spacer()
                 HStack {
                     Button("Undo") { model.undo() }.keyboardShortcut("z", modifiers: .command).disabled(!model.canUndo)
@@ -402,13 +402,13 @@ private struct CaptureEditorView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(model.tool == t ? Theme.accent : nil)
-                .help(t.title)
+                .notchHelp(t.title)
                 .accessibilityLabel(t.title)
                 .accessibilityAddTraits(model.tool == t ? .isSelected : [])
             }
             Divider().frame(height: 18)
             ColorPicker("Annotation color", selection: $model.color).labelsHidden().frame(width: 34)
-            Slider(value: $model.lineWidth, in: 2...14).frame(width: 65).help("Stroke size").accessibilityLabel("Stroke size")
+            Slider(value: $model.lineWidth, in: 2...14).frame(width: 65).notchHelp("Stroke size").accessibilityLabel("Stroke size")
             if model.tool == .text {
                 TextField("Text, then click image", text: $model.textInput).textFieldStyle(.roundedBorder).frame(width: 170)
             }

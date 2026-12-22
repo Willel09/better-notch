@@ -470,7 +470,7 @@ private struct DockToolsPreview: View {
                 Button(tools.appName) { tools.activate() }
                     .buttonStyle(.plain)
                     .font(.system(size: 13, weight: .semibold))
-                    .help("Activate app")
+                    .notchHelp("Activate app")
                 Spacer()
                 Button { tools.dismiss() } label: { Image(systemName: "xmark").frame(width: 36, height: 28) }
                     .buttonStyle(.plain)
@@ -496,13 +496,13 @@ private struct DockToolsPreview: View {
                                             }
                                             .frame(width: 74, height: 44)
                                             .accessibilityHidden(true)
-                                            Text(row.title).lineLimit(2).truncationMode(.middle).help(row.title)
+                                            Text(row.title).lineLimit(2).truncationMode(.middle).notchHelp(row.title)
                                             Spacer(minLength: 0)
                                         }
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
-                                    .help(row.element != nil ? "Show window" : "Activate app")
+                                    .notchHelp(row.element != nil ? "Show window" : "Activate app")
                                     if row.element != nil {
                                         Button {
                                             expandedRow = expandedRow == row.id ? nil : row.id
@@ -513,6 +513,7 @@ private struct DockToolsPreview: View {
                                         }
                                         .buttonStyle(.plain)
                                         .accessibilityLabel("Actions for \(row.title)")
+                                        .notchHelp("Show actions for \(row.title)")
                                     }
                                 }
                                 if expandedRow == row.id {
@@ -557,7 +558,7 @@ private struct DockToolsPreview: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(label)
+        .notchHelp(label)
         .accessibilityLabel(label)
     }
 }

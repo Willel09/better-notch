@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import CoreAudio
 
@@ -32,7 +33,11 @@ final class HUDModule: NotchModule, ObservableObject {
         AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: element)
     }
 
+    var tabIsEmpty: Bool { HUDNotificationCenter.shared.banners.isEmpty }
+    private var tabWatch: AnyCancellable?
+
     func start() {
+        tabWatch = NotchTabEmptyWatch.make(moduleID: "hud", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [HUDNotificationCenter.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard deviceListener == nil else { return }
         if mirrorNotifications { HUDNotificationCenter.shared.start() }
         var addr = Self.address(kAudioHardwarePropertyDefaultOutputDevice, scope: kAudioObjectPropertyScopeGlobal)
@@ -45,6 +50,7 @@ final class HUDModule: NotchModule, ObservableObject {
     }
 
     func stop() {
+        tabWatch = nil
         unbind()
         if let b = deviceListener {
             var addr = Self.address(kAudioHardwarePropertyDefaultOutputDevice, scope: kAudioObjectPropertyScopeGlobal)

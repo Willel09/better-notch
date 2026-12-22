@@ -434,7 +434,7 @@ private struct TasksNotchView: View {
             header
             if let error = module.error {
                 HStack(spacing: 8) {
-                    Text(error).font(.system(size: 10)).foregroundStyle(Theme.orange).lineLimit(2).help(error)
+                    Text(error).font(.system(size: 10)).foregroundStyle(Theme.orange).lineLimit(2).notchHelp(error)
                     if !module.ready { NotchChip("Retry") { module.load() } }
                 }
             }
@@ -675,7 +675,7 @@ private struct TasksNotchView: View {
                         .onExitCommand { editingID = nil }
                 } else {
                     Text(item.title).font(.system(size: 11, weight: .bold)).strikethrough(item.completed)
-                        .lineLimit(1).help(item.title)
+                        .lineLimit(1).notchHelp(item.title)
                 }
                 Text(dueLine(item)).font(.system(size: 9)).foregroundStyle(overdue ? Theme.orange : Theme.secondary).lineLimit(1)
             }
@@ -737,7 +737,7 @@ private struct TasksWidget: View {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle").font(.system(size: 12)).foregroundStyle(Theme.secondary)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(item.title).font(.system(size: 12, weight: .bold)).lineLimit(1).help(item.title)
+                            Text(item.title).font(.system(size: 12, weight: .bold)).lineLimit(1).notchHelp(item.title)
                             Text(dueText(item)).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
                         }
                         Spacer(minLength: 4)

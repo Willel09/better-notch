@@ -446,7 +446,7 @@ struct HUDNotificationsView: View {
             .background(Capsule().fill(appFilter == nil ? Theme.card : Color.white))
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-        .help("Filter by app")
+        .notchHelp("Filter by app")
     }
 
     private func row(_ b: HUDBanner) -> some View {
@@ -461,9 +461,9 @@ struct HUDNotificationsView: View {
                     Spacer(minLength: 4)
                     Text(b.date, style: .relative).font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1).environment(\.locale, BNFormat.locale)
                 }
-                Text(b.title).font(.system(size: 11, weight: .bold)).lineLimit(1).help(b.title)
+                Text(b.title).font(.system(size: 11, weight: .bold)).lineLimit(1).notchHelp(b.title)
                 if !b.body.isEmpty {
-                    Text(b.body).font(.system(size: 10.5)).foregroundStyle(Color.white.opacity(0.85)).lineLimit(2).help(b.body)
+                    Text(b.body).font(.system(size: 10.5)).foregroundStyle(Color.white.opacity(0.85)).lineLimit(2).notchHelp(b.body)
                 }
             }
             HStack(spacing: 4) {
@@ -508,7 +508,7 @@ struct HUDNotificationsView: View {
                 NotchPillButton(title: "Reply in app", symbol: "arrowshape.turn.up.left") { reply(b) }
                 ForEach(b.actions.prefix(3)) { a in
                     NotchPillButton(title: a.name, prominent: false) { center.perform(a, on: b.id) { report($0) } }
-                        .help(a.name)
+                        .notchHelp(a.name)
                 }
                 Spacer()
             }

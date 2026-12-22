@@ -130,7 +130,7 @@ struct UtilitiesReviewReminderPicker: View {
                 Text(frequency.title).tag(frequency)
             }
         }
-        .help(reminder.status.isEmpty ? "Schedule a notification to review Cleaner." : reminder.status)
+        .notchHelp(reminder.status.isEmpty ? "Schedule a notification to review Cleaner." : reminder.status)
         .accessibilityHint(reminder.status)
     }
 }

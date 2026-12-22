@@ -142,7 +142,7 @@ struct TimerTabView: View {
                 HStack(spacing: 6) {
                     Text("Session done").font(.system(size: 9)).foregroundStyle(Theme.secondary)
                     NotchPillButton(title: "Mark done", symbol: "checkmark") { module.markTargetDone() }
-                        .help("Complete “\(done.title)”")
+                        .notchHelp("Complete “\(done.title)”")
                     NotchIconButton(symbol: "xmark", size: 16, help: "Dismiss") { module.dismissFinishedTask() }
                 }
             }
@@ -228,7 +228,7 @@ struct TimerTabView: View {
                             Image(systemName: target.kind == "event" ? "calendar" : "checklist").font(.system(size: 13))
                                 .frame(width: 18).foregroundStyle(.white.opacity(0.85))
                             VStack(alignment: .leading, spacing: 0) {
-                                Text(target.title).font(.system(size: 10, weight: .bold)).lineLimit(1).help(target.title)
+                                Text(target.title).font(.system(size: 10, weight: .bold)).lineLimit(1).notchHelp(target.title)
                                 Text(target.detail).font(.system(size: 8)).foregroundStyle(Theme.secondary).lineLimit(1)
                             }
                             Spacer(minLength: 4)
@@ -281,6 +281,7 @@ private struct TimerRing: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(module.controlTitle) timer")
+                .notchHelp(module.isRunning ? "Pause timer" : "Start timer")
             }
         }
         .animation(reduceMotion || !module.isRunning ? nil : .linear(duration: 0.5), value: progress)
@@ -417,7 +418,7 @@ struct TimerDoneView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(Theme.secondary)
                     .lineLimit(1)
-                    .help(subtitle)
+                    .notchHelp(subtitle)
             }
             Spacer(minLength: 8)
             if let primary {

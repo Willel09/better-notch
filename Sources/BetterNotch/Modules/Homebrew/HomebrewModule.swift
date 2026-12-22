@@ -1,3 +1,4 @@
+import Combine
 import AppKit
 import SwiftUI
 
@@ -42,7 +43,11 @@ final class HomebrewModule: NotchModule, ObservableObject {
 
     // MARK: - Lifecycle
 
+    var tabIsEmpty: Bool { hasLoaded && outdated.isEmpty && !mutating && queued == 0 && refreshError == nil && operationError == nil }
+    private var tabWatch: AnyCancellable?
+
     func start() {
+        tabWatch = NotchTabEmptyWatch.make(moduleID: "homebrew", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard refreshTimer == nil else { return }
         let timer = Timer(timeInterval: 30 * 60, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -56,6 +61,7 @@ final class HomebrewModule: NotchModule, ObservableObject {
     }
 
     func stop() {
+        tabWatch = nil
         refreshTimer?.invalidate()
         refreshTimer = nil
         searchWork?.cancel()

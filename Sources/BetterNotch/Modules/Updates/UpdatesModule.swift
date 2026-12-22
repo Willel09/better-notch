@@ -1,3 +1,4 @@
+import Combine
 import AppKit
 import SwiftUI
 
@@ -37,7 +38,11 @@ final class UpdatesModule: NotchModule, ObservableObject {
         return updates.filter { ignored[$0.appKey] == nil }
     }
 
+    var tabIsEmpty: Bool { hasScanned && !scanning && updates.isEmpty && status == nil }
+    private var tabWatch: AnyCancellable?
+
     func start() {
+        tabWatch = NotchTabEmptyWatch.make(moduleID: "updates", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard !running else { return }
         running = true
         scheduleTimer()
@@ -45,6 +50,7 @@ final class UpdatesModule: NotchModule, ObservableObject {
     }
 
     func stop() {
+        tabWatch = nil
         running = false
         timer?.invalidate()
         timer = nil
@@ -176,7 +182,7 @@ private struct UpdatesList: View {
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.secondary)
                     .lineLimit(1)
-                    .help(([status] + module.scanNotes.filter { $0 != status }).joined(separator: "\n"))
+                    .notchHelp(([status] + module.scanNotes.filter { $0 != status }).joined(separator: "\n"))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if entries.isEmpty {
@@ -214,12 +220,12 @@ private struct UpdatesList: View {
             .frame(width: 26, height: 26)
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(entry.name).font(.system(size: 12, weight: .medium)).lineLimit(1).help(entry.name)
+                Text(entry.name).font(.system(size: 12, weight: .medium)).lineLimit(1).notchHelp(entry.name)
                 Text("\(entry.installed) → \(entry.available)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Theme.secondary)
                     .lineLimit(1)
-                    .help("\(entry.installed) → \(entry.available)")
+                    .notchHelp("\(entry.installed) → \(entry.available)")
             }
             Spacer()
             Text(entry.source.rawValue)
@@ -264,7 +270,7 @@ private struct UpdatesWidget: View {
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.secondary)
         }
-        .help(module.scanNotes.joined(separator: "\n"))
+        .notchHelp(module.scanNotes.joined(separator: "\n"))
     }
 }
 

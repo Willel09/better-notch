@@ -25,7 +25,13 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/BetterNotch"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 [[ -f Resources/AppIcon.icns ]] && cp Resources/AppIcon.icns "$APP/Contents/Resources/"
-codesign --force --sign - --entitlements Resources/BetterNotch.entitlements "$APP" >/dev/null
+# Sign with a stable identity when one exists, so macOS privacy permissions (Accessibility,
+# Screen Recording…) survive rebuilds. Ad-hoc signatures change every build and break them.
+# Override with BN_SIGN_ID; create a local one with Tools/make-signing-cert.sh.
+SIGN_ID=${BN_SIGN_ID:-$(security find-identity -p codesigning 2>/dev/null | awk -F'"' '/Better Notch Local Signing|Apple Development|Developer ID Application/ {print $2; exit}')}
+SIGN_ID=${SIGN_ID:--}
+codesign --force --sign "$SIGN_ID" --identifier app.betternotch.BetterNotch --entitlements Resources/BetterNotch.entitlements "$APP" >/dev/null
+[[ $SIGN_ID == - ]] && echo "note: ad-hoc signed; permissions reset on every rebuild (run Tools/make-signing-cert.sh)"
 codesign --verify --strict "$APP"
 echo "built: $APP"
 

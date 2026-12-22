@@ -317,6 +317,16 @@ struct GeneralSettings: View {
                         }
                     }
                 }
+                Section {
+                    Toggle("Open by hovering the top centre", isOn: $s.noNotchHoverOpen)
+                    Toggle("Open by clicking the top centre", isOn: $s.noNotchClickOpen)
+                    Toggle("Show live activities as a small pill", isOn: $s.noNotchLivePill)
+                } header: {
+                    Text("Displays without a notch")
+                } footer: {
+                    Text("Nothing is drawn while closed. Swipe down with two fingers at the top centre of the screen to open; swipe up on the panel's top edge to close.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Section("Appearance") {
                     HStack {
                         ColorPicker("Accent color", selection: Binding(
@@ -525,6 +535,7 @@ struct FeatureCard: View {
 
 struct TabsSettings: View {
     @ObservedObject var registry = ModuleRegistry.shared
+    @ObservedObject var settings = AppSettings.shared
     var body: some View {
         let tabs = registry.tabs
         let cap = ModuleRegistry.maxBarTabs
@@ -532,6 +543,11 @@ struct TabsSettings: View {
             SettingsHeader(title: "Notch tabs",
                            subtitle: "The first \(cap) tabs show in the floating bar under the open notch; the rest are in its “…” menu. Drag to reorder. Right-click the bar to keep the notch open or open a tab in a window.",
                            symbol: "rectangle.3.group")
+            Toggle(isOn: $settings.hideEmptyTabs) {
+                Text("Hide tabs with nothing to show")
+                Text("For example Live Activities while nothing is running. Dashboard always shows; an open tab stays until you switch.")
+            }
+            .toggleStyle(.switch)
             if tabs.isEmpty {
                 SettingsEmptyState(symbol: "rectangle.3.group", title: "No tabs yet", detail: "Install features with a notch tab in Features.")
             } else {
@@ -542,6 +558,9 @@ struct TabsSettings: View {
                             Text("\(i + 1)").monospacedDigit().foregroundStyle(.tertiary).frame(width: 22, alignment: .trailing)
                             Label(m.title, systemImage: m.symbol).foregroundStyle(inBar ? .primary : .secondary)
                             Spacer()
+                            if registry.isTabHidden(m) {
+                                Text("Empty now · hidden").font(.caption).foregroundStyle(.secondary)
+                            }
                             Text(inBar ? "In bar" : "In “…”").font(.caption).foregroundStyle(inBar ? Theme.accent : .secondary)
                             if inBar {
                                 Button("Move to “…”") { registry.moveVisibleTab(m.id, to: tabs.count - 1) }

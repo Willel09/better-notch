@@ -117,6 +117,7 @@ struct ScratchpadNotchView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+        .notchHelp(label)
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 
@@ -152,7 +153,7 @@ struct ScratchpadNotchView: View {
                 } else {
                     Text(note.title).font(.system(size: 11, weight: .bold)).lineLimit(1)
                         .foregroundStyle(selected ? Theme.blue : .white)
-                        .help("\(note.title) — double-click to rename")
+                        .notchHelp("\(note.title) — double-click to rename")
                 }
                 Text(previewText(note)).font(.system(size: 9)).foregroundStyle(Theme.secondary).lineLimit(1)
             }
@@ -287,7 +288,7 @@ struct ScratchpadNotchView: View {
             if let error = module.saveError {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 9)).foregroundStyle(Theme.orange)
-                    .lineLimit(1).truncationMode(.tail).help(error)
+                    .lineLimit(1).truncationMode(.tail).notchHelp(error)
             }
             Spacer(minLength: 0)
         }

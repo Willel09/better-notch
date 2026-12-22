@@ -120,7 +120,7 @@ private struct MediaLibraryView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel(u.lastPathComponent)
                         .accessibilityAddTraits(selection == u ? .isSelected : [])
-                        .help(u.lastPathComponent)
+                        .notchHelp(u.lastPathComponent)
                         .contextMenu { actions(for: u) }
                     }
                 }
@@ -129,7 +129,7 @@ private struct MediaLibraryView: View {
             Divider()
             VStack(alignment: .leading, spacing: 8) {
                 if let u = selection {
-                    Text(u.lastPathComponent).font(.headline).lineLimit(2).help(u.lastPathComponent)
+                    Text(u.lastPathComponent).font(.headline).lineLimit(2).notchHelp(u.lastPathComponent)
                     Text(CaptureStore.isVideo(u) ? "Recording" : "Screenshot").foregroundStyle(.secondary).font(.caption)
                     actions(for: u)
                 } else {

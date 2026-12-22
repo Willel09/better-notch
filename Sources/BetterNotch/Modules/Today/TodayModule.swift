@@ -418,7 +418,7 @@ private struct TodayNotchView: View {
             } else {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(entry.title).font(.system(size: 11, weight: .bold)).strikethrough(entry.completed)
-                        .lineLimit(1).help(entry.title)
+                        .lineLimit(1).notchHelp(entry.title)
                     Text(detail(entry)).font(.system(size: 9)).foregroundStyle(Theme.secondary).lineLimit(1)
                 }
                 .opacity(past ? 0.55 : 1)
@@ -455,7 +455,7 @@ private struct TodayWidget: View {
             }
             ForEach(module.upcoming) { entry in
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(entry.title).fontWeight(.medium).lineLimit(1).help(entry.title)
+                    Text(entry.title).fontWeight(.medium).lineLimit(1).notchHelp(entry.title)
                     Text(entry.allDay ? "All day" : entry.date.bnFormatted(date: .omitted, time: .shortened))
                         .font(.system(size: 10)).foregroundStyle(Theme.accent)
                 }

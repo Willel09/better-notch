@@ -11,6 +11,8 @@ final class LiveActivitiesModule: NotchModule, ObservableObject {
     let summary = "See everything that wants the strip beside the notch, focus one, or rotate through them."
     var hasNotchTab: Bool { true }
     var preferredHeight: CGFloat { 172 }
+    /// Empty (auto-hidden tab) while nothing persistent is running.
+    var tabIsEmpty: Bool { LiveActivityCenter.shared.persistent.isEmpty }
 
     func notchView() -> AnyView { AnyView(LiveActivitiesNotchView()) }
     func settingsView() -> AnyView? { AnyView(LiveActivitiesSettingsView()) }

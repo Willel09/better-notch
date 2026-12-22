@@ -142,7 +142,7 @@ struct BrewTabView: View {
                 BrewRow(package: package, detail: module.isInstalled(package) ? "Installed" : "Not installed") {
                     if module.isInstalled(package) {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.green)
-                            .help("Installed")
+                            .notchHelp("Installed")
                     } else {
                         NotchPillButton(title: "Install") { module.install(package) }
                             .accessibilityLabel("Install \(package.name)")
@@ -162,7 +162,7 @@ struct BrewTabView: View {
             .font(.system(size: 11))
             .foregroundStyle(Theme.secondary)
             .lineLimit(3)
-            .help(text)
+            .notchHelp(text)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 16)
     }
@@ -191,7 +191,7 @@ private struct BrewRow<Actions: View>: View {
                     Text(package.name)
                         .font(.system(size: 11, weight: .semibold))
                         .lineLimit(1)
-                        .help(package.name)
+                        .notchHelp(package.name)
                     Text(package.kind == .cask ? "cask" : "formula")
                         .font(.system(size: 9, weight: .medium))
                         .foregroundStyle(Theme.tertiary)
@@ -204,7 +204,7 @@ private struct BrewRow<Actions: View>: View {
                         .font(.system(size: 10))
                         .foregroundStyle(Theme.secondary)
                         .lineLimit(1)
-                        .help(detail)
+                        .notchHelp(detail)
                 }
             }
             Spacer(minLength: 6)
@@ -232,7 +232,7 @@ private struct BrewStatusBar: View {
                 .foregroundStyle(error != nil && module.queued == 0 ? Theme.orange : Theme.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .help(message)
+                .notchHelp(message)
             Spacer(minLength: 4)
             if module.queued > 1 {
                 Text("\(module.queued - 1) queued")
@@ -287,7 +287,7 @@ struct BrewWidgetView: View {
             } else if module.brewPath == nil {
                 Text("Not installed").foregroundStyle(Theme.secondary)
             } else if let error = module.refreshError {
-                Text("Check failed").foregroundStyle(Theme.orange).help(error)
+                Text("Check failed").foregroundStyle(Theme.orange).notchHelp(error)
             } else if !module.hasLoaded {
                 Text("Checking…").foregroundStyle(Theme.secondary)
             } else if module.outdated.isEmpty {

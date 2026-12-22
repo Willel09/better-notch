@@ -663,7 +663,7 @@ private struct WellbeingPane: View {
             } trailing: {
                 NotchPillButton(title: "Stretch", symbol: "figure.flexibility", prominent: false) { module.startStretch() }
                     .disabled(!module.canStartStretch || overlay.item != nil)
-                    .help("Four 20-second stretches")
+                    .notchHelp("Four 20-second stretches")
             }
             HStack(spacing: 0) {
                 VStack(spacing: 8) {
@@ -674,7 +674,7 @@ private struct WellbeingPane: View {
                     Spacer(minLength: 0)
                     HStack(spacing: 5) {
                         Label("Water", systemImage: "drop.fill")
-                            .foregroundStyle(Theme.blue).lineLimit(1).help("Glasses of water")
+                            .foregroundStyle(Theme.blue).lineLimit(1).notchHelp("Glasses of water")
                         Spacer(minLength: 0)
                         NotchIconButton(symbol: "minus", size: 22, help: "Remove a glass") { module.addWater(-1) }
                             .accessibilityLabel("Remove a glass of water")
@@ -727,7 +727,7 @@ private struct WellbeingPane: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(goal.rawValue)
         .accessibilityValue("\(Int(value)) of \(target), streak: \(streak) days")
-        .help("\(goal.rawValue) streak: \(streak) days")
+        .notchHelp("\(goal.rawValue) streak: \(streak) days")
     }
 }
 
@@ -749,7 +749,7 @@ private struct WellbeingHistory: View {
                                 .foregroundStyle(isToday ? .white : Theme.secondary)
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity)
-                                .help(day.date.bnFormatted(date: .complete, time: .omitted))
+                                .notchHelp(day.date.bnFormatted(date: .complete, time: .omitted))
                         }
                     }
                     ForEach(WellbeingGoal.allCases, id: \.self) { goal in
@@ -757,7 +757,7 @@ private struct WellbeingHistory: View {
                             Image(systemName: goal.historySymbol)
                                 .foregroundStyle(goal.color)
                                 .frame(width: 16)
-                                .help(goal.historyLabel)
+                                .notchHelp(goal.historyLabel)
                             ForEach(days, id: \.date) { day in
                                 let value = goal.value(in: day.totals)
                                 Text(value, format: .number)
@@ -765,7 +765,7 @@ private struct WellbeingHistory: View {
                                     .foregroundStyle(value > 0 ? goal.color : Theme.secondary)
                                     .lineLimit(1).fixedSize()
                                     .frame(maxWidth: .infinity)
-                                    .help("\(day.date.bnFormatted(date: .abbreviated, time: .omitted)): \(value) \(goal.historyLabel.lowercased())")
+                                    .notchHelp("\(day.date.bnFormatted(date: .abbreviated, time: .omitted)): \(value) \(goal.historyLabel.lowercased())")
                             }
                         }
                     }

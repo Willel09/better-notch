@@ -382,7 +382,7 @@ private struct ShelfDownloadChip: View {
         .frame(width: 200, height: 34)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(hover ? Theme.cardHover : Theme.card))
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .help(entry.name)
+        .notchHelp(entry.name)
         .onHover { hover = $0 }
         .onTapGesture {
             if entry.state == .done { ShelfDownloads.openFile(entry.url) }

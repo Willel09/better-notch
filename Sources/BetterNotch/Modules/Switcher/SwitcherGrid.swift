@@ -41,7 +41,7 @@ struct SwitcherGrid: View {
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(window.title.isEmpty ? window.appName : "\(window.displayTitle), \(window.appName)")
                                 .accessibilityAddTraits(selected ? .isSelected : [])
-                                .help(window.displayTitle)
+                                .notchHelp(window.displayTitle)
                                 .id(window.id)
                             }
                         }
@@ -92,7 +92,7 @@ struct SwitcherGrid: View {
                 if window.minimized {
                     Image(systemName: "minus.circle").font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .help("Minimized")
+                        .notchHelp("Minimized")
                 }
             }
         }

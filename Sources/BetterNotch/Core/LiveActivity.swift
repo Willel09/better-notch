@@ -55,6 +55,7 @@ final class LiveActivityCenter: ObservableObject {
     private var nextSeq = 0
     private var purgeTimer: Timer?
     private var rotationTimer: Timer?
+    private var lastHadPersistent = false
 
     private init() {}
 
@@ -177,8 +178,17 @@ final class LiveActivityCenter: ObservableObject {
         updateRotationTimer()
     }
 
+    /// Lets the Live Activities tab hide/show itself when nothing persistent is running.
+    private func noteContentChange() {
+        let has = !persistent.isEmpty
+        guard has != lastHadPersistent else { return }
+        lastHadPersistent = has
+        NotificationCenter.default.post(name: .notchTabContentChanged, object: "liveactivities")
+    }
+
     /// Rotation only ticks while it can change something: on, nothing focused, ≥ 2 persistent activities.
     private func updateRotationTimer() {
+        noteContentChange()
         let focusedAlive = effectiveFocusID != nil
         let wanted = rotationSeconds > 0 && !focusedAlive && persistent.count > 1
         if !wanted {

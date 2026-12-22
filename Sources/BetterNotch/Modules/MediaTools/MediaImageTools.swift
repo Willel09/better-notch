@@ -416,11 +416,11 @@ struct MediaImageToolsView: View {
                         ForEach(model.files, id: \.self) { f in
                             HStack {
                                 Image(systemName: "photo")
-                                Text(f.lastPathComponent).lineLimit(1).help(f.path)
+                                Text(f.lastPathComponent).lineLimit(1).notchHelp(f.path)
                                 Spacer()
                                 Button { model.files.removeAll { $0 == f } } label: { Image(systemName: "xmark.circle.fill") }
                                     .buttonStyle(.plain).foregroundStyle(.secondary)
-                                    .accessibilityLabel("Remove \(f.lastPathComponent)").help("Remove from list")
+                                    .accessibilityLabel("Remove \(f.lastPathComponent)").notchHelp("Remove from list")
                                     .disabled(model.running)
                             }
                         }
@@ -431,8 +431,8 @@ struct MediaImageToolsView: View {
                                         Image(systemName: r.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                             .foregroundStyle(r.ok ? .green : .orange)
                                         VStack(alignment: .leading) {
-                                            Text(r.name).lineLimit(1).help(r.name)
-                                            Text(r.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(r.detail)
+                                            Text(r.name).lineLimit(1).notchHelp(r.name)
+                                            Text(r.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2).notchHelp(r.detail)
                                         }
                                         Spacer()
                                         if let u = r.url { Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([u]) } .controlSize(.small) }
@@ -454,7 +454,7 @@ struct MediaImageToolsView: View {
                 if model.running {
                     HStack { ProgressView(value: model.progress); Button("Cancel") { model.cancel() } }
                 }
-                if !model.status.isEmpty { Text(model.status).font(.caption).lineLimit(2).help(model.status) }
+                if !model.status.isEmpty { Text(model.status).font(.caption).lineLimit(2).notchHelp(model.status) }
             }
             .frame(minWidth: 280)
 
@@ -472,7 +472,7 @@ struct MediaImageToolsView: View {
                     LabeledContent("Save to") {
                         HStack {
                             Text(model.job.outputFolder?.lastPathComponent ?? "“Converted” next to originals")
-                                .foregroundStyle(.secondary).lineLimit(1).help(model.job.outputFolder?.path ?? "Converted folder beside each source")
+                                .foregroundStyle(.secondary).lineLimit(1).notchHelp(model.job.outputFolder?.path ?? "Converted folder beside each source")
                             Button("Choose…") { model.chooseOutput() }
                             if model.job.outputFolder != nil { Button("Reset") { model.job.outputFolder = nil } }
                         }
@@ -483,7 +483,7 @@ struct MediaImageToolsView: View {
                     LabeledContent("Logo image") {
                         HStack {
                             Text(model.job.watermarkImage?.lastPathComponent ?? "None")
-                                .foregroundStyle(.secondary).lineLimit(1).help(model.job.watermarkImage?.path ?? "No logo")
+                                .foregroundStyle(.secondary).lineLimit(1).notchHelp(model.job.watermarkImage?.path ?? "No logo")
                             Button("Choose…") { model.chooseLogo() }
                             if model.job.watermarkImage != nil { Button("Remove") { model.job.watermarkImage = nil } }
                         }

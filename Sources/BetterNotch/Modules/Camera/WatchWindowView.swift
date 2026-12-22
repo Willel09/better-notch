@@ -24,7 +24,7 @@ struct WatchWindowView: View {
                 }
                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                 .disabled(windows.isEmpty)
-                .help(label)
+                .notchHelp(label)
                 NotchIconButton(symbol: "arrow.clockwise", size: 22, help: "Refresh windows") { refresh += 1 }
                     .accessibilityLabel("Refresh windows")
                     .disabled(loading)
@@ -42,7 +42,7 @@ struct WatchWindowView: View {
                     PermissionNeededView(kind: .screenRecording).padding(6)
                 } else {
                     Text(message).foregroundStyle(Theme.secondary).font(.system(size: 12))
-                        .lineLimit(2).help(message).padding(8)
+                        .lineLimit(2).notchHelp(message).padding(8)
                 }
             }.clipShape(RoundedRectangle(cornerRadius: 12))
         }

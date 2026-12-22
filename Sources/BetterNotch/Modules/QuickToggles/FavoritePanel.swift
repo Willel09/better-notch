@@ -118,7 +118,7 @@ private struct FavoritePanelContent: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help(action.title)
+                    .notchHelp(action.title)
                     .accessibilityValue(on.map { $0 ? "On" : "Off" } ?? "")
                 }
             }

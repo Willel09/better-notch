@@ -192,7 +192,7 @@ private struct SnippetsStorageBanner: View {
                 .font(.system(size: 10))
                 .foregroundStyle(.orange)
                 .lineLimit(2)
-                .help(error)
+                .notchHelp(error)
         }
     }
 }
@@ -285,7 +285,7 @@ private struct ExcludedAppsEditor: View {
                     Image(systemName: "minus.circle")
                 }
                 .buttonStyle(.plain)
-                .help("Remove")
+                .notchHelp("Remove")
             }
         }
         HStack {
@@ -419,7 +419,7 @@ private struct SnippetRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .help(item.text)
+            .notchHelp(item.text)
             Spacer(minLength: 6)
             if confirmingDelete {
                 Button("Delete") { onDelete() }
@@ -434,7 +434,7 @@ private struct SnippetRow: View {
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .labelsHidden()
-                    .help(item.enabled ? "Disable expansion" : "Enable expansion")
+                    .notchHelp(item.enabled ? "Disable expansion" : "Enable expansion")
                     .accessibilityLabel("Expand \(item.trigger)")
                 NotchIconButton(symbol: "pencil", size: 22, help: "Edit", action: onEdit)
                     .accessibilityLabel("Edit \(item.trigger)")
@@ -505,7 +505,7 @@ private struct SnippetEditorRow: View {
                 Toggle("On", isOn: $draft.enabled)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
-                    .help("Expand this trigger while typing")
+                    .notchHelp("Expand this trigger while typing")
             }
             TextField("Expands to… {date} {time} {clipboard} {cursor}", text: $draft.text, axis: .vertical)
                 .lineLimit(1...4)
@@ -517,7 +517,7 @@ private struct SnippetEditorRow: View {
                     .font(.system(size: 10))
                     .foregroundStyle(problem != nil ? .red : .orange)
                     .lineLimit(2)
-                    .help(message)
+                    .notchHelp(message)
             }
             HStack {
                 Spacer()

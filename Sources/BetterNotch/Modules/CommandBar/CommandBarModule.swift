@@ -690,7 +690,7 @@ private struct CommandBarView: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .help(result.title)
+                                .notchHelp(result.title)
                                 .onHover { inside in
                                     if inside { hovered = result.id } else if hovered == result.id { hovered = nil }
                                 }

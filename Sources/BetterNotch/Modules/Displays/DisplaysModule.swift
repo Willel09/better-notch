@@ -390,7 +390,7 @@ private struct DisplaysNotchView: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(module.displayName(screen)).font(.system(size: 12, weight: .bold)).lineLimit(1)
-                        .help(module.displayName(screen))
+                        .notchHelp(module.displayName(screen))
                     Text(screen.builtIn ? "Built-in" : "External · software dimming")
                         .font(.system(size: 9)).foregroundStyle(Theme.secondary).lineLimit(1)
                 }
@@ -452,7 +452,7 @@ private struct DisplaysWidget: View {
                     .foregroundStyle(Theme.accent)
                 NotchBar(value: value)
             } else if module.builtIn == nil, let screen = module.screens.first {
-                Text(module.displayName(screen)).lineLimit(1).help(module.displayName(screen))
+                Text(module.displayName(screen)).lineLimit(1).notchHelp(module.displayName(screen))
                 let level = 1 - module.dimLevel(for: screen.id)
                 Label(level.bnPercent, systemImage: "sun.min.fill")
                     .foregroundStyle(Theme.accent)

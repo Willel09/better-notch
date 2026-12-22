@@ -219,7 +219,7 @@ struct NotchSideRail: View {
                 }
             }
             Spacer(minLength: 0)
-            NotchIconButton(symbol: "arrow.down.right.and.arrow.up.left", size: 22, help: "Collapse") { vm.collapse() }
+            NotchIconButton(symbol: "arrow.down.right.and.arrow.up.left", size: 22, help: "Collapse", helpEdge: .leading) { vm.collapse() }
                 .padding(.bottom, 2)
         }
         .frame(height: height)
@@ -241,8 +241,8 @@ private struct NotchRailButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .help(module.title)
         .accessibilityLabel(module.title)
+        .notchHelp(module.title, edge: .leading)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 }
@@ -283,7 +283,7 @@ struct NotchTabBar: View {
                         .contentShape(Circle())
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .help("More tabs")
+                .notchHelp("More tabs")
                 .accessibilityLabel("More tabs, \(overflow.count) more")
             }
             NotchTabBarButton(symbol: "gearshape.fill", title: "Settings", selected: false, size: button) {
@@ -342,8 +342,6 @@ private struct NotchTabBarButton: View {
     let size: CGFloat
     let action: () -> Void
     @State private var hover = false
-    @State private var showTip = false
-    @State private var tipTask: Task<Void, Never>?
 
     var body: some View {
         Button(action: action) {
@@ -355,36 +353,10 @@ private struct NotchTabBarButton: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .onHover { h in
-            hover = h
-            tipTask?.cancel()
-            if h {
-                tipTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 450_000_000)
-                    if !Task.isCancelled { showTip = true }
-                }
-            } else {
-                showTip = false
-            }
-        }
-        .onDisappear { tipTask?.cancel() }
-        .overlay(alignment: .bottom) {
-            if showTip {
-                Text(title)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 8).frame(height: 20)
-                    .background(Capsule().fill(Color.black.opacity(0.9)))
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.1), lineWidth: 0.5))
-                    .fixedSize()
-                    .offset(y: size / 2 + 22)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            }
-        }
-        .animation(.easeOut(duration: 0.12), value: showTip)
+        .onHover { hover = $0 }
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
+        .notchHelp(title)
     }
 }
 

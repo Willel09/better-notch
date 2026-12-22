@@ -17,6 +17,7 @@ enum ModuleList {
             DropActionsModule(),
             ClipboardModule(),
             AIAgentsModule(),
+            AIUsageModule(),
             CodeHostingModule(),
             WindowSnapModule(),
             QuickTogglesModule(),

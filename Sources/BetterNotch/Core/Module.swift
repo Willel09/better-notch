@@ -52,6 +52,10 @@ protocol NotchModule: AnyObject {
     var hasNotchTab: Bool { get }
     /// Preferred content height of `notchView()` (tab bar excluded).
     var preferredHeight: CGFloat { get }
+    /// true -> the tab has nothing to show right now and is hidden from the tab bar, rail, ⌃⇥ and "…"
+    /// (Settings → Notch tabs → "Hide tabs with nothing to show"). Post `.notchTabContentChanged`
+    /// whenever this flips. An explicit `Notch.open(tab:)` still opens it. Dashboard is never hidden.
+    var tabIsEmpty: Bool { get }
 
     /// Called when the module is installed/enabled (also at launch). Start timers/monitors here.
     func start()
@@ -72,6 +76,7 @@ extension NotchModule {
     var permissions: [PermissionKind] { [] }
     var hasNotchTab: Bool { false }
     var preferredHeight: CGFloat { 170 }
+    var tabIsEmpty: Bool { false }
     func start() {}
     func stop() {}
     func notchView() -> AnyView { AnyView(EmptyView()) }
@@ -134,12 +139,33 @@ final class ModuleRegistry: ObservableObject {
             UserDefaults.standard.set(tabOrder, forKey: orderKey)
             UserDefaults.standard.set(true, forKey: "core.tabOrderMigrated.v2")
         }
+        // New tabs added later land right after their predecessor in the default order (not at the end).
+        if !UserDefaults.standard.bool(forKey: "core.tabOrderAIUsage.v1") {
+            let saved = UserDefaults.standard.array(forKey: orderKey) as? [String] ?? []
+            if !saved.isEmpty, !saved.contains("aiusage"), let i = tabOrder.firstIndex(of: "aiusage") {
+                tabOrder.remove(at: i)
+                let after = (tabOrder.firstIndex(of: "aiagents") ?? tabOrder.count - 1) + 1
+                tabOrder.insert("aiusage", at: min(after, tabOrder.count))
+                UserDefaults.standard.set(tabOrder, forKey: orderKey)
+            }
+            UserDefaults.standard.set(true, forKey: "core.tabOrderAIUsage.v1")
+        }
+        contentObserver = NotificationCenter.default.addObserver(forName: .notchTabContentChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.objectWillChange.send() }
+        }
+    }
+
+    private var contentObserver: NSObjectProtocol?
+
+    /// Tab is currently hidden because it has nothing to show (setting on, never Dashboard).
+    func isTabHidden(_ m: NotchModule) -> Bool {
+        AppSettings.shared.hideEmptyTabs && m.id != "dashboard" && m.tabIsEmpty
     }
 
     /// The floating tab bar shows at most this many tabs (in order); the rest live in "…".
     static let maxBarTabs = 12
     static let defaultTabOrder = ["dashboard", "battery", "weather", "calendar", "timer", "shelf", "screentime",
-                                  "wellbeing", "media", "tasks", "hud", "aiagents"]
+                                  "wellbeing", "media", "tasks", "hud", "aiagents", "aiusage"]
 
     /// Moves a tab to `index` within the visible tab list (used to pin tabs into the bar).
     func moveVisibleTab(_ id: String, to index: Int) {

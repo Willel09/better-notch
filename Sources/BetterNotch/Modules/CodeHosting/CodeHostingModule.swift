@@ -1,3 +1,4 @@
+import Combine
 import AppKit
 import SwiftUI
 
@@ -35,7 +36,11 @@ final class CodeHostingModule: NotchModule, ObservableObject {
     @Published private(set) var editingTokens: Set<CHProvider> = []
     private let keychainQueue = DispatchQueue(label: "betternotch.codehosting.keychain", qos: .utility)
 
+    var tabIsEmpty: Bool { items.isEmpty && problems.isEmpty && !loading }
+    private var tabWatch: AnyCancellable?
+
     func start() {
+        tabWatch = NotchTabEmptyWatch.make(moduleID: "codehosting", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard !started else { return }
         started = true
         readTokenStatus()
@@ -44,6 +49,7 @@ final class CodeHostingModule: NotchModule, ObservableObject {
     }
 
     func stop() {
+        tabWatch = nil
         started = false
         timer?.invalidate(); timer = nil
         refreshTask?.cancel(); refreshTask = nil

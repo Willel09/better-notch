@@ -39,7 +39,7 @@ struct MixerView: View {
             case .apps: appsList
             }
             if let message = status {
-                Text(message).font(.system(size: 10)).foregroundStyle(Theme.orange).lineLimit(2).help(message)
+                Text(message).font(.system(size: 10)).foregroundStyle(Theme.orange).lineLimit(2).notchHelp(message)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -72,7 +72,7 @@ struct MixerView: View {
                                 } else {
                                     Image(systemName: "waveform").frame(width: 18).foregroundStyle(Theme.secondary).accessibilityHidden(true)
                                 }
-                                Text(app.name).font(.system(size: 11, weight: .medium)).lineLimit(1).help(app.name)
+                                Text(app.name).font(.system(size: 11, weight: .medium)).lineLimit(1).notchHelp(app.name)
                                 Spacer(minLength: 8)
                                 if module.perAppActive {
                                     Slider(value: Binding(get: { module.appGain(app.id) },
@@ -140,7 +140,7 @@ struct MixerDeviceList: View {
                             .buttonStyle(.plain)
                             .disabled(!device.selectable || isSelected)
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
-                            .help(device.selectable ? device.name : "\(device.name) can’t be used as the default device")
+                            .notchHelp(device.selectable ? device.name : "\(device.name) can’t be used as the default device")
                             if isSelected {
                                 if let volume {
                                     Slider(value: Binding(get: {

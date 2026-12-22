@@ -59,14 +59,35 @@ final class NotchViewModel: ObservableObject {
         }.store(in: &bag)
     }
 
-    var tabs: [NotchModule] { ModuleRegistry.shared.tabs }
+    /// Every installed tab, including empty ones.
+    var allTabs: [NotchModule] { ModuleRegistry.shared.tabs }
+
+    /// Tabs shown in the bar / rail / ⌃⇥: empty tabs are skipped, except the open one
+    /// (it stays until the user switches or closes, so nothing jumps).
+    var tabs: [NotchModule] {
+        let r = ModuleRegistry.shared
+        return allTabs.filter { $0.id == selectedTab || !r.isTabHidden($0) }
+    }
 
     var currentModule: NotchModule? {
-        tabs.first { $0.id == selectedTab } ?? tabs.first
+        allTabs.first { $0.id == selectedTab } ?? tabs.first
     }
 
     var activity: LiveActivity? {
-        AppSettings.shared.showLiveActivities ? LiveActivityCenter.shared.current : nil
+        guard AppSettings.shared.showLiveActivities else { return nil }
+        if !hasPhysicalNotch && !AppSettings.shared.noNotchLivePill { return nil }
+        return LiveActivityCenter.shared.current
+    }
+
+    /// No hardware notch and nothing to show: the collapsed island is fully transparent and click-through.
+    var collapsedInvisible: Bool { !hasPhysicalNotch && state == .collapsed && activity == nil }
+
+    /// Top-centre strip of a notch-less display where swipe / hover / click open the panel.
+    var triggerRect: CGRect {
+        let f = screen.frame
+        let menuBar = max(8, f.maxY - screen.visibleFrame.maxY)
+        let w = expandedSize.width
+        return CGRect(x: f.midX - w / 2, y: f.maxY - menuBar, width: w, height: menuBar + 1)
     }
 
     // MARK: sizes
@@ -97,7 +118,10 @@ final class NotchViewModel: ObservableObject {
     var contentTop: CGFloat { max(4, ((notchSize.height - 24) / 2).rounded()) }
 
     var collapsedSize: CGSize {
-        guard let a = activity else { return notchSize }
+        guard let a = activity else {
+            // Notch-less display: nothing at all (zero height) so the panel grows down from the bezel.
+            return hasPhysicalNotch ? notchSize : CGSize(width: notchSize.width, height: 0)
+        }
         let side: CGFloat
         if stripHover, a.hoverTrailing != nil { side = Self.hoverSideWidth }
         else if hovering { side = Self.sideWidth + 6 }
@@ -146,6 +170,10 @@ final class NotchViewModel: ObservableObject {
 
     /// Island rect in screen coordinates (for hit testing).
     var islandRect: CGRect {
+        if collapsedInvisible {
+            let s = AppSettings.shared
+            return s.noNotchHoverOpen || s.noNotchClickOpen ? triggerRect : .null
+        }
         let s = size
         let extra: CGFloat = state == .collapsed ? 10 : 0 // forgiving hover zone around a small notch
         return CGRect(x: screen.frame.midX - s.width / 2 - extra, y: screen.frame.maxY - s.height - extra,
@@ -179,9 +207,15 @@ final class NotchViewModel: ObservableObject {
 
     // MARK: actions
 
-    func expand() {
+    /// - Parameter keepSelection: true for explicit opens (`Notch.open(tab:)`); otherwise an open tab
+    ///   that became empty while the notch was closed is swapped for the first tab with content.
+    func expand(keepSelection: Bool = false) {
         guard state == .collapsed else { return }
         stripHover = false
+        if !keepSelection, let m = currentModule, ModuleRegistry.shared.isTabHidden(m),
+           let next = allTabs.first(where: { !ModuleRegistry.shared.isTabHidden($0) }) {
+            selectedTab = next.id
+        }
         if AppSettings.shared.haptics { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
         withAnimation(.notchSpring) { state = .expanded }
     }

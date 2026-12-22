@@ -586,9 +586,9 @@ private struct DropActionsSettings: View {
                         }
                         Spacer()
                         Button { move(t.id, by: -1) } label: { Image(systemName: "chevron.up") }.buttonStyle(.borderless)
-                            .disabled(t.id == tiles.first?.id).help("Move up").accessibilityLabel("Move \(t.title) up")
+                            .disabled(t.id == tiles.first?.id).notchHelp("Move up").accessibilityLabel("Move \(t.title) up")
                         Button { move(t.id, by: 1) } label: { Image(systemName: "chevron.down") }.buttonStyle(.borderless)
-                            .disabled(t.id == tiles.last?.id).help("Move down").accessibilityLabel("Move \(t.title) down")
+                            .disabled(t.id == tiles.last?.id).notchHelp("Move down").accessibilityLabel("Move \(t.title) down")
                     }
                 }
             } header: {
@@ -600,11 +600,11 @@ private struct DropActionsSettings: View {
                 ForEach(Array(folders.enumerated()), id: \.offset) { i, f in
                     HStack {
                         Image(systemName: "folder")
-                        Text(f).lineLimit(1).truncationMode(.middle).help(f)
+                        Text(f).lineLimit(1).truncationMode(.middle).notchHelp(f)
                         Spacer()
                         Button("Change") { chooseFolder(at: i) }
                         Button(role: .destructive) { removeFolder(at: i) } label: { Image(systemName: "minus.circle") }
-                            .buttonStyle(.borderless).help("Remove folder").accessibilityLabel("Remove folder \(f)")
+                            .buttonStyle(.borderless).notchHelp("Remove folder").accessibilityLabel("Remove folder \(f)")
                     }
                 }
                 if folders.count < 5 { Button("Add folder…") { chooseFolder(at: nil) } }

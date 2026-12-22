@@ -1,3 +1,4 @@
+import Combine
 import IOBluetooth
 import CoreBluetooth
 import SwiftUI
@@ -40,7 +41,11 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
     private var banners: [(device: DeviceBatteryReading, level: DeviceBatteryReading.Level, low: Bool)] = []
     private let activityID = "battery.deviceBanner"
 
+    var tabIsEmpty: Bool { hasScanned && devices.isEmpty && !scanFailed && !bluetoothDenied && !needsBluetoothPrompt && CBManager.authorization == .allowedAlways }
+    private var tabWatch: AnyCancellable?
+
     func start() {
+        tabWatch = NotchTabEmptyWatch.make(moduleID: "battery", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -74,6 +79,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
     }
 
     func stop() {
+        tabWatch = nil
         timer?.invalidate()
         timer = nil
         authorizationProbe?.delegate = nil
@@ -354,7 +360,7 @@ private struct DeviceBatteryWidget: View {
                 .accessibilityHidden(true)
         }
         .font(.system(size: 10, weight: .medium))
-        .help(device.name + " · " + device.levels.map { "\($0.label) \($0.percent)%" }.joined(separator: ", "))
+        .notchHelp(device.name + " · " + device.levels.map { "\($0.label) \($0.percent)%" }.joined(separator: ", "))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(device.name)
         .accessibilityValue(device.levels.map { "\($0.label) \($0.percent) percent" }.joined(separator: ", "))
@@ -433,7 +439,7 @@ private struct DeviceBatteryNotchView: View {
             if d.levels.count > 1 {
                 HStack(spacing: 4) {
                     ForEach(d.levels.sorted { order($0.label) < order($1.label) }) { l in
-                        NotchBatteryPill(percent: l.percent).help("\(l.label) \(l.percent)%")
+                        NotchBatteryPill(percent: l.percent).notchHelp("\(l.label) \(l.percent)%")
                     }
                 }
             } else if let l = d.levels.first {
@@ -441,7 +447,7 @@ private struct DeviceBatteryNotchView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .help(d.name + " · " + d.levels.map { "\($0.label) \($0.percent)%" }.joined(separator: ", "))
+        .notchHelp(d.name + " · " + d.levels.map { "\($0.label) \($0.percent)%" }.joined(separator: ", "))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(d.name)
         .accessibilityValue(d.levels.map { "\($0.label) \($0.percent) percent" }.joined(separator: ", "))

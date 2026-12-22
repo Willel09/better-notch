@@ -19,12 +19,12 @@ struct PRWidget: View {
             } else if module.lastRefresh == nil || (!module.problems.isEmpty && module.items.isEmpty) {
                 Text(module.problems.isEmpty ? "Not checked" : "Check settings")
                     .font(.system(size: 11)).foregroundStyle(Theme.secondary)
-                    .help(module.problems.values.sorted().joined(separator: "\n"))
+                    .notchHelp(module.problems.values.sorted().joined(separator: "\n"))
             } else {
                 Text("\(n)").font(.system(size: 30, weight: .semibold, design: .rounded)).monospacedDigit()
                     .foregroundStyle(n > 0 ? Theme.accent : .white).lineLimit(1).minimumScaleFactor(0.6)
                 Text("to review").font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
-                    .help(module.enabledProviders.filter { $0 != .jira }.map { "\($0.title): \(module.count($0))" }.joined(separator: "\n"))
+                    .notchHelp(module.enabledProviders.filter { $0 != .jira }.map { "\($0.title): \(module.count($0))" }.joined(separator: "\n"))
                 if module.config.enabled.contains(.jira) { Text("\(jira) Jira issues").font(.system(size: 10)).lineLimit(1) }
             }
         }
@@ -44,7 +44,7 @@ struct CHBadge: View {
             .foregroundStyle(.black.opacity(0.8))
             .frame(width: small ? 15 : 18, height: small ? 11 : 13)
             .background(RoundedRectangle(cornerRadius: 3).fill(provider.tint))
-            .help(provider.title)
+            .notchHelp(provider.title)
     }
 }
 
@@ -173,7 +173,7 @@ struct PRListView: View {
         } trailing: {
             if let d = module.lastRefresh {
                 Text(d, style: .relative).font(.system(size: 9)).foregroundStyle(Theme.tertiary).lineLimit(1).fixedSize().environment(\.locale, BNFormat.locale)
-                    .help("Last refreshed")
+                    .notchHelp("Last refreshed")
             }
             if module.loading { ProgressView().controlSize(.mini) }
             if section != .jira {
@@ -216,7 +216,7 @@ struct PRListView: View {
                         HStack(spacing: 6) {
                             CHBadge(provider: p)
                             Text(module.problems[p] ?? "").font(.system(size: 10)).foregroundStyle(Theme.orange).lineLimit(2)
-                                .help(module.problems[p] ?? "")
+                                .notchHelp(module.problems[p] ?? "")
                             Spacer(minLength: 0)
                         }
                         .padding(.horizontal, 8)
@@ -299,7 +299,7 @@ private struct CHEmptyState: View {
             Text(loading ? "Fetching reviews and issues." : message)
                 .font(.system(size: 11)).foregroundStyle(Theme.secondary)
                 .multilineTextAlignment(.center).lineLimit(3).frame(maxWidth: 320)
-                .help(message)
+                .notchHelp(message)
             if !loading && !disabled {
                 NotchPillButton(title: "Refresh") { module.refresh() }
             }
@@ -390,7 +390,7 @@ struct PRRow: View {
                         .background(Capsule().fill(r.1.opacity(0.2))).foregroundStyle(r.1)
                 }
                 Image(systemName: chProviderSymbol(item.provider)).font(.system(size: 12))
-                    .foregroundStyle(item.provider.tint).help(item.provider.title)
+                    .foregroundStyle(item.provider.tint).notchHelp(item.provider.title)
                 Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .bold))
                     .foregroundStyle(hover ? Color.white : Theme.secondary)
                     .frame(width: 22, height: 22)
@@ -402,7 +402,7 @@ struct PRRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .help("\(item.title)\n\(item.repo)\(item.ref)")
+        .notchHelp("\(item.title)\n\(item.repo)\(item.ref)")
         .accessibilityLabel("\(item.title), \(item.repo)\(item.ref), \(item.provider.title)")
         .contextMenu {
             Button("Open in browser") { NSWorkspace.shared.open(item.url) }
@@ -444,7 +444,7 @@ private struct CHPipelineRow: View {
                         .font(.system(size: 9.5, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                Image(systemName: state.0).font(.system(size: 16)).foregroundStyle(state.1).help("Pipeline: \(state.2.lowercased())")
+                Image(systemName: state.0).font(.system(size: 16)).foregroundStyle(state.1).notchHelp("Pipeline: \(state.2.lowercased())")
                 Image(systemName: chProviderSymbol(item.provider)).font(.system(size: 12)).foregroundStyle(item.provider.tint)
                 Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .bold))
                     .foregroundStyle(hover ? Color.white : Theme.secondary)
@@ -493,7 +493,7 @@ private struct JiraRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: jiraTypeSymbol(item.issueType)).font(.system(size: 12)).foregroundStyle(jiraColor(item.statusCategory)).frame(width: 16).help(item.issueType)
+            Image(systemName: jiraTypeSymbol(item.issueType)).font(.system(size: 12)).foregroundStyle(jiraColor(item.statusCategory)).frame(width: 16).notchHelp(item.issueType)
             Button(action: openDetail) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
@@ -502,7 +502,7 @@ private struct JiraRow: View {
                 }
             }
             .buttonStyle(.plain)
-            .help("\(item.title)\n\(item.ref) · \(item.author)")
+            .notchHelp("\(item.title)\n\(item.ref) · \(item.author)")
             Spacer(minLength: 4)
             Button {
                 showTransitions.toggle()
@@ -519,7 +519,7 @@ private struct JiraRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Change status for \(item.ref), currently \(item.status)")
-            .help("Change status: \(item.status)")
+            .notchHelp("Change status: \(item.status)")
             .popover(isPresented: $showTransitions) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
@@ -602,21 +602,21 @@ private struct JiraDetailView: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 .disabled(busy || transitions.isEmpty)
-                .help(detail?.status ?? "Status")
+                .notchHelp(detail?.status ?? "Status")
                 NotchIconButton(symbol: "safari", size: 22, help: "Open in Jira") { if let u = detail?.url { NSWorkspace.shared.open(u) } }
                     .disabled(detail == nil)
             }
             if let error {
                 HStack {
-                    Text(error).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(2).help(error)
+                    Text(error).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(2).notchHelp(error)
                     Button("Retry") { Task { await load() } }.controlSize(.small).disabled(busy)
                 }
             }
             if let d = detail {
-                Text(d.summary).font(.system(size: 13, weight: .semibold)).lineLimit(2).help(d.summary)
+                Text(d.summary).font(.system(size: 13, weight: .semibold)).lineLimit(2).notchHelp(d.summary)
                 Text("Assignee \(d.assignee) · Reporter \(d.reporter)\(d.priority.isEmpty ? "" : " · \(d.priority)")")
                     .font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
-                    .help("Assignee: \(d.assignee) · Reporter: \(d.reporter) · Priority: \(d.priority)")
+                    .notchHelp("Assignee: \(d.assignee) · Reporter: \(d.reporter) · Priority: \(d.priority)")
                 ScrollView {
                     Text(d.description.isEmpty ? "No description." : d.description)
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85))

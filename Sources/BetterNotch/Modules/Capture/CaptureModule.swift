@@ -514,7 +514,7 @@ private struct CaptureTile: View {
     var body: some View {
         Button(action: action) { tileLabel(title: title, symbol: symbol, tint: tint, hover: hover) }
             .buttonStyle(.plain).disabled(disabled).opacity(disabled ? 0.4 : 1)
-            .onHover { hover = $0 }.help(title)
+            .onHover { hover = $0 }.notchHelp(title)
     }
 }
 
@@ -544,7 +544,7 @@ private struct CaptureNotchView: View {
             } trailing: {
                 if let url = module.qrURL {
                     NotchPillButton(title: "Open Link", symbol: "link") { NSWorkspace.shared.open(url) }
-                        .help(url.absoluteString)
+                        .notchHelp(url.absoluteString)
                 }
                 if !hasScreenAccess {
                     NotchPillButton(title: "Screen Access", symbol: "lock.open", prominent: false) { Permissions.request(.screenRecording) }
@@ -588,7 +588,7 @@ private struct CaptureNotchView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Copy \(hex)")
-                    .help("Copy \(hex) as \(module.format.rawValue)")
+                    .notchHelp("Copy \(hex) as \(module.format.rawValue)")
                 }
                 Spacer()
             }
@@ -641,7 +641,7 @@ private struct CaptureSettingsView: View {
                 LabeledContent("Save folder") {
                     HStack {
                         Text(module.folder.isEmpty ? "Pictures/Better Notch" : (module.folder as NSString).abbreviatingWithTildeInPath)
-                            .foregroundStyle(.secondary).lineLimit(1).help(module.folder.isEmpty ? "~/Pictures/Better Notch" : module.folder)
+                            .foregroundStyle(.secondary).lineLimit(1).notchHelp(module.folder.isEmpty ? "~/Pictures/Better Notch" : module.folder)
                         Button("Choose…") { module.chooseFolder() }
                         if !module.folder.isEmpty { Button("Reset") { module.folder = "" } }
                     }
@@ -657,7 +657,7 @@ private struct CaptureSettingsView: View {
                 Toggle("Record microphone", isOn: $module.recordMic)
                 Toggle("Record system audio", isOn: .constant(false))
                     .disabled(true)
-                    .help("The macOS recorder used here cannot capture system audio. Use the microphone option or a virtual audio device as the input.")
+                    .notchHelp("The macOS recorder used here cannot capture system audio. Use the microphone option or a virtual audio device as the input.")
                 Text("System audio is not available: the built-in macOS recorder only supports the default input device.")
                     .font(.caption).foregroundStyle(.secondary)
                 Stepper("Countdown (full screen): \(module.recordDelay) s", value: $module.recordDelay, in: 0...10)
@@ -676,7 +676,7 @@ private struct CaptureSettingsView: View {
                     LabeledContent(action.title) {
                         if module.unavailableShortcuts.contains(action) {
                             Image(systemName: "exclamationmark.triangle")
-                                .help("This shortcut could not be registered. Choose another combination.")
+                                .notchHelp("This shortcut could not be registered. Choose another combination.")
                                 .accessibilityLabel("Shortcut unavailable")
                         }
                         ShortcutRecorder(key: action.shortcutKey, defaultShortcut: action.defaultShortcut) { _ in

@@ -229,7 +229,7 @@ private struct MediaPlayerChip: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain).onHover { hover = $0 }
-        .help("Open \(kind.appName)")
+        .notchHelp("Open \(kind.appName)")
     }
 }
 
@@ -335,7 +335,7 @@ struct MediaNotchView: View {
                         .frame(width: 24, height: 24).background(Circle().fill(Theme.card))
                 }
                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-                .help("Background animation")
+                .notchHelp("Background animation")
                 .accessibilityLabel("Background animation")
             }
         }
@@ -350,10 +350,10 @@ struct MediaNotchView: View {
                     artwork
                     VStack(alignment: .leading, spacing: 3) {
                         Text(module.title_).font(.system(size: 15, weight: .bold)).lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true).help(module.title_)
+                            .fixedSize(horizontal: false, vertical: true).notchHelp(module.title_)
                         Text([module.artist, module.album].filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(2)
-                            .help([module.artist, module.album].filter { !$0.isEmpty }.joined(separator: " · "))
+                            .notchHelp([module.artist, module.album].filter { !$0.isEmpty }.joined(separator: " · "))
                     }
                     .accessibilityElement(children: .combine)
                     Spacer(minLength: 0)
@@ -421,7 +421,7 @@ struct MediaNotchView: View {
         .frame(width: 92, height: 92)
         .contentShape(Rectangle())
         .onTapGesture { module.openPlayerApp() }
-        .help("Open \(module.player?.appName ?? "player")")
+        .notchHelp("Open \(module.player?.appName ?? "player")")
         .accessibilityElement()
         .accessibilityLabel("Artwork for \(module.title_)")
         .accessibilityAddTraits(.isButton)
@@ -456,7 +456,7 @@ struct MediaNotchView: View {
             Image(systemName: symbol).font(.system(size: size, weight: .bold)).foregroundStyle(tint)
                 .frame(width: 30, height: 30).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).help(help).accessibilityLabel(help)
+        .buttonStyle(.plain).notchHelp(help).accessibilityLabel(help)
     }
 }
 
@@ -468,8 +468,8 @@ struct MediaWidgetView: View {
                 HStack(spacing: 6) {
                     MediaArtworkThumb(image: module.artwork)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(module.title_).font(.system(size: 11, weight: .semibold)).lineLimit(1).help(module.title_)
-                        Text(module.artist).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1).help(module.artist)
+                        Text(module.title_).font(.system(size: 11, weight: .semibold)).lineLimit(1).notchHelp(module.title_)
+                        Text(module.artist).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1).notchHelp(module.artist)
                     }
                 }
                 Spacer(minLength: 0)
@@ -539,6 +539,6 @@ struct MediaHoverControls: View {
             Image(systemName: symbol).font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
                 .frame(width: 22, height: 24).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).accessibilityLabel(label).help(label)
+        .buttonStyle(.plain).accessibilityLabel(label).notchHelp(label)
     }
 }

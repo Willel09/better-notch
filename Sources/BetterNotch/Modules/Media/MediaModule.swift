@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import AppKit
 import ImageIO
@@ -74,7 +75,11 @@ final class MediaModule: NotchModule, ObservableObject {
     }
 
     // MARK: Lifecycle
+    var tabIsEmpty: Bool { player == nil && title_.isEmpty && !automationDenied }
+    private var tabWatch: AnyCancellable?
+
     func start() {
+        tabWatch = NotchTabEmptyWatch.make(moduleID: "media", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard observers.isEmpty else { return }
         let generation = self.generation
         let ws = NSWorkspace.shared.notificationCenter
@@ -101,6 +106,7 @@ final class MediaModule: NotchModule, ObservableObject {
     }
 
     func stop() {
+        tabWatch = nil
         generation += 1
         busy = false
         pollRequested = false
