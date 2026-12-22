@@ -19,7 +19,8 @@ final class MediaModule: NotchModule, ObservableObject {
     let category = ModuleCategory.media
     let summary = "Now playing from Spotify and Apple Music with artwork, controls, lyrics and a live visualizer."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 228
+    var preferredHeight: CGFloat { hasTrack ? 190 : (automationDenied ? 116 : 100) }
+    private var heightWatch: AnyCancellable?
 
     // MARK: Published state
     @Published var player: MediaPlayerKind?
@@ -80,6 +81,7 @@ final class MediaModule: NotchModule, ObservableObject {
 
     func start() {
         tabWatch = NotchTabEmptyWatch.make(moduleID: "media", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
+        heightWatch = NotchHeightWatch.make(moduleID: "media", height: { [weak self] in self?.preferredHeight ?? 100 }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard observers.isEmpty else { return }
         let generation = self.generation
         let ws = NSWorkspace.shared.notificationCenter
@@ -107,6 +109,7 @@ final class MediaModule: NotchModule, ObservableObject {
 
     func stop() {
         tabWatch = nil
+        heightWatch = nil
         generation += 1
         busy = false
         pollRequested = false

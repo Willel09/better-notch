@@ -10,7 +10,8 @@ final class MixerModule: NotchModule, ObservableObject {
     let category = ModuleCategory.media
     let summary = "Output and input switching, per-device volume and mic mute."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 206
+    var preferredHeight: CGFloat { reportedHeight }
+    var reportedHeight: CGFloat = 150
 
     @Published private(set) var state = MixerAudioState()
     @Published fileprivate private(set) var shortcutUnavailable = false

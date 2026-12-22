@@ -83,7 +83,8 @@ final class WellbeingModule: NotchModule, ObservableObject {
     let id = "wellbeing", title = "Wellbeing", symbol = "heart.fill", category = ModuleCategory.productivity
     let summary = "Take breaks, stretch, wind down and follow your daily goals."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 250
+    /// Fixed layout (goals · history · breathing); sized to the tallest column.
+    var preferredHeight: CGFloat { 172 }
 
     @AppStorage(prefKey("wellbeing", "breakGoal")) fileprivate var breakGoal = 8 { didSet { objectWillChange.send() } }
     @AppStorage(prefKey("wellbeing", "waterGoal")) fileprivate var waterGoal = 8 { didSet { objectWillChange.send() } }

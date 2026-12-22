@@ -48,9 +48,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         installDebugHook()
         #endif
+        AppPresence.update()
         if !UserDefaults.standard.bool(forKey: "core.onboarded") {
             OnboardingWindow.show()
+        } else if !launchedAsLoginItem {
+            // Opened by the user (Dock, Finder, Spotlight): it is an app, so show its window.
+            SettingsWindow.show(module: nil)
         }
+    }
+
+    /// Captured in willFinishLaunching, while the launch Apple event is still current.
+    private var launchedAsLoginItem = false
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        launchedAsLoginItem = Self.detectLoginItemLaunch()
+    }
+
+    /// Login-item launches carry keyAELaunchedAsLogInItem in the open-application event. When the event
+    /// is missing, assume a login launch if launch-at-login is on (unsure → don't pop a window at login).
+    private static func detectLoginItemLaunch() -> Bool {
+        if let e = NSAppleEventManager.shared().currentAppleEvent {
+            return e.eventID == AEEventID(kAEOpenApplication)
+                && e.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+        }
+        return AppSettings.shared.launchAtLogin
     }
 
     func applicationWillTerminate(_ notification: Notification) {

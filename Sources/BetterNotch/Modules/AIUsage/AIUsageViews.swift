@@ -29,8 +29,8 @@ struct AIUsageView: View {
                 NotchIconButton(symbol: "arrow.clockwise", size: 22, help: "Refresh") { module.refresh() }
             }
             if module.accounts.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: module.symbol).font(.system(size: 20)).foregroundStyle(Theme.tertiary)
+                HStack(spacing: 8) {
+                    Image(systemName: module.symbol).font(.system(size: 16)).foregroundStyle(Theme.tertiary)
                     Text("Add a subscription, or use “Detect my subscriptions” in settings.")
                         .font(.system(size: 11)).foregroundStyle(Theme.secondary)
                 }

@@ -39,7 +39,8 @@ final class TasksModule: NotchModule, ObservableObject {
     let category = ModuleCategory.productivity
     let summary = "Quick to-dos in the notch, synced with macOS Reminders."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 254
+    var preferredHeight: CGFloat { reportedHeight }
+    fileprivate var reportedHeight: CGFloat = 150
     var permissions: [PermissionKind] { listID.isEmpty ? [] : [.reminders] }
 
     @AppStorage(prefKey("tasks", "reminderList")) fileprivate var listID = "" {
@@ -439,14 +440,16 @@ private struct TasksNotchView: View {
                 }
             }
             if !module.listID.isEmpty && !module.hasReminderAccess {
-                EventKitAccessView(type: .reminder) { module.accessChanged() }
+                EventKitAccessView(type: .reminder, compact: true) { module.accessChanged() }
             } else if !module.listID.isEmpty && module.list == nil {
                 Text("Choose an available Reminders list in Tasks settings.").foregroundStyle(Theme.secondary)
                     .font(.system(size: 11))
             } else {
                 HStack(alignment: .top, spacing: 10) {
-                    sidebar.frame(width: 92)
-                    NotchVDivider()
+                    if showSidebar {
+                        sidebar.frame(width: 92)
+                        NotchVDivider()
+                    }
                     VStack(alignment: .leading, spacing: 6) {
                         if adding && scope != .trash { composer }
                         if scope == .trash {
@@ -461,6 +464,8 @@ private struct TasksNotchView: View {
             }
         }
         .font(.system(size: 11))
+        .onAppear { reportHeight() }
+        .onChange(of: heightKey) { reportHeight() }
         .onAppear {
             if module.composeRequest > module.handledComposeRequest {
                 module.handledComposeRequest = module.composeRequest
@@ -475,6 +480,33 @@ private struct TasksNotchView: View {
     }
 
     // MARK: Header
+
+    private var showSidebar: Bool { !(module.items.isEmpty && module.trash.isEmpty) || scope == .trash }
+
+    private var heightKey: Int {
+        var h = Hasher()
+        h.combine(visible.count); h.combine(showSidebar); h.combine(adding); h.combine(scope)
+        h.combine(module.error != nil); h.combine(module.hasReminderAccess); h.combine(module.list == nil)
+        h.combine(module.listID.isEmpty)
+        return h.finalize()
+    }
+
+    private func reportHeight() {
+        var h: CGFloat
+        if !module.listID.isEmpty && !module.hasReminderAccess { h = 100 }
+        else if !module.listID.isEmpty && module.list == nil { h = 76 }
+        else {
+            let rows = CGFloat(min(visible.count, 6))
+            let list = (scope == .trash ? 14 : 24) + 6 + (adding && scope != .trash ? 30 : 0)
+                + (visible.isEmpty ? 24 : rows * 38)
+            h = 32 + (showSidebar ? max(140, list) : list) + 10
+            if module.error != nil { h += 24 }
+        }
+        h = min(max(h, 90), 254)
+        guard abs(h - module.reportedHeight) > 0.5 else { return }
+        module.reportedHeight = h
+        NotificationCenter.default.post(name: .notchTabContentChanged, object: module.id)
+    }
 
     private var activeCount: Int { module.items.filter { !$0.completed }.count }
 
@@ -639,7 +671,7 @@ private struct TasksNotchView: View {
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
                 if items.isEmpty {
-                    Text(!module.ready ? "Loading tasks…" : scope == .trash ? "Trash is empty." : "No tasks here.")
+                    Text(!module.ready ? "Loading tasks…" : scope == .trash ? "Trash is empty." : "No tasks — add one")
                         .foregroundStyle(Theme.secondary).padding(.top, 6)
                 }
                 ForEach(items) { item in row(item) }

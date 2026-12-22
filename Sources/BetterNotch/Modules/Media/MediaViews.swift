@@ -375,8 +375,8 @@ struct MediaNotchView: View {
         HStack(spacing: 12) {
             Image(systemName: "music.note")
                 .font(.system(size: 22, weight: .semibold)).foregroundStyle(Theme.orange)
-                .frame(width: 52, height: 52)
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+                .frame(width: 44, height: 44)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
             VStack(alignment: .leading, spacing: 4) {
                 if module.automationDenied {
                     Text("Automation access needed").font(.system(size: 13, weight: .semibold))

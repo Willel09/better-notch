@@ -41,6 +41,11 @@ final class AppSettings: ObservableObject {
     @AppStorage("core.noNotch.hoverOpen") var noNotchHoverOpen: Bool = false { willSet { objectWillChange.send() } }
     @AppStorage("core.noNotch.clickOpen") var noNotchClickOpen: Bool = false { willSet { objectWillChange.send() } }
     @AppStorage("core.noNotch.livePill") var noNotchLivePill: Bool = false { willSet { objectWillChange.send() } }
+    /// Keep the Dock icon and app menu even when the Settings window is closed.
+    @AppStorage("core.alwaysInDock") var alwaysShowInDock: Bool = false {
+        willSet { objectWillChange.send() }
+        didSet { AppPresence.update() }
+    }
     @AppStorage("core.compactTabs") var compactTabs: Bool = false { willSet { objectWillChange.send() } }
 
     static let defaultAccentHex = "#0A84FF"
@@ -147,6 +152,18 @@ extension NSColor {
     var hexString: String {
         guard let c = usingColorSpace(.sRGB) else { return "#FFFFFF" }
         return HexColor.format(r: Double(c.redComponent), g: Double(c.greenComponent), b: Double(c.blueComponent))
+    }
+}
+
+/// Dock icon / app menu: shown while Settings is open or when "Always show in Dock" is on.
+@MainActor
+enum AppPresence {
+    static var settingsOpen = false { didSet { update() } }
+    static func update() {
+        let wanted: NSApplication.ActivationPolicy = (settingsOpen || AppSettings.shared.alwaysShowInDock) ? .regular : .accessory
+        guard NSApp.activationPolicy() != wanted else { return }
+        NSApp.setActivationPolicy(wanted)
+        if wanted == .regular, let icon = NSImage(named: "AppIcon") { NSApp.applicationIconImage = icon }
     }
 }
 

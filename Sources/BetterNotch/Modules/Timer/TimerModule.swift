@@ -70,7 +70,7 @@ final class TimerModule: NotchModule, ObservableObject {
     let category = ModuleCategory.productivity
     let summary = "Pomodoro and countdown timers with a live activity and a done overlay."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 254
+    let preferredHeight: CGFloat = 200
 
     @Published private(set) var mode: TimerMode = .pomodoro
     @Published private(set) var phase: TimerPhase = .focus

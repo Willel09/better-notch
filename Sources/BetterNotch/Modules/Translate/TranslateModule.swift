@@ -224,7 +224,8 @@ final class TranslateModule: NotchModule, ObservableObject {
     let id = "translate", title = "Translate", symbol = "character.bubble.fill", category = ModuleCategory.dev
     let summary = "Translate text with OpenAI or a local Ollama model."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 236
+    /// header 24 + panes ≈ 110 (chip + text area) + bottom toolbar 24 + spacing.
+    var preferredHeight: CGFloat { 172 }
 
     @AppStorage(prefKey("translate", "provider")) fileprivate var provider = TranslateProvider.openAI {
         didSet { invalidate() }

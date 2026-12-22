@@ -11,7 +11,15 @@ final class CodeHostingModule: NotchModule, ObservableObject {
     let category = ModuleCategory.dev
     let summary = "Reviews from GitHub, GitLab and Bitbucket, plus your Jira issues, right in the notch."
     let hasNotchTab = true
-    var preferredHeight: CGFloat { UserDefaults.standard.bool(forKey: CHConfig.key("tall")) ? 280 : 228 }
+    var preferredHeight: CGFloat {
+        let cap: CGFloat = UserDefaults.standard.bool(forKey: CHConfig.key("tall")) ? 280 : 228
+        let jira = items.filter { $0.provider == .jira }.count
+        let reviews = items.filter { $0.provider != .jira && (filter == nil || $0.provider == filter) }
+        let rows = max(reviews.count, jira)
+        let body = max(112, CGFloat(rows) * 36 + CGFloat(problems.count) * 16 + 6)
+        return min(24 + 6 + body, cap)
+    }
+    private var heightWatch: AnyCancellable?
 
     @AppStorage(prefKey("codehosting", "includeMine")) var includeMine = false
     @AppStorage(prefKey("codehosting", "notifyNew")) var notifyNew = true
@@ -41,6 +49,7 @@ final class CodeHostingModule: NotchModule, ObservableObject {
 
     func start() {
         tabWatch = NotchTabEmptyWatch.make(moduleID: "codehosting", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
+        heightWatch = NotchHeightWatch.make(moduleID: "codehosting", height: { [weak self] in self?.preferredHeight ?? 150 }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard !started else { return }
         started = true
         readTokenStatus()
@@ -50,6 +59,7 @@ final class CodeHostingModule: NotchModule, ObservableObject {
 
     func stop() {
         tabWatch = nil
+        heightWatch = nil
         started = false
         timer?.invalidate(); timer = nil
         refreshTask?.cancel(); refreshTask = nil

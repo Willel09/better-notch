@@ -99,13 +99,14 @@ final class NotchViewModel: ObservableObject {
 
     // Expanded panel layout. Modules get `contentSize`:
     //   width  = panel width − contentLeading − railGap − railWidth − railTrailing  (= panel − 50)
-    //   height = clamp(module.preferredHeight, 40…maxContentHeight)
+    //   height = clamp(module.preferredHeight, 90…300); re-read on `.notchTabContentChanged`, animated
     static let contentLeading: CGFloat = 16
     static let railWidth: CGFloat = 22
     static let railGap: CGFloat = 6
     static let railTrailing: CGFloat = 6
     static let contentBottom: CGFloat = 12
     static let maxContentHeight: CGFloat = 300
+    static let minContentHeight: CGFloat = 90
     static let tabBarGap: CGFloat = 10
     static let tabBarHeight: CGFloat = 30
 
@@ -141,7 +142,7 @@ final class NotchViewModel: ObservableObject {
         return CGSize(width: min(s.width, m.width), height: min(s.height, m.height))
     }
 
-    var contentHeight: CGFloat { min(max(currentModule?.preferredHeight ?? 150, 40), Self.maxContentHeight) }
+    var contentHeight: CGFloat { min(max(currentModule?.preferredHeight ?? 150, Self.minContentHeight), Self.maxContentHeight) }
 
     var expandedSize: CGSize {
         let h = contentTop + contentHeight + Self.contentBottom

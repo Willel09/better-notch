@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import IOKit.pwr_mgt
 
@@ -90,7 +91,16 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     let category = ModuleCategory.utilities
     let summary = "Dark mode, hide desktop icons, keep awake, lock screen, empty Trash and more."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 185
+    var preferredHeight: CGFloat {
+        let n = shown.count
+        if n == 0 { return 100 }
+        let screen = NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main ?? NSScreen.screens[0]
+        let width = AppSettings.shared.panelWidth(for: screen) - 50 - 8
+        let columns = max(1, Int((width + 10) / 94))
+        let rows = CGFloat((n + columns - 1) / columns)
+        return min(24 + 8 + rows * 59 + (rows - 1) * 12 + 8, 260)
+    }
+    private var heightWatch: AnyCancellable?
     let permissions: [PermissionKind] = [.automation, .accessibility]
 
     /// Full tile order (every kind appears once).
@@ -150,6 +160,8 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     // MARK: lifecycle
 
     func start() {
+        heightWatch = NotchHeightWatch.make(moduleID: id, height: { [weak self] in self?.preferredHeight ?? 100 },
+                                            publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard session == nil else { return }
         session = UUID()
         rules.start()
@@ -168,6 +180,7 @@ final class QuickTogglesModule: NotchModule, ObservableObject {
     }
 
     func stop() {
+        heightWatch = nil
         session = nil
         commandWork?.cancel()
         commandWork = nil
@@ -483,8 +496,8 @@ private struct QuickTogglesNotchView: View {
         VStack(alignment: .leading, spacing: 8) {
             NotchHeader("Quick Toggles", subtitle: module.message.isEmpty ? nil : module.message)
             if module.shown.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "switch.2").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+                HStack(spacing: 8) {
+                    Image(systemName: "switch.2").font(.system(size: 18)).foregroundStyle(Theme.tertiary)
                     Text("No tiles shown").font(.system(size: 12, weight: .semibold))
                     Text("Turn tiles on in Quick Toggles settings.").font(.system(size: 11)).foregroundStyle(Theme.secondary)
                 }

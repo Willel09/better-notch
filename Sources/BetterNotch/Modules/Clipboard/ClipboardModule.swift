@@ -57,9 +57,22 @@ public final class ClipboardModule: NotchModule, ObservableObject {
     let category = ModuleCategory.files
     let summary = "Searchable clipboard history with pins, previews, plain-text paste, link cleaning, a lock and clear-on-sleep."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 268
+    var preferredHeight: CGFloat {
+        if isLocked { return 130 }
+        let n = items.count
+        if n == 0 { return 100 }
+        let list = 30 + 34 + CGFloat(min(n, 5)) * 33
+        return min(254, max(list, showPreview ? 160 : 100))
+    }
+    private var lastHeightCount = -1
+    private func postHeightIfNeeded() {
+        let key = isLocked ? -2 : min(items.count, 6)
+        guard key != lastHeightCount else { return }
+        lastHeightCount = key
+        NotificationCenter.default.post(name: .notchTabContentChanged, object: id)
+    }
 
-    @Published public private(set) var items: [Item] = [] { didSet { revision &+= 1 } }
+    @Published public private(set) var items: [Item] = [] { didSet { revision &+= 1; postHeightIfNeeded() } }
     /// Bumped on every history change so views can cache filtered lists cheaply.
     @Published fileprivate private(set) var revision = 0
     @AppStorage(prefKey("clipboard", "limit")) fileprivate var limit = 200
@@ -87,7 +100,7 @@ public final class ClipboardModule: NotchModule, ObservableObject {
     fileprivate static let defaultIgnoredApps = "com.1password.1password,com.agilebits.onepassword7,com.bitwarden.desktop,com.apple.Passwords,com.apple.keychainaccess"
 
     /// True while history is hidden behind Touch ID / the login password.
-    @Published public private(set) var isLocked = false
+    @Published public private(set) var isLocked = false { didSet { postHeightIfNeeded() } }
     private var unlockedAt: Date?
     private var sleepObservers: [(NotificationCenter, NSObjectProtocol)] = []
     private var authenticating = false

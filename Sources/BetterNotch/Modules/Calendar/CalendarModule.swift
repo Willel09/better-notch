@@ -37,7 +37,32 @@ final class CalendarModule: NotchModule, ObservableObject {
     let category = ModuleCategory.productivity
     let summary = "Upcoming events and reminders with countdowns to your next meeting."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 254
+    var preferredHeight: CGFloat {
+        guard hasAccess else { return 100 }
+        if detailOpen { return 190 }
+        let cal = Calendar.autoupdatingCurrent
+        let mode = UserDefaults.standard.string(forKey: prefKey("calendar", "viewMode")) ?? "week"
+        let rowH: CGFloat = 38
+        switch mode {
+        case "month":
+            let weeks = cal.range(of: .weekOfYear, in: .month, for: selectedDay)?.count ?? 6
+            return min(254, 44 + 11 + CGFloat(min(weeks, 6)) * 29)
+        case "list":
+            var groups = 0, rows = 0
+            for offset in 0..<7 {
+                guard let d = week.flatMap({ cal.date(byAdding: .day, value: offset, to: $0.start) }) else { continue }
+                let n = entries(on: d).count
+                if n > 0 { groups += 1; rows += n }
+            }
+            if rows == 0 { return 100 }
+            return min(254, max(100, 38 + CGFloat(groups) * 18 + CGFloat(rows) * rowH))
+        default:
+            let n = entries(on: selectedDay).count
+            return min(254, max(110, 38 + CGFloat(min(max(n, 1), 5)) * rowH + 8))
+        }
+    }
+    fileprivate var detailOpen = false { didSet { heightChanged() } }
+    private func heightChanged() { NotificationCenter.default.post(name: .notchTabContentChanged, object: id) }
     var permissions: [PermissionKind] { showReminders ? [.calendars, .reminders] : [.calendars] }
 
     // nil means all calendars, including ones added later. An empty selection means none.
@@ -52,11 +77,11 @@ final class CalendarModule: NotchModule, ObservableObject {
         }
     }
 
-    @Published fileprivate private(set) var hasAccess = false
+    @Published fileprivate private(set) var hasAccess = false { didSet { if oldValue != hasAccess { heightChanged() } } }
     @Published fileprivate private(set) var hasReminderAccess = false
     @Published fileprivate private(set) var loaded = false
     @Published fileprivate private(set) var calendars: [EKCalendar] = []
-    @Published fileprivate private(set) var selectedDay = Calendar.autoupdatingCurrent.startOfDay(for: Date())
+    @Published fileprivate private(set) var selectedDay = Calendar.autoupdatingCurrent.startOfDay(for: Date()) { didSet { heightChanged() } }
     @Published fileprivate private(set) var now = Date()
     @Published private var events: [CalendarEntry] = [] { didSet { rebuildDays() } }
     @Published private var reminders: [CalendarEntry] = [] { didSet { rebuildDays() } }
@@ -175,6 +200,7 @@ final class CalendarModule: NotchModule, ObservableObject {
             } while day < entry.end && count < 62
         }
         byDay = map.mapValues { $0.sorted { ($0.start, $0.title) < ($1.start, $1.title) } }
+        heightChanged()
     }
 
     private func tick() {
@@ -360,7 +386,7 @@ private struct CalendarNotchView: View {
         VStack(alignment: .leading, spacing: 8) {
             if !module.hasAccess {
                 NotchHeader("Calendar")
-                EventKitAccessView(type: .event) { module.accessChanged() }
+                EventKitAccessView(type: .event, compact: true) { module.accessChanged() }
             } else if let entry = detail {
                 detailPage(entry)
             } else {
@@ -370,7 +396,11 @@ private struct CalendarNotchView: View {
         }
         .font(.system(size: 11))
         .onAppear { module.setMonthMode(mode == .month) }
-        .onChange(of: modeRaw) { module.setMonthMode(mode == .month) }
+        .onChange(of: modeRaw) {
+            module.setMonthMode(mode == .month)
+            NotificationCenter.default.post(name: .notchTabContentChanged, object: module.id)
+        }
+        .onChange(of: detail == nil) { module.detailOpen = detail != nil }
     }
 
     // MARK: Header

@@ -17,7 +17,11 @@ final class HUDModule: NotchModule, ObservableObject {
     @AppStorage(prefKey("hud", "volumeHUD")) private var volumeHUD = true
 
     var hasNotchTab: Bool { mirrorNotifications && showNotificationsTab }
-    var preferredHeight: CGFloat { 220 }
+    var preferredHeight: CGFloat {
+        let n = HUDNotificationCenter.shared.banners.count
+        return n == 0 ? 100 : min(max(24 + 6 + CGFloat(n) * 42 + 4, 130), 260)
+    }
+    private var heightWatch: AnyCancellable?
 
     private var device: AudioObjectID = 0
     private var deviceListener: AudioObjectPropertyListenerBlock?
@@ -38,6 +42,7 @@ final class HUDModule: NotchModule, ObservableObject {
 
     func start() {
         tabWatch = NotchTabEmptyWatch.make(moduleID: "hud", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [HUDNotificationCenter.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher()])
+        heightWatch = NotchHeightWatch.make(moduleID: "hud", height: { [weak self] in self?.preferredHeight ?? 100 }, publishers: [HUDNotificationCenter.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard deviceListener == nil else { return }
         if mirrorNotifications { HUDNotificationCenter.shared.start() }
         var addr = Self.address(kAudioHardwarePropertyDefaultOutputDevice, scope: kAudioObjectPropertyScopeGlobal)
@@ -51,6 +56,7 @@ final class HUDModule: NotchModule, ObservableObject {
 
     func stop() {
         tabWatch = nil
+        heightWatch = nil
         unbind()
         if let b = deviceListener {
             var addr = Self.address(kAudioHardwarePropertyDefaultOutputDevice, scope: kAudioObjectPropertyScopeGlobal)

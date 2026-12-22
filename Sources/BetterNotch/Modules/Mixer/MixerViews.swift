@@ -43,6 +43,8 @@ struct MixerView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .onAppear { reportHeight() }
+        .onChange(of: heightKey) { reportHeight() }
         .task(id: page) {
             guard page == .apps, #available(macOS 14.2, *) else { return }
             while !Task.isCancelled {
@@ -52,6 +54,24 @@ struct MixerView: View {
                 do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
             }
         }
+    }
+
+    private var heightKey: [Int] {
+        [page == .output ? 0 : page == .input ? 1 : 2, module.state.outputs.count, module.state.inputs.count,
+         apps?.count ?? -1, status == nil ? 0 : 1]
+    }
+
+    private func reportHeight() {
+        let body: CGFloat
+        switch page {
+        case .output: body = module.state.outputs.isEmpty ? 60 : CGFloat(module.state.outputs.count) * 35
+        case .input: body = module.state.inputs.isEmpty ? 60 : CGFloat(module.state.inputs.count) * 35
+        case .apps: body = (apps?.isEmpty ?? true) ? 70 : CGFloat(apps?.count ?? 0) * 33
+        }
+        let h = min(254, max(90, 30 + body + 8 + (status == nil ? 0 : 20)))
+        guard abs(h - module.reportedHeight) > 0.5 else { return }
+        module.reportedHeight = h
+        NotificationCenter.default.post(name: .notchTabContentChanged, object: module.id)
     }
 
     private var status: String? {

@@ -182,7 +182,8 @@ final class ScreenTimeModule: NotchModule, ObservableObject {
     let id = "screentime", title = "Screen Time", symbol = "hourglass", category = ModuleCategory.productivity
     let summary = "See where your time goes by app and category. Data stays on your Mac."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 236
+    /// header 24 + categories column (label + 7 rows ≈ 132) + padding; +24 when a storage error row shows.
+    var preferredHeight: CGFloat { 180 + (storageError == nil ? 0 : 24) }
 
     @AppStorage(prefKey("screentime", "excluded")) fileprivate var excluded = "" {
         didSet {
@@ -222,8 +223,11 @@ final class ScreenTimeModule: NotchModule, ObservableObject {
     var tabIsEmpty: Bool { loaded && storageError == nil && days.values.allSatisfy { $0.total == 0 } }
     private var tabWatch: AnyCancellable?
 
+    private var heightWatch: AnyCancellable?
+
     func start() {
         tabWatch = NotchTabEmptyWatch.make(moduleID: "screentime", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
+        heightWatch = NotchHeightWatch.make(moduleID: "screentime", height: { [weak self] in self?.preferredHeight ?? 180 }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard !running else { return }
         running = true
         refreshDay()
@@ -292,6 +296,7 @@ final class ScreenTimeModule: NotchModule, ObservableObject {
 
     func stop() {
         tabWatch = nil
+        heightWatch = nil
         if timer != nil { sample(nextApp: currentApp) }
         running = false
         pauseTracking()

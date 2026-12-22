@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 @MainActor
@@ -8,7 +9,18 @@ final class AIUsageModule: NotchModule, ObservableObject {
     let category = ModuleCategory.dev
     let summary = "Track Claude, ChatGPT/Codex and other AI subscriptions: live limits where your Mac exposes them."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 230
+    var preferredHeight: CGFloat {
+        guard !accounts.isEmpty else { return 100 }
+        var h: CGFloat = 24 + 6 + 6
+        for a in accounts {
+            let r = reading(for: a)
+            h += 34 + 5
+            if r.windows.isEmpty { h += 18 }
+            else { for w in r.windows.prefix(2) { h += 18 + (w.detail != nil ? 11 : 0) } }
+        }
+        return min(h, 260)
+    }
+    private var heightWatch: AnyCancellable?
 
     @Published private(set) var accounts: [AIUsageAccount] = AIUsageStore.load()
     @Published private(set) var snapshot = AILimitsSnapshot()
@@ -37,12 +49,15 @@ final class AIUsageModule: NotchModule, ObservableObject {
     func start() {
         guard !running else { return }
         running = true
+        heightWatch = NotchHeightWatch.make(moduleID: id, height: { [weak self] in self?.preferredHeight ?? 100 },
+                                            publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         if accounts.isEmpty { detectSubscriptions() }  // local files only: safe to run automatically
         tick()
     }
 
     func stop() {
         running = false
+        heightWatch = nil
         generation += 1
         busy = false
         timer?.invalidate(); timer = nil

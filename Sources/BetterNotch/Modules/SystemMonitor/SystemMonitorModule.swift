@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 @MainActor
@@ -8,7 +9,22 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
     let category = ModuleCategory.system
     let summary = "CPU, memory, disk, network and battery at a glance, with history graphs."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 245
+    var preferredHeight: CGFloat {
+        let c = cards
+        if c.isEmpty { return 100 }
+        var cells = 0
+        if c.contains(.cpu) { cells += 2 }
+        if c.contains(.memory) { cells += 2 }
+        if c.contains(.disk) { cells += 2 }
+        if c.contains(.network) { cells += 1 }
+        if c.contains(.battery) { cells += 1 }
+        let rows = CGFloat((cells + 3) / 4)
+        var h: CGFloat = 24 + 8 + rows * 69 + (rows - 1) * 10 + 8
+        if UserDefaults.standard.bool(forKey: prefKey("system", "showCores")) && c.contains(.cpu) { h += 59 }
+        else { h += 36 }
+        return h + 6
+    }
+    private var heightWatch: AnyCancellable?
 
     @AppStorage(prefKey("system", "interval")) fileprivate var interval = 2.0 {
         didSet {
@@ -43,6 +59,8 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
     }
 
     func start() {
+        heightWatch = NotchHeightWatch.make(moduleID: id, height: { [weak self] in self?.preferredHeight ?? 100 },
+                                            publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard sampler == nil else { return }
         sampler = SystemSampler()
         SystemExtras.shared.start { [weak self] in self?.scheduleTimer() }
@@ -50,6 +68,7 @@ final class SystemMonitorModule: NotchModule, ObservableObject {
     }
 
     func stop() {
+        heightWatch = nil
         timer?.invalidate()
         timer = nil
         sampler = nil
@@ -322,18 +341,21 @@ private enum SystemInfoStatic {
 private struct SystemMonitorView: View {
     @ObservedObject var module: SystemMonitorModule
     @ObservedObject private var extras = SystemExtras.shared
-    @State private var showCores = false
+    @AppStorage(prefKey("system", "showCores")) private var showCores = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             NotchHeader("System Analytics", subtitle: "\(SystemInfoStatic.chip) · live monitoring") {
             } trailing: {
                 NotchIconButton(symbol: showCores ? "square.grid.2x2" : "chart.bar.fill", size: 22,
-                                help: showCores ? "Show all metrics" : "Show per-core load") { showCores.toggle() }
+                                help: showCores ? "Show all metrics" : "Show per-core load") {
+                    showCores.toggle()
+                    NotificationCenter.default.post(name: .notchTabContentChanged, object: "system")
+                }
             }
             if module.cards.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "cpu").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+                HStack(spacing: 8) {
+                    Image(systemName: "cpu").font(.system(size: 18)).foregroundStyle(Theme.tertiary)
                     Text("No cards shown").font(.system(size: 12, weight: .semibold))
                     Text("Turn cards on in System settings.").font(.system(size: 11)).foregroundStyle(Theme.secondary)
                 }

@@ -11,7 +11,16 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
     let category = ModuleCategory.system
     let summary = "Battery levels of AirPods, mice, keyboards and more, with a banner when they connect."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 235
+    var preferredHeight: CGFloat {
+        let n = devices.count
+        if needsBluetoothPrompt || bluetoothDenied || n == 0 { return 100 }
+        if UserDefaults.standard.bool(forKey: prefKey("battery", "listMode")) {
+            return min(32 + 16 + CGFloat(n) * 34, 260)
+        }
+        let rows = CGFloat((n + 2) / 3)
+        return min(32 + 20 + rows * 76 + (rows - 1) * 12, 260)
+    }
+    private var heightWatch: AnyCancellable?
     let permissions: [PermissionKind] = [.bluetooth]
 
     @AppStorage(prefKey("battery", "muteConnect")) fileprivate var muteConnect = false {
@@ -46,6 +55,8 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
 
     func start() {
         tabWatch = NotchTabEmptyWatch.make(moduleID: "battery", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
+        heightWatch = NotchHeightWatch.make(moduleID: "battery", height: { [weak self] in self?.preferredHeight ?? 100 },
+                                            publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -80,6 +91,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
 
     func stop() {
         tabWatch = nil
+        heightWatch = nil
         timer?.invalidate()
         timer = nil
         authorizationProbe?.delegate = nil
@@ -392,13 +404,16 @@ private struct DeviceBatteryNotchView: View {
                 Image(systemName: "airpodspro").font(.system(size: 11)).foregroundStyle(Theme.secondary)
             }, trailing: {
                 NotchIconButton(symbol: listMode ? "square.grid.2x2" : "list.bullet", size: 22,
-                                help: listMode ? "Grid view" : "List view") { listMode.toggle() }
+                                help: listMode ? "Grid view" : "List view") {
+                    listMode.toggle()
+                    NotificationCenter.default.post(name: .notchTabContentChanged, object: "battery")
+                }
                 NotchIconButton(symbol: "arrow.clockwise", size: 22, help: "Refresh") { module.rescan() }
             })
             NotchDashedContainer {
                 if module.needsBluetoothPrompt {
-                    VStack(spacing: 8) {
-                        Image(systemName: "airpodspro").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+                    HStack(spacing: 10) {
+                        Image(systemName: "airpodspro").font(.system(size: 18)).foregroundStyle(Theme.tertiary)
                         Text("Show battery levels of AirPods, mice and keyboards")
                             .font(.system(size: 11)).foregroundStyle(Theme.secondary)
                         NotchPillButton(title: "Allow Bluetooth") { module.requestBluetooth() }
@@ -425,10 +440,10 @@ private struct DeviceBatteryNotchView: View {
     }
 
     private func message(_ symbol: String, _ title: String, _ detail: String) -> some View {
-        VStack(spacing: 4) {
-            Image(systemName: symbol).font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+        HStack(spacing: 10) {
+            Image(systemName: symbol).font(.system(size: 18)).foregroundStyle(Theme.tertiary)
             Text(title).font(.system(size: 12, weight: .semibold))
-            if !detail.isEmpty { Text(detail).font(.system(size: 10)).foregroundStyle(Theme.secondary) }
+            if !detail.isEmpty { Text(detail).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1) }
         }
     }
 

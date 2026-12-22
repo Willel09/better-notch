@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -55,7 +56,23 @@ final class UtilitiesModule: NotchModule, ObservableObject, NotchDropZoneProvide
     let category = ModuleCategory.utilities
     let summary = "Uninstaller, cache cleaner, port manager and quit-all in one place."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 255
+    var preferredHeight: CGFloat {
+        func list(_ n: Int) -> CGFloat { n == 0 ? 18 : CGFloat(n) * 37 }
+        var body: CGFloat
+        if confirmation != nil { body = 96 }
+        else {
+            switch tab {
+            case .apps: body = list(running.count) + 5 + 22
+            case .ports: body = list(ports.count)
+            case .uninstall: body = chosenApp == nil ? 19 + list(applications.count) : 27 + list(leftovers.count) + 27
+            case .cleaner:
+                body = 30 + (cleanerPage == .cache ? list(folders.count) + 27 : 27 + list(downloads.count) + 27)
+            }
+        }
+        if scanning || working || !message.isEmpty { body += 18 }
+        return min(max(24 + 6 + body + 4, 100), 260)
+    }
+    private var heightWatch: AnyCancellable?
     var permissions: [PermissionKind] { [.fullDiskAccess] + (finderTools.enabled ? [.automation] : []) }
     let dropZoneOrder = 50
 
@@ -100,6 +117,8 @@ final class UtilitiesModule: NotchModule, ObservableObject, NotchDropZoneProvide
     fileprivate let reviewReminder = UtilitiesReviewReminder()
 
     func start() {
+        heightWatch = NotchHeightWatch.make(moduleID: id, height: { [weak self] in self?.preferredHeight ?? 150 },
+                                            publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard !active else { return }
         active = true
         finderTools.start()
@@ -109,6 +128,7 @@ final class UtilitiesModule: NotchModule, ObservableObject, NotchDropZoneProvide
     }
 
     func stop() {
+        heightWatch = nil
         active = false
         reviewSession += 1
         scan?.cancel()

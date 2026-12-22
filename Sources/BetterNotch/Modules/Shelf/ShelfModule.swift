@@ -308,7 +308,13 @@ final class ShelfModule: NotchModule, NotchDropZoneProvider, ObservableObject {
     let summary = "Park files in the notch and drag them out later."
     let hasNotchTab = true
     let dropZoneOrder = 0
-    var preferredHeight: CGFloat { ShelfDownloads.isEnabled ? 236 : 196 }
+    var preferredHeight: CGFloat {
+        let n = store.items.count
+        let body: CGFloat = n == 0 ? 84 : 16 + CGFloat(min((n + 7) / 8, 2)) * 76
+        return min(254, 34 + (ShelfDownloads.isEnabled ? 42 : 0) + body)
+    }
+    private var heightWatch: AnyCancellable?
+    private var lastCount = -1
 
     private let store = ShelfStore.shared
 
@@ -317,11 +323,16 @@ final class ShelfModule: NotchModule, NotchDropZoneProvider, ObservableObject {
 
     func start() {
         tabWatch = NotchTabEmptyWatch.make(moduleID: "shelf", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [store.objectWillChange.map { _ in () }.eraseToAnyPublisher(), ShelfDownloads.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher()])
+        heightWatch = store.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            guard let self, self.store.items.count != self.lastCount else { return }
+            self.lastCount = self.store.items.count
+            NotificationCenter.default.post(name: .notchTabContentChanged, object: self.id)
+        }
         store.load()
         ShelfDownloads.shared.start()
     }
 
-    func stop() { tabWatch = nil; ShelfDownloads.shared.stop() }
+    func stop() { tabWatch = nil; heightWatch = nil; ShelfDownloads.shared.stop() }
 
     func notchView() -> AnyView { AnyView(ShelfTabView(store: store)) }
     func dropZoneView() -> AnyView {

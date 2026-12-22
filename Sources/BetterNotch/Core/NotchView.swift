@@ -11,6 +11,7 @@ struct NotchRootView: View {
             island
             if vm.state == .expanded {
                 NotchTabBar(vm: vm)
+                    .zIndex(1)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -10)).combined(with: .scale(scale: 0.97, anchor: .top)))
             }
             Spacer(minLength: 0)
@@ -21,6 +22,8 @@ struct NotchRootView: View {
         .animation(.notchSpring, value: vm.selectedTab)
         .animation(.notchSpring, value: vm.activity?.id)
         .animation(.notchSpring, value: vm.stripHover)
+        // Content-dependent module heights (re-read on .notchTabContentChanged) glide instead of jumping.
+        .animation(.notchSpring, value: vm.state == .expanded ? vm.contentHeight : 0)
         .animation(.notchSpring, value: vm.state == .collapsed && vm.hovering)
         .onChange(of: vm.activity?.hoverTrailing != nil) { _, has in if !has, vm.stripHover { vm.stripHover = false } }
         .onChange(of: vm.activity?.id) { _, _ in if vm.activity?.hoverTrailing == nil, vm.stripHover { vm.stripHover = false } }
@@ -36,8 +39,11 @@ struct NotchRootView: View {
         let shape = NotchShape(topRadius: top, bottomRadius: bottom)
         return ZStack(alignment: .top) {
             NotchPanelBackground(open: isOpen).clipShape(shape)
+            // Pin content to the island's frame before clipping: a module view taller than its slot
+            // must never grow the island or draw over the floating tab bar.
             content
                 .padding(.horizontal, top)
+                .frame(width: s.width + top * 2, height: s.height, alignment: .top)
                 .clipShape(shape)
             if isOpen {
                 shape.stroke(Color.white.opacity(0.07), lineWidth: 0.5).allowsHitTesting(false)

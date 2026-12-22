@@ -9,7 +9,18 @@ final class AIAgentsModule: NotchModule, ObservableObject {
     let category = ModuleCategory.dev
     let summary = "Follow Claude Code, Codex, OpenCode, Copilot CLI and Cursor from local logs."
     let hasNotchTab = true
-    let preferredHeight: CGFloat = 250
+    var preferredHeight: CGFloat {
+        if UserDefaults.standard.bool(forKey: prefKey("aiagents", "showUsage")) {
+            return 24 + 6 + 16 + 6 + CGFloat(AITool.allCases.count) * 24 + (snapshot.codexLimits.isEmpty ? 0 : 22) + 8
+        }
+        let active = snapshot.sessions.filter { $0.working }.count
+        let recent = snapshot.sessions.count - active
+        if active + recent == 0 { return 100 }
+        let labels: CGFloat = (active > 0 ? 18 : 0) + (recent > 0 ? 18 : 0)
+        let rows = snapshot.sessions.reduce(CGFloat(0)) { $0 + ($1.snippet.isEmpty ? 32 : 46) }
+        return min(24 + 6 + labels + rows + 6, 260)
+    }
+    private var heightWatch: AnyCancellable?
 
     @Published private(set) var snapshot = AISnapshot()
     @Published private(set) var loaded = false
@@ -33,6 +44,8 @@ final class AIAgentsModule: NotchModule, ObservableObject {
 
     func start() {
         tabWatch = NotchTabEmptyWatch.make(moduleID: "aiagents", isEmpty: { [weak self] in self?.tabIsEmpty ?? false }, publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
+        heightWatch = NotchHeightWatch.make(moduleID: id, height: { [weak self] in self?.preferredHeight ?? 100 },
+                                            publishers: [objectWillChange.map { _ in () }.eraseToAnyPublisher()])
         guard !running else { return }
         running = true
         tick()
@@ -40,6 +53,7 @@ final class AIAgentsModule: NotchModule, ObservableObject {
 
     func stop() {
         tabWatch = nil
+        heightWatch = nil
         running = false
         generation += 1
         scanProgress?.cancel()
@@ -198,7 +212,7 @@ private struct AIAgentsWidget: View {
 private struct AIAgentsView: View {
     @ObservedObject var module: AIAgentsModule
     @State private var showCodexLimits = false
-    @State private var showUsage = false
+    @AppStorage(prefKey("aiagents", "showUsage")) private var showUsage = false
     @State private var toolFilter: AITool?
 
     var body: some View {
@@ -228,7 +242,10 @@ private struct AIAgentsView: View {
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 NotchIconButton(symbol: showUsage ? "list.bullet" : "chart.bar.fill", size: 22,
-                                help: showUsage ? "Show sessions" : "Show today's usage") { showUsage.toggle() }
+                                help: showUsage ? "Show sessions" : "Show today's usage") {
+                    showUsage.toggle()
+                    NotificationCenter.default.post(name: .notchTabContentChanged, object: "aiagents")
+                }
                 NotchIconButton(symbol: "arrow.clockwise", size: 22, help: "Refresh") { module.tick() }
             }
             if showUsage { usage(snap) } else { sessionList(active: active, recent: recent) }
@@ -240,8 +257,8 @@ private struct AIAgentsView: View {
 
     @ViewBuilder private func sessionList(active: [AIActiveSession], recent: [AIActiveSession]) -> some View {
         if active.isEmpty && recent.isEmpty {
-            VStack(spacing: 6) {
-                Image(systemName: "sparkles").font(.system(size: 20)).foregroundStyle(Theme.tertiary)
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles").font(.system(size: 16)).foregroundStyle(Theme.tertiary)
                 Text(module.loaded ? "No local sessions detected in the last 2 minutes." : "Reading local session logs…")
                     .font(.system(size: 11)).foregroundStyle(Theme.secondary)
             }

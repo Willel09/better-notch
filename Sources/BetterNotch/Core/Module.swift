@@ -50,7 +50,8 @@ protocol NotchModule: AnyObject {
 
     /// true -> shows as a tab in the expanded notch with `notchView()`.
     var hasNotchTab: Bool { get }
-    /// Preferred content height of `notchView()` (tab bar excluded).
+    /// Preferred content height of `notchView()` incl. its header row (tab bar excluded), clamped to 90…300.
+    /// May depend on content: post `.notchTabContentChanged` when it changes and the open panel animates to it.
     var preferredHeight: CGFloat { get }
     /// true -> the tab has nothing to show right now and is hidden from the tab bar, rail, ⌃⇥ and "…"
     /// (Settings → Notch tabs → "Hide tabs with nothing to show"). Post `.notchTabContentChanged`

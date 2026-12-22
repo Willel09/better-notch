@@ -146,19 +146,6 @@ struct TimerTabView: View {
                     NotchIconButton(symbol: "xmark", size: 16, help: "Dismiss") { module.dismissFinishedTask() }
                 }
             }
-            HStack(spacing: 6) {
-                Image(systemName: module.focusTarget == nil ? "scope" : "scope").font(.system(size: 11))
-                    .foregroundStyle(module.focusTarget == nil ? Theme.tertiary : Theme.orange)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(module.focusTarget?.title ?? "No focus target").font(.system(size: 10, weight: .bold)).lineLimit(1)
-                    Text(module.focusTarget?.detail ?? "Select an event or task")
-                        .font(.system(size: 8)).foregroundStyle(Theme.secondary).lineLimit(1)
-                }
-                if module.focusTarget != nil {
-                    Spacer(minLength: 0)
-                    NotchIconButton(symbol: "xmark", size: 16, help: "Clear focus target") { module.setFocusTarget(nil) }
-                }
-            }
         }
     }
 
@@ -211,9 +198,13 @@ struct TimerTabView: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Focus Target").font(.system(size: 12, weight: .bold))
-                    Text("Attach this timer to today’s schedule.").font(.system(size: 9)).foregroundStyle(Theme.secondary)
+                    Text(module.focusTarget.map { "Focused: \($0.title)" } ?? "Attach this timer to today’s schedule.")
+                        .font(.system(size: 9)).foregroundStyle(module.focusTarget == nil ? Theme.secondary : Theme.orange).lineLimit(1)
                 }
                 Spacer()
+                if module.focusTarget != nil {
+                    NotchIconButton(symbol: "xmark", size: 20, help: "Clear focus target") { module.setFocusTarget(nil) }
+                }
                 NotchIconButton(symbol: "arrow.clockwise", size: 20, help: "Refresh targets") { loader.load() }
             }
             ScrollView(showsIndicators: false) {
