@@ -28,9 +28,16 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 # Sign with a stable identity when one exists, so macOS privacy permissions (Accessibility,
 # Screen Recording…) survive rebuilds. Ad-hoc signatures change every build and break them.
 # Override with BN_SIGN_ID; create a local one with Tools/make-signing-cert.sh.
-SIGN_ID=${BN_SIGN_ID:-$(security find-identity -p codesigning 2>/dev/null | awk -F'"' '/Better Notch Local Signing|Apple Development|Developer ID Application/ {print $2; exit}')}
+KC=~/Library/Keychains/betternotch-signing.keychain-db
+PASSFILE=~/.config/betternotch/signing-keychain-pass
+KCARGS=()
+if [[ -z ${BN_SIGN_ID:-} && -f $KC && -f $PASSFILE ]]; then
+  security unlock-keychain -p "$(<$PASSFILE)" "$KC" 2>/dev/null && KCARGS=(--keychain "$KC")
+  SIGN_ID=$(security find-identity -p codesigning "$KC" 2>/dev/null | awk -F'"' '/Better Notch Local Signing/ {print $2; exit}')
+fi
+SIGN_ID=${BN_SIGN_ID:-${SIGN_ID:-}}
 SIGN_ID=${SIGN_ID:--}
-codesign --force --sign "$SIGN_ID" --identifier app.betternotch.BetterNotch --entitlements Resources/BetterNotch.entitlements "$APP" >/dev/null
+codesign --force --sign "$SIGN_ID" "${KCARGS[@]}" --identifier app.betternotch.BetterNotch --entitlements Resources/BetterNotch.entitlements "$APP" >/dev/null
 [[ $SIGN_ID == - ]] && echo "note: ad-hoc signed; permissions reset on every rebuild (run Tools/make-signing-cert.sh)"
 codesign --verify --strict "$APP"
 echo "built: $APP"
