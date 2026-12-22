@@ -259,6 +259,7 @@ struct GeneralSettings: View {
     @State private var confirmReset = false
 
     private var hasPhysicalNotch: Bool { NSScreen.screens.contains { $0.safeAreaInsets.top > 0 } }
+    private var autoWidth: CGFloat { NotchApp.primaryScreen().map(AppSettings.autoPanelWidth(for:)) ?? 700 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -287,12 +288,19 @@ struct GeneralSettings: View {
                         }
                     }
                     .disabled(s.openTrigger != .hover)
-                    LabeledContent("Open width") {
+                    LabeledContent {
                         HStack {
-                            Slider(value: $s.expandedWidth, in: 560...860, step: 10).frame(maxWidth: 220)
-                            Text("\(Int(s.expandedWidth)) pt").monospacedDigit().frame(width: 52, alignment: .trailing)
+                            Toggle("Auto", isOn: $s.autoWidth).toggleStyle(.checkbox)
+                            Slider(value: $s.expandedWidth, in: 600...1000, step: 10).frame(maxWidth: 180).disabled(s.autoWidth)
+                            Text(s.autoWidth ? "\(Int(autoWidth)) pt" : "\(Int(s.expandedWidth)) pt").monospacedDigit().frame(width: 52, alignment: .trailing)
+                                .foregroundStyle(s.autoWidth ? .secondary : .primary)
                         }
+                    } label: {
+                        Text("Open width")
+                        Text("Auto follows the display: about half its width (700–1000 pt).")
                     }
+                    Toggle("Keep the open notch open until I close it", isOn: $s.stayOpen)
+                        .help("Closes with Esc, a click outside or the collapse button. Right-click the tab bar to keep it open just once.")
                     LabeledContent {
                         HStack {
                             Slider(value: $s.simulatedNotchWidth, in: 120...260, step: 2).frame(maxWidth: 220)
@@ -519,23 +527,37 @@ struct TabsSettings: View {
     @ObservedObject var registry = ModuleRegistry.shared
     var body: some View {
         let tabs = registry.tabs
+        let cap = ModuleRegistry.maxBarTabs
         VStack(alignment: .leading, spacing: 16) {
-            SettingsHeader(title: "Notch tabs", subtitle: "Drag to reorder the icons in the floating tab bar under the open notch (the side rail follows the same order). Icons that don't fit go into the “…” menu.", symbol: "rectangle.3.group")
+            SettingsHeader(title: "Notch tabs",
+                           subtitle: "The first \(cap) tabs show in the floating bar under the open notch; the rest are in its “…” menu. Drag to reorder. Right-click the bar to keep the notch open or open a tab in a window.",
+                           symbol: "rectangle.3.group")
             if tabs.isEmpty {
                 SettingsEmptyState(symbol: "rectangle.3.group", title: "No tabs yet", detail: "Install features with a notch tab in Features.")
             } else {
                 List {
                     ForEach(Array(tabs.enumerated()), id: \.element.id) { i, m in
+                        let inBar = i < cap
                         HStack {
                             Text("\(i + 1)").monospacedDigit().foregroundStyle(.tertiary).frame(width: 22, alignment: .trailing)
-                            Label(m.title, systemImage: m.symbol)
+                            Label(m.title, systemImage: m.symbol).foregroundStyle(inBar ? .primary : .secondary)
                             Spacer()
+                            Text(inBar ? "In bar" : "In “…”").font(.caption).foregroundStyle(inBar ? Theme.accent : .secondary)
+                            if inBar {
+                                Button("Move to “…”") { registry.moveVisibleTab(m.id, to: tabs.count - 1) }
+                                    .controlSize(.small).disabled(tabs.count <= cap)
+                            } else {
+                                Button("Pin to Bar") { registry.moveVisibleTab(m.id, to: cap - 1) }.controlSize(.small)
+                            }
                             Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary).accessibilityHidden(true)
+                        }
+                        .overlay(alignment: .bottom) {
+                            if i == cap - 1 && tabs.count > cap { Divider().offset(y: 5) }
                         }
                     }
                     .onMove { from, to in registry.moveVisibleTabs(from: from, to: to) }
                 }
-                .frame(minHeight: min(CGFloat(tabs.count) * 28 + 20, 520))
+                .frame(minHeight: min(CGFloat(tabs.count) * 30 + 20, 560))
                 HStack {
                     Spacer()
                     Button("Reset Order") { registry.resetTabOrder() }

@@ -13,8 +13,8 @@ enum Theme {
     static let card = Color.white.opacity(0.07)
     static let cardHover = Color.white.opacity(0.12)
     static let stroke = Color.white.opacity(0.08)
-    static let secondary = Color.white.opacity(0.55)
-    static let tertiary = Color.white.opacity(0.35)
+    static let secondary = Color.white.opacity(0.62)
+    static let tertiary = Color.white.opacity(0.50)
     static let radius: CGFloat = 14
 
     // Semantic palette (dark notch). Use these instead of ad-hoc colors.

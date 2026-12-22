@@ -79,6 +79,14 @@ enum WeatherAPI {
         return try await Task.detached(priority: .userInitiated) {
             let (data, response) = try await URLSession.shared.data(from: url)
             try WeatherAPI.checkStatus(response)
+            let snapshot = try WeatherAPI.decode(data, placeName: placeName, fetchedAt: Date())
+            WeatherCache.save(data, place: placeName, latitude: latitude, longitude: longitude)
+            return snapshot
+        }.value
+    }
+
+    /// Parses an Open-Meteo forecast body (fresh or cached).
+    nonisolated static func decode(_ data: Data, placeName: String, fetchedAt: Date) throws -> WeatherSnapshot {
             let decoder = JSONDecoder()
             // Not .convertFromSnakeCase: it turns "temperature_2m" into "temperature2M".
             decoder.keyDecodingStrategy = .custom { path in
@@ -90,8 +98,7 @@ enum WeatherAPI {
                 return WeatherCodingKey(stringValue: camel)
             }
             let forecast = try decoder.decode(ForecastResponse.self, from: data)
-            return WeatherSnapshot(forecast: forecast, placeName: placeName)
-        }.value
+            return WeatherSnapshot(forecast: forecast, placeName: placeName, fetchedAt: fetchedAt)
     }
 
     fileprivate static func checkStatus(_ response: URLResponse) throws {
@@ -189,12 +196,15 @@ struct WeatherSnapshot: Sendable {
     }
 
     let place: String
+    /// When the forecast was downloaded (older than now when shown from the launch cache).
+    let fetchedAt: Date
     let timeZone: TimeZone
     let now: Now
     let hours: [Hour]
     let days: [Day]
 
-    fileprivate init(forecast f: WeatherAPI.ForecastResponse, placeName: String) {
+    fileprivate init(forecast f: WeatherAPI.ForecastResponse, placeName: String, fetchedAt: Date) {
+        self.fetchedAt = fetchedAt
         let tz = TimeZone(identifier: f.timezone) ?? .current
         let stamp = Self.formatter("yyyy-MM-dd'T'HH:mm", tz, posix: true)
         let dayStamp = Self.formatter("yyyy-MM-dd", tz, posix: true)
@@ -341,5 +351,36 @@ enum WeatherCondition: Sendable {
         }()
         let c = isDay ? values.0 : values.1
         return (Color(red: c[0], green: c[1], blue: c[2]), Color(red: c[3], green: c[4], blue: c[5]))
+    }
+}
+
+/// Last successful forecast on disk so the notch shows weather instantly at launch.
+enum WeatherCache {
+    private struct Meta: Codable { let place: String; let latitude: Double; let longitude: Double; let fetchedAt: Date }
+
+    private static var directory: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "BetterNotch", isDirectory: true)
+    }
+    private static var dataURL: URL? { directory?.appendingPathComponent("weather-forecast.json") }
+    private static var metaURL: URL? { directory?.appendingPathComponent("weather-meta.json") }
+
+    /// Call off the main thread.
+    static func save(_ data: Data, place: String, latitude: Double, longitude: Double) {
+        guard let dir = directory, let dataURL, let metaURL else { return }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let meta = Meta(place: place, latitude: latitude, longitude: longitude, fetchedAt: Date())
+        try? data.write(to: dataURL, options: .atomic)
+        if let m = try? JSONEncoder().encode(meta) { try? m.write(to: metaURL, options: .atomic) }
+    }
+
+    /// Cached snapshot if it is under 12 hours old and (unless `anyPlace`) for the same coordinates. Call off the main thread.
+    static func load(latitude: Double, longitude: Double, anyPlace: Bool) -> WeatherSnapshot? {
+        guard let dataURL, let metaURL,
+              let m = try? Data(contentsOf: metaURL), let meta = try? JSONDecoder().decode(Meta.self, from: m),
+              Date().timeIntervalSince(meta.fetchedAt) < 12 * 3600,
+              anyPlace || (abs(meta.latitude - latitude) < 0.05 && abs(meta.longitude - longitude) < 0.05),
+              let data = try? Data(contentsOf: dataURL) else { return nil }
+        return try? WeatherAPI.decode(data, placeName: meta.place, fetchedAt: meta.fetchedAt)
     }
 }

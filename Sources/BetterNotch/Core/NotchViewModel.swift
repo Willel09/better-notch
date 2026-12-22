@@ -86,7 +86,7 @@ final class NotchViewModel: ObservableObject {
     static let contentBottom: CGFloat = 12
     static let maxContentHeight: CGFloat = 300
     static let tabBarGap: CGFloat = 10
-    static let tabBarHeight: CGFloat = 34
+    static let tabBarHeight: CGFloat = 30
 
     /// Pointer is on the right side of a collapsed strip that has `hoverTrailing` controls.
     @Published var stripHover = false
@@ -121,7 +121,7 @@ final class NotchViewModel: ObservableObject {
 
     var expandedSize: CGSize {
         let h = contentTop + contentHeight + Self.contentBottom
-        return clamp(CGSize(width: max(CGFloat(AppSettings.shared.expandedWidth), notchSize.width + 300), height: h))
+        return clamp(CGSize(width: max(AppSettings.shared.panelWidth(for: screen), notchSize.width + 300), height: h))
     }
 
     /// The exact frame a module's `notchView()` gets inside the open panel.
@@ -131,7 +131,7 @@ final class NotchViewModel: ObservableObject {
                       height: max(0, s.height - contentTop - Self.contentBottom))
     }
 
-    var dropSize: CGSize { clamp(CGSize(width: max(CGFloat(AppSettings.shared.expandedWidth), 560), height: notchSize.height + 150)) }
+    var dropSize: CGSize { clamp(CGSize(width: max(AppSettings.shared.panelWidth(for: screen), 560), height: notchSize.height + 150)) }
 
     var size: CGSize {
         switch state {

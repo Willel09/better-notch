@@ -100,9 +100,9 @@ private struct LiveActivitiesNotchView: View {
                 if let s = a.subtitle { Text(s).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.blue).lineLimit(1) }
                 // Live preview of what the collapsed strip shows.
                 HStack(spacing: 0) {
-                    a.leading.frame(width: 70, alignment: .leading)
+                    a.leading.lineLimit(1).frame(width: 70, alignment: .leading).clipped()
                     Spacer(minLength: 16)
-                    a.trailing.frame(width: 70, alignment: .trailing)
+                    a.trailing.lineLimit(1).frame(width: 70, alignment: .trailing).clipped()
                 }
                 .padding(.horizontal, 8)
                 .frame(height: 26)

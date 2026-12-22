@@ -70,20 +70,36 @@ struct NotchRootView: View {
     }
 }
 
-/// Pure black where it meets the bezel, easing into a slightly translucent, blurred dark bottom.
+/// Pure black where it meets the bezel; the bottom ~35% eases to 78% black over a behind-window
+/// blur so the wallpaper tint shows through.
 struct NotchPanelBackground: View {
     let open: Bool
     var body: some View {
         ZStack {
-            Rectangle().fill(.ultraThinMaterial).opacity(open ? 1 : 0)
+            if open { NotchBlurView().transition(.opacity) }
             LinearGradient(stops: [
                 .init(color: .black, location: 0),
-                .init(color: .black, location: 0.42),
-                .init(color: .black.opacity(open ? 0.82 : 1), location: 1),
+                .init(color: .black, location: 0.65),
+                .init(color: .black.opacity(open ? 0.78 : 1), location: 1),
             ], startPoint: .top, endPoint: .bottom)
         }
         .allowsHitTesting(false)
     }
+}
+
+/// Dark behind-window blur (shows the desktop/wallpaper under the notch, blurred).
+struct NotchBlurView: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .hudWindow
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = material
+        v.blendingMode = .behindWindow
+        v.state = .active
+        v.isEmphasized = false
+        v.appearance = NSAppearance(named: .darkAqua)
+        return v
+    }
+    func updateNSView(_ v: NSVisualEffectView, context: Context) { v.material = material }
 }
 
 // MARK: - Collapsed
@@ -94,17 +110,24 @@ struct CollapsedView: View {
         if let a = vm.activity {
             let side = max(0, (vm.size.width - vm.notchSize.width) / 2)
             let controls = vm.stripHover ? a.hoverTrailing : nil
+            // Sides are hard-capped (78pt, 100pt with inline controls), single line, truncated and clipped,
+            // so an activity can never spill long text across the menu bar.
+            let cap = min(max(0, side - 8), controls != nil ? NotchViewModel.hoverSideWidth : NotchViewModel.sideWidth)
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     a.leading
-                        .frame(width: max(0, side - 8), alignment: .leading)
-                        .padding(.leading, 8)
+                        .lineLimit(1).truncationMode(.tail)
+                        .frame(width: cap, alignment: .leading)
+                        .clipped()
+                        .padding(.leading, max(0, side - cap))
                     Spacer(minLength: vm.notchSize.width)
                     Group {
                         if let controls { controls.transition(.opacity) } else { a.trailing.transition(.opacity) }
                     }
-                    .frame(width: max(0, side - 8), alignment: .trailing)
-                    .padding(.trailing, 8)
+                    .lineLimit(1).truncationMode(.tail)
+                    .frame(width: cap, alignment: .trailing)
+                    .clipped()
+                    .padding(.trailing, max(0, side - cap))
                 }
                 .frame(height: vm.notchSize.height)
                 if let b = a.below { b.frame(height: NotchViewModel.belowHeight).padding(.horizontal, 10) }
@@ -231,20 +254,17 @@ struct NotchTabBar: View {
     @ObservedObject var settings = AppSettings.shared
 
     var body: some View {
-        let compact = settings.compactTabs
-        let button: CGFloat = compact ? 24 : 28
-        let pitch = button + 2
+        let button: CGFloat = settings.compactTabs ? 22 : 24
         let tabs = vm.tabs
         let currentID = vm.currentModule?.id
-        let maxWidth = vm.expandedSize.width - 40
-        let controlsWidth = 3 * pitch + 11 // divider + pin + window + settings
-        let capacityAll = Int(((maxWidth - 12 - controlsWidth + 2) / pitch).rounded(.down))
-        let capacity = tabs.count <= capacityAll ? tabs.count : max(1, capacityAll - 1)
+        // At most 12 tabs (fewer if the panel is very narrow); the rest live in "…".
+        let room = Int(((vm.expandedSize.width - 60 - 2 * button) / (button + 4)).rounded(.down))
+        let capacity = max(1, min(ModuleRegistry.maxBarTabs, room))
         let visible = Self.visibleTabs(tabs, capacity: capacity, currentID: currentID)
         let visibleIDs = Set(visible.map(\.id))
         let overflow = tabs.filter { !visibleIDs.contains($0.id) }
 
-        HStack(spacing: 2) {
+        HStack(spacing: 4) {
             ForEach(visible, id: \.id) { m in
                 NotchTabBarButton(symbol: m.symbol, title: m.title, selected: m.id == currentID, size: button) { vm.select(m.id) }
             }
@@ -253,6 +273,8 @@ struct NotchTabBar: View {
                     ForEach(overflow, id: \.id) { m in
                         Button { vm.select(m.id) } label: { Label(m.title, systemImage: m.symbol) }
                     }
+                    Divider()
+                    Button("Choose Tabs in the Bar…") { SettingsWindow.show(page: "tabs") }
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 12, weight: .semibold))
@@ -261,30 +283,26 @@ struct NotchTabBar: View {
                         .contentShape(Circle())
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .help("More tabs")
                 .accessibilityLabel("More tabs, \(overflow.count) more")
             }
-            Rectangle().fill(Color.white.opacity(0.12)).frame(width: 1, height: 16).padding(.horizontal, 4)
-            if let m = vm.currentModule {
-                let windowOpen = ModuleWindow.isOpen(m.id)
-                NotchTabBarButton(symbol: "macwindow", title: windowOpen ? "Close window" : "Open in window",
-                                  selected: windowOpen, size: button) { ModuleWindow.toggle(m) }
-            }
-            NotchTabBarButton(symbol: vm.pinned ? "pin.fill" : "pin", title: vm.pinned ? "Unpin" : "Keep open",
-                              selected: vm.pinned, size: button) { vm.pinned.toggle() }
             NotchTabBarButton(symbol: "gearshape.fill", title: "Settings", selected: false, size: button) {
                 SettingsWindow.show(module: vm.currentModule?.id)
             }
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 8)
         .frame(height: NotchViewModel.tabBarHeight)
         .background(
             ZStack {
-                Capsule().fill(.ultraThinMaterial)
-                Capsule().fill(Color.black.opacity(0.8))
+                NotchBlurView()
+                Color.black.opacity(0.72)
             }
+            .clipShape(Capsule())
         )
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.09), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.4), radius: 12, y: 5)
+        .contentShape(Capsule())
+        .contextMenu { contextMenu }
         .fixedSize()
         .background(GeometryReader { g in
             Color.clear
@@ -293,6 +311,17 @@ struct NotchTabBar: View {
         })
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Notch tabs")
+    }
+
+    /// Right-click on the bar: keep open, open the current tab in a window, tab choice, settings.
+    @ViewBuilder private var contextMenu: some View {
+        Button(vm.pinned ? "Stop Keeping Open" : "Keep Open") { vm.pinned.toggle() }
+        if let m = vm.currentModule {
+            Button(ModuleWindow.isOpen(m.id) ? "Close \(m.title) Window" : "Open \(m.title) in a Window") { ModuleWindow.toggle(m) }
+        }
+        Divider()
+        Button("Choose Tabs in the Bar…") { SettingsWindow.show(page: "tabs") }
+        Button("Settings…") { SettingsWindow.show(module: vm.currentModule?.id) }
     }
 
     /// First `capacity` tabs in order; if the selected tab would be hidden it takes the last slot.
@@ -319,7 +348,7 @@ private struct NotchTabBarButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: size < 28 ? 11 : 12, weight: .semibold))
+                .font(.system(size: size < 24 ? 11 : 12.5, weight: .medium))
                 .foregroundStyle(selected ? Color.white : (hover ? Color.white.opacity(0.9) : Theme.secondary))
                 .frame(width: size, height: size)
                 .background(Circle().fill(selected ? Color.white.opacity(0.16) : (hover ? Color.white.opacity(0.07) : .clear)))

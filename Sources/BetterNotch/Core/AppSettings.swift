@@ -23,17 +23,21 @@ final class AppSettings: ObservableObject {
     @AppStorage("core.displayMode") var displayMode: NotchDisplayMode = .builtIn { willSet { objectWillChange.send() } didSet { layoutChanged() } }
     @AppStorage("core.openTrigger") var openTrigger: OpenTrigger = .hover { willSet { objectWillChange.send() } }
     @AppStorage("core.hoverDelay") var hoverDelay: Double = 0.15 { willSet { objectWillChange.send() } }
-    @AppStorage("core.expandedWidth") var expandedWidth: Double = 680 { willSet { objectWillChange.send() } }
+    @AppStorage("core.expandedWidth") var expandedWidth: Double = 820 { willSet { objectWillChange.send() } }
+    /// Panel width follows the display (≈54% of its width, 700…1000pt). Off = `expandedWidth`.
+    @AppStorage("core.expandedWidthAuto") var autoWidth: Bool = true { willSet { objectWillChange.send() } }
     @AppStorage("core.accentHex") var accentHex: String = AppSettings.defaultAccentHex { willSet { objectWillChange.send() } }
     @AppStorage("core.haptics") var haptics: Bool = true { willSet { objectWillChange.send() } }
     @AppStorage("core.showLiveActivities") var showLiveActivities: Bool = true { willSet { objectWillChange.send() } }
     @AppStorage("core.hideInFullscreen") var hideInFullscreen: Bool = true { willSet { objectWillChange.send() } didSet { FullscreenWatcher.shared.refresh() } }
     @AppStorage("core.lastTab") var lastTab: String = "dashboard"
     @AppStorage("core.simulatedNotchWidth") var simulatedNotchWidth: Double = 190 { willSet { objectWillChange.send() } didSet { layoutChanged() } }
+    /// Open notch stays open when the pointer leaves (closes with Esc, a click outside or the collapse button).
+    @AppStorage("core.stayOpen") var stayOpen: Bool = false { willSet { objectWillChange.send() } }
     @AppStorage("core.compactTabs") var compactTabs: Bool = false { willSet { objectWillChange.send() } }
 
     static let defaultAccentHex = "#0A84FF"
-    static let defaultExpandedWidth: Double = 680
+    static let defaultExpandedWidth: Double = 820
 
     private init() {
         // The old default accent (mint) was replaced by system blue; move users who never picked a color.
@@ -42,6 +46,24 @@ final class AppSettings: ObservableObject {
             if d.string(forKey: "core.accentHex")?.uppercased() == "#5BE3B0" { d.removeObject(forKey: "core.accentHex") }
             d.set(true, forKey: "core.accentMigrated.v2")
         }
+        // Auto panel width: users on an old default width (620/680) move to Auto; custom widths stay manual.
+        if !d.bool(forKey: "core.widthMigrated.v3") {
+            if d.object(forKey: "core.expandedWidthAuto") == nil, let w = d.object(forKey: "core.expandedWidth") as? Double {
+                let oldDefault = abs(w - 620) < 0.5 || abs(w - 680) < 0.5
+                d.set(oldDefault, forKey: "core.expandedWidthAuto")
+                if oldDefault { d.removeObject(forKey: "core.expandedWidth") }
+            }
+            d.set(true, forKey: "core.widthMigrated.v3")
+        }
+    }
+
+    /// Auto width for a display: round(visible width × 0.54) clamped to 700…1000.
+    static func autoPanelWidth(for screen: NSScreen) -> CGFloat {
+        min(max((screen.visibleFrame.width * 0.54).rounded(), 700), 1000)
+    }
+
+    func panelWidth(for screen: NSScreen) -> CGFloat {
+        autoWidth ? Self.autoPanelWidth(for: screen) : CGFloat(expandedWidth)
     }
 
     var accentNSColor: NSColor { NSColor(hex: accentHex) ?? .systemBlue }
@@ -76,6 +98,7 @@ final class AppSettings: ObservableObject {
         openTrigger = .hover
         hoverDelay = 0.15
         expandedWidth = Self.defaultExpandedWidth
+        autoWidth = true
         accentHex = Self.defaultAccentHex
         haptics = true
         showLiveActivities = true

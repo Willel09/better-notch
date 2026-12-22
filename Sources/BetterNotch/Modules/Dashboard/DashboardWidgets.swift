@@ -24,6 +24,8 @@ final class DashAgenda: ObservableObject {
     /// nil = no calendar access (the card then hides the count).
     @Published private(set) var todayCount: Int?
     @Published private(set) var remaining: Int = 0
+    /// Today's events that have not ended yet, soonest first.
+    @Published private(set) var upcoming: [DashEvent] = []
     private var running = false
     private var pending = false
     private var lastRefresh: Date?
@@ -62,15 +64,99 @@ final class DashAgenda: ObservableObject {
                     }
             }
             let total = events.count
-            let left = events.filter { $0.endDate > now }.count
+            let open = events.filter { $0.endDate > now }.sorted { $0.startDate < $1.startDate }
+            let left = open.count
+            let list = open.prefix(6).map { e -> DashEvent in
+                let c = NSColor(cgColor: e.calendar.cgColor)?.usingColorSpace(.sRGB)
+                return DashEvent(id: (e.calendarItemIdentifier) + "\(e.startDate.timeIntervalSince1970)", title: e.title ?? "Event",
+                                 start: e.startDate, end: e.endDate, allDay: e.isAllDay, location: e.location,
+                                 rgb: [Double(c?.redComponent ?? 0.04), Double(c?.greenComponent ?? 0.52), Double(c?.blueComponent ?? 1)])
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self.todayCount = total
                     self.remaining = left
+                    self.upcoming = Array(list)
                     self.running = false
                     if self.pending { self.pending = false; self.refresh(force: true) }
                 }
             }
+        }
+    }
+}
+
+struct DashEvent: Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let start: Date
+    let end: Date
+    let allDay: Bool
+    let location: String?
+    let rgb: [Double]
+    var color: Color { Color(red: rgb[0], green: rgb[1], blue: rgb[2]) }
+}
+
+// MARK: - Today's events card
+
+/// Built-in agenda: the next events today with time range and calendar colour.
+struct DashEventsCard: View {
+    @ObservedObject private var agenda = DashAgenda.shared
+    @ObservedObject private var registry = ModuleRegistry.shared
+
+    var body: some View {
+        Group {
+            if agenda.todayCount == nil {
+                DashEmptyLine(symbol: "lock", text: "Calendar access needed") { Permissions.request(.calendars) }
+            } else if agenda.upcoming.isEmpty {
+                DashEmptyLine(symbol: "calendar", text: (agenda.todayCount ?? 0) > 0 ? "Nothing else today" : "No events today")
+            } else {
+                GeometryReader { g in
+                    let fit = max(1, Int((g.size.height + 8) / 38))
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(agenda.upcoming.prefix(fit)) { e in row(e) }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                }
+            }
+        }
+        .onAppear { agenda.refresh() }
+    }
+
+    private func row(_ e: DashEvent) -> some View {
+        Button { if registry.isEnabled("calendar") { Notch.open(tab: "calendar") } } label: {
+            HStack(spacing: 9) {
+                Image(systemName: "calendar").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary).frame(width: 14)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(e.title).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.tail)
+                    Text(e.allDay ? "All day" : "\(e.start.bnFormatted(.dateTime.hour().minute())) - \(e.end.bnFormatted(.dateTime.hour().minute()))")
+                        .font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary).monospacedDigit().lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Circle().fill(e.color).frame(width: 7, height: 7)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help([e.title, e.location].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+    }
+}
+
+/// Compact centred one-line empty state.
+struct DashEmptyLine: View {
+    let symbol: String
+    let text: String
+    var action: (() -> Void)? = nil
+    var body: some View {
+        let label = HStack(spacing: 6) {
+            Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
+            Text(text).font(.system(size: 11, weight: .medium)).lineLimit(1)
+        }
+        .foregroundStyle(Theme.secondary)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        if let action {
+            Button(action: action) { label.contentShape(Rectangle()) }.buttonStyle(.plain)
+        } else {
+            label
         }
     }
 }
@@ -111,18 +197,18 @@ struct DashDateCard: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 6) {
                 VStack(alignment: .leading, spacing: -1) {
-                    Text(now, format: .dateTime.weekday(.wide))
-                        .font(.system(size: 9, weight: .bold)).tracking(0.4).textCase(.uppercase)
+                    Text(now.bnFormatted(.dateTime.weekday(.wide)).uppercased())
+                        .font(.system(size: 9, weight: .bold)).tracking(0.4)
                         .foregroundStyle(Theme.blue).lineLimit(1)
-                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        Text(now, format: .dateTime.day()).font(.system(size: 22, weight: .bold)).monospacedDigit()
-                        Text(now, format: .dateTime.month(.abbreviated)).font(.system(size: 12, weight: .bold))
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        Text(now.bnFormatted(.dateTime.day())).font(.system(size: 22, weight: .bold)).monospacedDigit()
+                        Text(now.bnFormatted(.dateTime.month(.abbreviated))).font(.system(size: 12, weight: .bold))
                     }
                     .lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 VStack(alignment: .trailing, spacing: 0) {
-                    Text(now, format: .dateTime.hour().minute())
+                    Text(now.bnFormatted(.dateTime.hour().minute()))
                         .font(.system(size: 17, weight: .bold)).monospacedDigit().lineLimit(1)
                     Text(city).font(.system(size: 9, weight: .medium)).foregroundStyle(Theme.secondary)
                         .lineLimit(1).truncationMode(.tail).help(city)

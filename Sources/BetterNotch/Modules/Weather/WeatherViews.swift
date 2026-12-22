@@ -89,6 +89,9 @@ struct WeatherTabView: View {
     private var header: some View {
         let s = module.snapshot
         return NotchHeader("Weather", subtitle: s?.place) {
+            if let stale = module.staleText {
+                Text(stale).font(.system(size: 9, weight: .medium)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+            }
             if module.refreshFailed {
                 Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9)).foregroundStyle(Theme.orange)
                     .help("Couldn't refresh. Showing the last forecast.")
@@ -336,9 +339,9 @@ struct WeatherWidgetView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 0) {
                 Text(WeatherFormat.tempUnit(s.now.temperature, fahrenheit: fahrenheit))
-                    .font(.system(size: 20, weight: .bold)).monospacedDigit().lineLimit(1)
-                Text(s.place).font(.system(size: 11, weight: .semibold)).lineLimit(1).truncationMode(.tail)
-                Text(WeatherCondition.text(for: s.now.code)).font(.system(size: 9)).foregroundStyle(Theme.secondary).lineLimit(1)
+                    .font(.system(size: 21, weight: .bold)).monospacedDigit().lineLimit(1)
+                Text(s.place).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.tail)
+                Text(module.staleText ?? WeatherCondition.text(for: s.now.code)).font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary).lineLimit(1)
             }
         }
     }
@@ -353,14 +356,14 @@ struct WeatherWidgetView: View {
 
     private func row(_ symbol: String, _ value: String, _ tint: Color) -> some View {
         HStack(spacing: 4) {
-            Image(systemName: symbol).font(.system(size: 9, weight: .bold)).foregroundStyle(tint).frame(width: 11)
-            Text(value).font(.system(size: 10, weight: .bold)).monospacedDigit().lineLimit(1).fixedSize()
+            Image(systemName: symbol).font(.system(size: 10, weight: .bold)).foregroundStyle(tint).frame(width: 12)
+            Text(value).font(.system(size: 11, weight: .bold)).monospacedDigit().lineLimit(1).fixedSize()
         }
     }
 
     private func wide(_ s: WeatherSnapshot, _ cond: WeatherCondition) -> some View {
         HStack(spacing: 12) {
-            main(s, cond, icon: 32).fixedSize()
+            main(s, cond, icon: 34).fixedSize()
             stats(s).fixedSize()
         }
     }

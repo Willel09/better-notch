@@ -333,37 +333,67 @@ struct TimerLiveClock: View {
 
 struct TimerWidgetView: View {
     @ObservedObject var module: TimerModule
+    @Environment(\.dashboardTitlesWidget) private var titled
+
+    private func stepPreset(_ delta: Int) {
+        let all = TimerPreset.allCases
+        guard let index = all.firstIndex(of: module.selectedPreset) else { return }
+        module.selectPreset(all[(index + delta + all.count) % all.count])
+    }
+
+    private func chevrons() -> some View {
+        HStack(spacing: 8) {
+            Button { stepPreset(-1) } label: { Image(systemName: "chevron.left") }
+                .accessibilityLabel("Previous preset")
+            Button { stepPreset(1) } label: { Image(systemName: "chevron.right") }
+                .accessibilityLabel("Next preset")
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 9, weight: .bold))
+        .foregroundStyle(Theme.secondary)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Image(systemName: "timer")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
-                Text(module.mode == .pomodoro ? module.phase.label : "Countdown")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.secondary)
-                    .lineLimit(1)
-                    .help(module.phase.label)
-                Spacer(minLength: 0)
-                NotchIconButton(symbol: module.isRunning ? "pause.fill" : "play.fill", size: 24,
-                                help: module.controlTitle) {
-                    module.toggle()
+        VStack(alignment: .leading, spacing: 3) {
+            if !titled {
+                HStack(spacing: 6) {
+                    Image(systemName: "timer").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.orange)
+                    Text("Pomodoro").font(.system(size: 11, weight: .bold)).lineLimit(1)
+                    Spacer(minLength: 0)
+                    chevrons()
                 }
-                .accessibilityLabel("\(module.controlTitle) timer")
+                .frame(height: 14)
             }
-            Spacer(minLength: 0)
-            TimelineView(.animation(minimumInterval: 1, paused: !module.isRunning)) { _ in
-                VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                TimelineView(.animation(minimumInterval: 1, paused: !module.isRunning)) { _ in
                     Text(TimerFormat.clock(module.secondsLeft))
-                        .font(.system(size: 30, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .minimumScaleFactor(0.7).lineLimit(1)
-                        .foregroundStyle(module.isRunning ? Color.white : Color.white.opacity(0.7))
-                    NotchBar(value: module.progress, height: 3).accessibilityHidden(true)
+                        .font(.system(size: 18, weight: .bold)).monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.7)
                 }
+                Text(module.selectedPreset.title.uppercased())
+                    .font(.system(size: 8, weight: .bold)).tracking(0.8).foregroundStyle(Theme.orange).lineLimit(1)
+                Spacer(minLength: 0)
+                if titled { chevrons() }
             }
+            Text(module.isRunning ? "Running" : "Paused")
+                .font(.system(size: 10)).foregroundStyle(Theme.secondary)
+            HStack(spacing: 10) {
+                NotchIconButton(symbol: "arrow.counterclockwise", size: 20, help: "Reset") { module.reset() }
+                Button { module.toggle() } label: {
+                    Image(systemName: module.isRunning ? "pause.fill" : "play.fill")
+                        .font(.system(size: 10, weight: .bold)).foregroundStyle(.black)
+                        .frame(width: 26, height: 26)
+                        .background(Circle().fill(Theme.orange))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(module.controlTitle) timer")
+                NotchIconButton(symbol: "forward.fill", size: 20, help: "Skip this phase") { module.skip() }
+                    .disabled(module.mode != .pomodoro || !module.isActive)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 }
 

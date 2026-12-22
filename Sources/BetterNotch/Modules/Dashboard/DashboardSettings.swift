@@ -139,6 +139,7 @@ struct DashboardSettings: View {
                 Text("Shortcuts").tag("actions")
                 Text("Date & clock").tag("clock")
                 Text("Day progress").tag("progress")
+                Text("Today's events").tag("events")
                 Text("Calculator").tag("calculator")
                 Text("Quote").tag("quote")
             }

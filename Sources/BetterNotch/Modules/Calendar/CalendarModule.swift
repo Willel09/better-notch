@@ -149,6 +149,17 @@ final class CalendarModule: NotchModule, ObservableObject {
         byDay[Calendar.autoupdatingCurrent.startOfDay(for: date)] ?? []
     }
 
+    /// Timed or all-day events still ahead today (fetched week plus the upcoming list).
+    fileprivate var todayNext: [CalendarEntry] {
+        let cal = Calendar.autoupdatingCurrent
+        var all = entries(on: now)
+        for entry in upcoming where cal.isDate(entry.start, inSameDayAs: now) && !all.contains(where: { $0.id == entry.id }) {
+            all.append(entry)
+        }
+        return all.filter { !$0.isReminder && ($0.allDay || $0.end > now) }
+            .sorted { ($0.allDay ? 0 : 1, $0.start) < ($1.allDay ? 0 : 1, $1.start) }
+    }
+
     /// One pass per fetch: every entry is filed under each day it touches, already sorted.
     private func rebuildDays() {
         let cal = Calendar.autoupdatingCurrent
@@ -689,22 +700,32 @@ private struct CalendarNotchView: View {
 
 private struct CalendarWidget: View {
     @ObservedObject var module: CalendarModule
+    @Environment(\.dashboardTitlesWidget) private var titled
 
     var body: some View {
+        let events = Array(module.todayNext.prefix(2))
         VStack(alignment: .leading, spacing: 6) {
-            NotchLabel(text: "Next event")
-            if let event = module.nextEvent {
-                Text(event.title).fontWeight(.semibold).lineLimit(2).help(event.title)
-                Text(event.allDay
-                     ? event.start.bnFormatted(.dateTime.month(.abbreviated).day()) + " · All day"
-                     : event.start.bnFormatted(.dateTime.month(.abbreviated).day().hour().minute()))
-                    .foregroundStyle(Theme.secondary)
+            if !titled { NotchLabel(text: "Calendar") }
+            if events.isEmpty {
+                Text(module.hasAccess ? (module.loaded ? "No events today" : "Loading…") : "Calendar access needed")
+                    .font(.system(size: 11)).foregroundStyle(Theme.secondary)
             } else {
-                Text(module.hasAccess ? (module.loaded ? "No upcoming events" : "Loading…") : "Calendar access needed")
-                    .foregroundStyle(Theme.secondary)
+                ForEach(events) { event in
+                    HStack(spacing: 8) {
+                        Image(systemName: "calendar").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(event.title).font(.system(size: 12, weight: .bold)).lineLimit(1).help(event.title)
+                            Text(event.allDay ? "All day"
+                                 : "\(event.start.bnFormatted(date: .omitted, time: .shortened)) – \(event.end.bnFormatted(date: .omitted, time: .shortened))")
+                                .font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Circle().fill(Color(cgColor: event.color)).frame(width: 7, height: 7)
+                    }
+                }
             }
         }
-        .font(.system(size: 12))
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 }
 

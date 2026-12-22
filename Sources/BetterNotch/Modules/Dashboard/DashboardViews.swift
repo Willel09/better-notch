@@ -55,7 +55,7 @@ private struct DashGrid: View {
         GeometryReader { g in
             let rows = module.resolvedRows()
             let flat = module.flat
-            let gapW: CGFloat = flat ? 13 : 8
+            let gapW: CGFloat = flat ? 1 : 8
             let gapH: CGFloat = flat ? 9 : 8
             let rowH = max(0, (g.size.height - gapH * CGFloat(max(0, rows.count - 1))) / CGFloat(max(1, rows.count)))
             let unit = max(0, (g.size.width - gapW * CGFloat(DashboardModule.slotCount - 1)) / CGFloat(DashboardModule.slotCount))
@@ -63,14 +63,14 @@ private struct DashGrid: View {
                 ForEach(Array(rows.enumerated()), id: \.offset) { r, row in
                     if r > 0 {
                         ZStack {
-                            if flat { Rectangle().fill(Theme.divider).frame(height: 1).padding(.horizontal, 6) }
+                            if flat { Rectangle().fill(Theme.divider).frame(height: 1).padding(.horizontal, 12) }
                         }
                         .frame(height: gapH)
                     }
                     HStack(spacing: 0) {
                         ForEach(Array(row.enumerated()), id: \.element.id) { i, res in
                             if i > 0 {
-                                ZStack { if flat { NotchVDivider() } }.frame(width: gapW)
+                                ZStack { if flat { Rectangle().fill(Theme.divider).frame(width: 1).padding(.vertical, 8) } }.frame(width: gapW)
                             }
                             DashSlotView(module: module, resolved: res, hideHeader: module.active.hideHeaders, editing: editing)
                                 .frame(width: res.slot.wide ? unit * 2 + gapW : unit, height: rowH)
@@ -298,16 +298,20 @@ private struct DashSlotView: View {
     }
 
     private var flat: Bool { module.flat }
+    /// Widgets whose content reads on its own (events, big temperature, artwork): no title row, like the reference.
+    static let untitled: Set<String> = ["calendar", "weather", "media"]
+    /// Shorter dashboard names where the feature's own title reads differently from the reference.
+    static let titles: [String: String] = ["timer": "Pomodoro"]
 
     @ViewBuilder private var content: some View {
         switch resolved.slot.kind {
         case .module, .auto:
             if let m = resolved.module {
-                DashFrame(title: m.title, symbol: m.symbol, hideHeader: hideHeader || !module.widgetTitles, flat: flat,
+                DashFrame(title: Self.titles[m.id] ?? m.title, symbol: m.symbol, hideHeader: hideHeader || !module.widgetTitles || Self.untitled.contains(m.id), flat: flat,
                           titleAction: m.hasNotchTab ? { Notch.open(tab: m.id) } : nil) {
                     m.widgetView()
-                        .environment(\.dashboardTitlesWidget, !(hideHeader || !module.widgetTitles))
-                        .font(.system(size: 11))
+                        .environment(\.dashboardTitlesWidget, !(hideHeader || !module.widgetTitles || Self.untitled.contains(m.id)))
+                        .font(.system(size: 12, weight: .semibold))
                 }
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) { if m.hasNotchTab { Notch.open(tab: m.id) } }
@@ -327,7 +331,7 @@ private struct DashSlotView: View {
         case .quote:
             // The quote is its own gradient card in both styles.
             DashQuoteCard(module: module, wide: resolved.slot.wide)
-                .padding(.vertical, flat ? 2 : 0)
+                .padding(.vertical, flat ? 2 : 0).padding(.horizontal, flat ? 8 : 0)
         case .clock:
             DashFrame(title: "Today", symbol: "calendar", hideHeader: true, flat: flat) {
                 DashDateCard(wide: resolved.slot.wide)
@@ -341,6 +345,10 @@ private struct DashSlotView: View {
         case .calculator:
             DashFrame(title: "Calculator", symbol: "plus.forwardslash.minus", hideHeader: hideHeader, flat: flat) {
                 DashCalculator()
+            }
+        case .events:
+            DashFrame(title: "Today", symbol: "calendar", hideHeader: true, flat: flat) {
+                DashEventsCard()
             }
         case .empty:
             DashEmptySlot(module: module, index: resolved.index)
@@ -398,7 +406,7 @@ private struct DashSlotMenu: View {
                     Label("Launcher · \(l.name)", systemImage: "square.grid.3x3.fill")
                 }
             }
-            ForEach([DashSlotKind.clock, .progress, .calculator, .quote, .actions]) { k in
+            ForEach([DashSlotKind.clock, .events, .progress, .calculator, .quote, .actions]) { k in
                 Button { module.setSlot(index, DashSlot(kind: k, wide: slot.wide)) } label: { Label(k.title, systemImage: k.symbol) }
             }
             Divider()
@@ -457,15 +465,16 @@ private struct DashFrame<Content: View>: View {
         VStack(alignment: .leading, spacing: 6) {
             if !hideHeader {
                 HStack(spacing: 5) {
-                    titleLabel
+                    titleLabel.layoutPriority(1)
                     Spacer(minLength: 4)
-                    if let accessory { accessory }
+                    // The accessory (hours, set pager) gives way to the title when the slot is narrow.
+                    if let accessory { ViewThatFits(in: .horizontal) { accessory; Color.clear.frame(width: 0, height: 0) } }
                 }
                 .frame(height: 16)
             }
             content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .padding(.horizontal, flat ? 6 : 10).padding(.vertical, flat ? 4 : 9)
+        .padding(.horizontal, 12).padding(.vertical, flat ? 5 : 9)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).fill(flat ? Color.clear : Theme.card))
         .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).stroke(flat ? Color.clear : Theme.stroke, lineWidth: 0.5))
@@ -473,8 +482,8 @@ private struct DashFrame<Content: View>: View {
 
     @ViewBuilder private var titleLabel: some View {
         let label = HStack(spacing: 5) {
-            Image(systemName: symbol).font(.system(size: 10, weight: .bold)).foregroundStyle(tint)
-            Text(title).font(.system(size: 11.5, weight: .bold)).foregroundStyle(.white).lineLimit(1)
+            Image(systemName: symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(tint)
+            Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
         }
         .accessibilityAddTraits(.isHeader)
         if let titleAction {

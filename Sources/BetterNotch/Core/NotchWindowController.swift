@@ -24,7 +24,7 @@ final class NotchWindowController {
     private(set) var hidden = false
     private var closed = false
 
-    static let canvas = CGSize(width: 900, height: 520)
+    static let canvas = CGSize(width: 1100, height: 540)
 
     /// All live controllers (one per screen that shows a notch). Set by the app delegate.
     static var all: [NotchWindowController] = []
@@ -292,13 +292,13 @@ final class NotchWindowController {
         case .expanded, .dropping:
             hoverWork?.cancel(); hoverWork = nil
             if inside { vm.holdOpenUntilVisited = false }
-            if inside || vm.pinned || vm.holdOpenUntilVisited || (vm.state == .dropping && mouseIsDown) {
+            if inside || vm.pinned || (vm.state == .expanded && AppSettings.shared.stayOpen) || vm.holdOpenUntilVisited || (vm.state == .dropping && mouseIsDown) {
                 leaveWork?.cancel(); leaveWork = nil
             } else if leaveWork == nil {
                 let w = DispatchWorkItem { [weak self] in
                     guard let self else { return }
                     self.leaveWork = nil
-                    guard !self.vm.pinned, !self.vm.holdOpenUntilVisited, !self.vm.contains(NSEvent.mouseLocation),
+                    guard !self.vm.pinned, !(self.vm.state == .expanded && AppSettings.shared.stayOpen), !self.vm.holdOpenUntilVisited, !self.vm.contains(NSEvent.mouseLocation),
                           !self.modalUIActive, !(self.vm.state == .expanded && self.isEditingText) else { return }
                     self.vm.collapse()
                     self.setIgnoresMouse(true)

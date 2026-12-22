@@ -20,6 +20,15 @@ final class WeatherModule: NotchModule, ObservableObject {
     @Published private(set) var note: String?
     /// True when the last refresh failed but an older forecast is still on screen.
     @Published private(set) var refreshFailed = false
+    /// True while the forecast on screen came from the launch cache.
+    @Published private(set) var fromCache = false
+
+    /// "Updated 12m ago" while an older forecast is shown (cache or failed refresh); nil when fresh.
+    var staleText: String? {
+        guard let s = snapshot, fromCache || refreshFailed else { return nil }
+        let m = max(1, Int(Date().timeIntervalSince(s.fetchedAt) / 60))
+        return m < 60 ? "Updated \(m)m ago" : "Updated \(m / 60)h ago"
+    }
 
     private let locator = WeatherLocator()
     private var timer: Timer?
@@ -36,6 +45,7 @@ final class WeatherModule: NotchModule, ObservableObject {
     }
 
     func start() {
+        loadCached()
         refresh()
         timer?.invalidate()
         let t = Timer(timeInterval: 15 * 60, repeats: true) { [weak self] _ in
@@ -68,6 +78,22 @@ final class WeatherModule: NotchModule, ObservableObject {
         loadTask = nil
         locator.cancel()
         isLoading = false
+    }
+
+    /// Shows the last saved forecast right away; the live refresh replaces it when it lands.
+    private func loadCached() {
+        guard snapshot == nil else { return }
+        let prefs = WeatherPrefs.current
+        Task { [weak self] in
+            let cached = await Task.detached(priority: .userInitiated) {
+                WeatherCache.load(latitude: prefs.lat, longitude: prefs.lon, anyPlace: prefs.useLocation)
+            }.value
+            guard let self, let cached, self.snapshot == nil else { return }
+            self.snapshot = cached
+            self.fromCache = true
+            self.errorText = nil
+            self.updateLiveActivity()
+        }
     }
 
     /// Called after the user changes the city, location or units.
@@ -104,6 +130,7 @@ final class WeatherModule: NotchModule, ObservableObject {
                 let snap = try await WeatherAPI.forecast(latitude: latitude, longitude: longitude, placeName: place)
                 guard !Task.isCancelled else { return }
                 self.snapshot = snap
+                self.fromCache = false
                 self.errorText = nil
                 self.refreshFailed = false
                 self.updateLiveActivity()
@@ -136,7 +163,7 @@ final class WeatherModule: NotchModule, ObservableObject {
 
 /// Saved location and units, read straight from defaults so the module works without a view.
 enum WeatherPrefs {
-    struct Current {
+    struct Current: Sendable {
         let useLocation: Bool
         let cityName: String
         let lat: Double

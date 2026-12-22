@@ -19,7 +19,7 @@ final class DashboardModule: NotchModule, ObservableObject {
     var preferredHeight: CGFloat {
         // Header row (title, profile chip, buttons) + one or two widget rows split by a hairline.
         let rows = CGFloat(active.rows)
-        let row: CGFloat = compact ? 92 : 112
+        let row: CGFloat = compact ? 92 : 104
         return min(260, 30 + rows * row + (rows - 1) * 9)
     }
 
@@ -84,6 +84,26 @@ final class DashboardModule: NotchModule, ObservableObject {
             MainActor.assumeIsolated { DashAgenda.shared.refresh(force: true) }
         }
         tick()
+        enableDefaultLayoutFeaturesOnce()
+    }
+
+    static let layoutV2FeaturesKey = prefKey("dashboard", "layoutV2FeaturesEnabled")
+
+    /// The approved default layout needs its widgets' features: switch them on once (after launch,
+    /// outside the registry's start loop), so Tasks etc. show instead of their fallback cards.
+    private func enableDefaultLayoutFeaturesOnce() {
+        let d = UserDefaults.standard
+        guard !d.bool(forKey: Self.layoutV2FeaturesKey) else { return }
+        d.set(true, forKey: Self.layoutV2FeaturesKey)
+        let wanted = Self.defaultSlots(launcherID: "").filter { $0.kind == .module }.map(\.ref)
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                let registry = ModuleRegistry.shared
+                for id in wanted where registry.module(id)?.widgetView() != nil && !registry.isEnabled(id) {
+                    registry.setEnabled(id, true)
+                }
+            }
+        }
     }
 
     func stop() {
@@ -111,17 +131,50 @@ final class DashboardModule: NotchModule, ObservableObject {
             launchers = [LauncherSet(name: "Favorites", items: starter.filter { FileManager.default.fileExists(atPath: $0) }.map { LauncherItem(path: $0) })]
         }
         if profiles.isEmpty {
-            // Carry over the old single-row widget choice.
-            let legacy = (UserDefaults.standard.string(forKey: prefKey("dashboard", "widgets")) ?? "").split(separator: ",").map(String.init)
-            var slots = legacy.prefix(Self.slotCount).map { DashSlot(kind: .module, ref: $0) }
-            while slots.count < Self.maxSlots { slots.append(DashSlot()) }
             var work = DashProfile(name: "Work", symbol: "briefcase.fill", rows: 2)
-            work.slots = [DashSlot(kind: .clock), DashSlot(), DashSlot(), DashSlot(kind: .progress),
-                          DashSlot(kind: .launcher, ref: launchers[0].id, wide: true), DashSlot(kind: .calculator), DashSlot(kind: .quote)]
-            work.slots.append(DashSlot())
-            profiles = [DashProfile(name: "Home", symbol: "house.fill", slots: slots), work]
+            work.slots = Self.defaultSlots(launcherID: launchers.first?.id ?? "")
+            var focus = DashProfile(name: "Focus", symbol: "leaf.fill", rows: 1)
+            focus.slots = [DashSlot(kind: .module, ref: "timer", fallback: .progress), DashSlot(kind: .module, ref: "tasks", fallback: .events),
+                           DashSlot(kind: .progress), DashSlot(kind: .quote)] + Array(repeating: DashSlot(kind: .empty), count: 4)
+            profiles = [work, focus]
+            UserDefaults.standard.set(true, forKey: Self.layoutV2Key)
         }
+        migrateToLayoutV2()
         activeID = profiles[0].id
+    }
+
+    // MARK: default layout
+
+    static let layoutV2Key = prefKey("dashboard", "layoutV2Applied")
+
+    /// Two rows of four, like the reference: events, tasks, weather, day progress / notifications, launcher, toggles, pomodoro.
+    static func defaultSlots(launcherID: String) -> [DashSlot] {
+        [
+            DashSlot(kind: .module, ref: "calendar", fallback: .events),
+            DashSlot(kind: .module, ref: "tasks", fallback: .calculator),
+            DashSlot(kind: .module, ref: "weather", fallback: .clock),
+            DashSlot(kind: .progress),
+            DashSlot(kind: .module, ref: "hud", fallback: .clock),
+            launcherID.isEmpty ? DashSlot(kind: .actions) : DashSlot(kind: .launcher, ref: launcherID),
+            DashSlot(kind: .module, ref: "toggles", fallback: .actions),
+            DashSlot(kind: .module, ref: "timer", fallback: .quote),
+        ]
+    }
+
+    /// One time: keep the user's current layout as "My layout", then give the active profile the new default.
+    private func migrateToLayoutV2() {
+        let d = UserDefaults.standard
+        guard !d.bool(forKey: Self.layoutV2Key), !profiles.isEmpty else { return }
+        let activeIndex = manualID.flatMap { m in profiles.firstIndex { $0.id == m } } ?? 0
+        var saved = profiles[activeIndex]
+        saved.id = UUID().uuidString
+        saved.name = "My layout"
+        saved.symbol = "person.fill"
+        profiles[activeIndex].slots = Self.defaultSlots(launcherID: launchers.first?.id ?? "")
+        profiles[activeIndex].rows = 2
+        profiles[activeIndex].hideHeaders = false
+        profiles.append(saved)
+        d.set(true, forKey: Self.layoutV2Key)
     }
 
     // MARK: profile switching
@@ -280,6 +333,8 @@ final class DashboardModule: NotchModule, ObservableObject {
         let candidates = widgetCandidates
         let shown = Array(p.slots.prefix(p.rows * Self.slotCount))
         var autoPool = candidates.filter { c in !shown.contains { $0.kind == .module && $0.ref == c.id } }
+        // Built-in cards already on screen, so fallbacks don't show the same card twice.
+        var usedKinds = Set(shown.filter { ![.module, .auto, .empty, .launcher].contains($0.kind) }.map(\.kind))
         var rows: [[Resolved]] = []
         for r in 0..<p.rows {
             var units = 0
@@ -294,7 +349,15 @@ final class DashboardModule: NotchModule, ObservableObject {
                     if !autoPool.isEmpty { module = autoPool.removeFirst() } else { slot.kind = .empty }
                 case .module:
                     module = candidates.first { $0.id == slot.ref }
-                    if module == nil { slot.kind = .empty }
+                    if module == nil {
+                        if let f = slot.fallback {
+                            let order = [f, .clock, .events, .progress, .quote, .calculator, .actions]
+                            slot.kind = order.first { !usedKinds.contains($0) } ?? f
+                            usedKinds.insert(slot.kind)
+                        } else {
+                            slot.kind = .empty
+                        }
+                    }
                 default: break
                 }
                 out.append(Resolved(index: i, slot: slot, module: module, moduleID: module?.id ?? ""))

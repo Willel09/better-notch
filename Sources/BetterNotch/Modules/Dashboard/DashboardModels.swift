@@ -4,7 +4,7 @@ import SwiftUI
 // MARK: - Slots & profiles
 
 enum DashSlotKind: String, Codable, CaseIterable, Identifiable {
-    case auto, module, launcher, actions, quote, clock, progress, calculator, empty
+    case auto, module, launcher, actions, quote, clock, progress, calculator, events, empty
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -16,6 +16,7 @@ enum DashSlotKind: String, Codable, CaseIterable, Identifiable {
         case .clock: "Date & clock"
         case .progress: "Day progress"
         case .calculator: "Calculator"
+        case .events: "Today's events"
         case .empty: "Empty"
         }
     }
@@ -29,6 +30,7 @@ enum DashSlotKind: String, Codable, CaseIterable, Identifiable {
         case .clock: "clock.fill"
         case .progress: "sun.horizon.fill"
         case .calculator: "plus.forwardslash.minus"
+        case .events: "calendar"
         case .empty: "square.dashed"
         }
     }
@@ -40,6 +42,8 @@ struct DashSlot: Codable, Hashable {
     var ref: String = ""
     /// Takes two of the four slot widths.
     var wide: Bool = false
+    /// Built-in card shown instead when the `.module` widget's feature is off.
+    var fallback: DashSlotKind? = nil
 }
 
 struct DashProfile: Codable, Identifiable, Hashable {

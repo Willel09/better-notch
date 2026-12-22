@@ -127,7 +127,25 @@ final class ModuleRegistry: ObservableObject {
             let starter = Set(ModulePresets.essentials)
             enabledIDs = Set(all.filter { starter.contains($0.id) && $0.defaultEnabled }.map { $0.id })
         }
-        tabOrder = TabOrdering.merge(saved: UserDefaults.standard.array(forKey: orderKey) as? [String] ?? [], all: ids)
+        tabOrder = TabOrdering.merge(saved: UserDefaults.standard.array(forKey: orderKey) as? [String] ?? [], all: TabOrdering.preferring(Self.defaultTabOrder, in: ids))
+        // One-time move to the new default tab bar order (other tabs keep their relative order after it).
+        if !UserDefaults.standard.bool(forKey: "core.tabOrderMigrated.v2") {
+            tabOrder = TabOrdering.preferring(Self.defaultTabOrder, in: tabOrder)
+            UserDefaults.standard.set(tabOrder, forKey: orderKey)
+            UserDefaults.standard.set(true, forKey: "core.tabOrderMigrated.v2")
+        }
+    }
+
+    /// The floating tab bar shows at most this many tabs (in order); the rest live in "…".
+    static let maxBarTabs = 12
+    static let defaultTabOrder = ["dashboard", "battery", "weather", "calendar", "timer", "shelf", "screentime",
+                                  "wellbeing", "media", "tasks", "hud", "aiagents"]
+
+    /// Moves a tab to `index` within the visible tab list (used to pin tabs into the bar).
+    func moveVisibleTab(_ id: String, to index: Int) {
+        guard let from = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let to = min(max(0, index), tabs.count)
+        moveVisibleTabs(from: IndexSet(integer: from), to: to > from ? to + 1 : to)
     }
 
     func startEnabled() {
@@ -168,7 +186,7 @@ final class ModuleRegistry: ObservableObject {
             let wanted = Set(saved).intersection(ids)
             for m in all where wanted.contains(m.id) != isEnabled(m.id) { setEnabled(m.id, wanted.contains(m.id)) }
         }
-        tabOrder = TabOrdering.merge(saved: UserDefaults.standard.array(forKey: orderKey) as? [String] ?? [], all: ids)
+        tabOrder = TabOrdering.merge(saved: UserDefaults.standard.array(forKey: orderKey) as? [String] ?? [], all: TabOrdering.preferring(Self.defaultTabOrder, in: ids))
     }
 
     func module(_ id: String) -> NotchModule? { all.first { $0.id == id } }
@@ -193,7 +211,7 @@ final class ModuleRegistry: ObservableObject {
     }
 
     func resetTabOrder() {
-        tabOrder = all.map(\.id)
+        tabOrder = TabOrdering.preferring(Self.defaultTabOrder, in: all.map(\.id))
         UserDefaults.standard.removeObject(forKey: orderKey)
     }
 

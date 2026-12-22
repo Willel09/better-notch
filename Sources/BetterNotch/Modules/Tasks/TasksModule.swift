@@ -714,24 +714,45 @@ private struct TasksWidget: View {
     @ObservedObject var module: TasksModule
     @Environment(\.dashboardTitlesWidget) private var titled
 
+    private func dueText(_ item: TasksItem) -> String {
+        guard let due = item.dueDate else { return "No due date" }
+        let day = due.bnFormatted(.dateTime.day().month(.abbreviated))
+        return item.due?.hour != nil ? "\(day) at \(due.bnFormatted(date: .omitted, time: .shortened))" : day
+    }
+
     var body: some View {
         let open = module.items.filter { !$0.completed }
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             if !titled { NotchLabel(text: "Tasks") }
             if !module.listID.isEmpty && module.list == nil {
                 Text(module.hasReminderAccess ? "List unavailable" : "Reminders access needed")
-                    .foregroundStyle(Theme.secondary)
+                    .font(.system(size: 11)).foregroundStyle(Theme.secondary)
             } else if !module.ready && module.listID.isEmpty {
-                Text(module.error == nil ? "Loading tasks…" : "Tasks unavailable").foregroundStyle(Theme.secondary)
+                Text(module.error == nil ? "Loading tasks…" : "Tasks unavailable")
+                    .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+            } else if open.isEmpty {
+                Text("All tasks done").font(.system(size: 11)).foregroundStyle(Theme.secondary)
             } else {
-                Text("\(open.count) open").fontWeight(.semibold)
-                ForEach(Array(open.prefix(3))) { item in
-                    Text(item.title).foregroundStyle(Theme.secondary).lineLimit(1)
+                ForEach(Array(open.prefix(2))) { item in
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.title).font(.system(size: 12, weight: .bold)).lineLimit(1).help(item.title)
+                            Text(dueText(item)).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Button { module.toggle(item) } label: {
+                            Image(systemName: "circle").font(.system(size: 16)).foregroundStyle(Theme.secondary)
+                                .frame(width: 22, height: 22).contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(module.busy || (!module.listID.isEmpty && module.list?.allowsContentModifications != true))
+                        .accessibilityLabel("Complete \(item.title)")
+                    }
                 }
-                if open.isEmpty && module.ready { Text("All done").foregroundStyle(Theme.secondary) }
             }
         }
-        .font(.system(size: 11))
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 }
 

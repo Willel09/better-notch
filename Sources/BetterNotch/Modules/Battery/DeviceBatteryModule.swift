@@ -23,6 +23,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
     @Published fileprivate var hasScanned = false
     @Published fileprivate private(set) var scanFailed = false
     @Published fileprivate private(set) var bluetoothDenied = false
+    @Published fileprivate private(set) var needsBluetoothPrompt = CBManager.authorization == .notDetermined
 
     private let queue = DispatchQueue(label: "BetterNotch.deviceBatteries", qos: .utility)
     private var timer: Timer?
@@ -52,10 +53,15 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
         // prompt, so never touch it before access is granted. CoreBluetooth asks asynchronously.
         if CBManager.authorization == .allowedAlways {
             registerConnectNotifications()
-        } else if CBManager.authorization == .notDetermined {
-            authorizationProbe = CBCentralManager(delegate: self, queue: nil, options: [CBCentralManagerOptionShowPowerAlertKey: false])
         }
+        // When not determined, the prompt waits for the user's "Allow Bluetooth" tap.
         refresh()
+    }
+
+    /// Creates the CoreBluetooth probe, which shows the system Bluetooth privacy prompt.
+    fileprivate func requestBluetooth() {
+        guard timer != nil, CBManager.authorization == .notDetermined, authorizationProbe == nil else { return }
+        authorizationProbe = CBCentralManager(delegate: self, queue: nil, options: [CBCentralManagerOptionShowPowerAlertKey: false])
     }
 
     private var authorizationProbe: CBCentralManager?
@@ -92,6 +98,7 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
         hasScanned = false
         scanFailed = false
         bluetoothDenied = false
+        needsBluetoothPrompt = CBManager.authorization == .notDetermined
         LiveActivityCenter.shared.remove(activityID)
     }
 
@@ -149,7 +156,10 @@ final class DeviceBatteryModule: NSObject, NotchModule, ObservableObject {
     private func refresh() {
         guard timer != nil, eventRefresh == nil else { return }
         let authorization = CBManager.authorization
+        needsBluetoothPrompt = authorization == .notDetermined
         bluetoothDenied = authorization == .denied || authorization == .restricted
+        // Not asked yet: no scan (system_profiler may touch Bluetooth) until the user allows it.
+        if needsBluetoothPrompt { return }
         if bluetoothDenied {
             devices = []
             lowDevices = []
@@ -298,7 +308,11 @@ private struct DeviceBatteryWidget: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if !titled { NotchLabel(text: "Devices") }
-            if module.bluetoothDenied || module.scanFailed || module.devices.isEmpty {
+            if module.needsBluetoothPrompt {
+                Text("Show battery levels of AirPods, mice and keyboards")
+                    .font(.system(size: 11)).foregroundStyle(Theme.secondary).lineLimit(3)
+                NotchPillButton(title: "Allow Bluetooth") { module.requestBluetooth() }
+            } else if module.bluetoothDenied || module.scanFailed || module.devices.isEmpty {
                 Text(module.bluetoothDenied ? "Bluetooth access needed" :
                         module.scanFailed ? "Battery readings unavailable" :
                         module.hasScanned ? "No battery levels reported" : "Checking Bluetooth…")
@@ -376,7 +390,14 @@ private struct DeviceBatteryNotchView: View {
                 NotchIconButton(symbol: "arrow.clockwise", size: 22, help: "Refresh") { module.rescan() }
             })
             NotchDashedContainer {
-                if module.bluetoothDenied {
+                if module.needsBluetoothPrompt {
+                    VStack(spacing: 8) {
+                        Image(systemName: "airpodspro").font(.system(size: 22)).foregroundStyle(Theme.tertiary)
+                        Text("Show battery levels of AirPods, mice and keyboards")
+                            .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                        NotchPillButton(title: "Allow Bluetooth") { module.requestBluetooth() }
+                    }
+                } else if module.bluetoothDenied {
                     message("lock.shield", "Bluetooth access needed", "Allow Better Notch in Privacy & Security.")
                 } else if module.scanFailed && module.devices.isEmpty {
                     message("exclamationmark.triangle", "Battery readings unavailable", "Better Notch will retry.")

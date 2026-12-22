@@ -129,14 +129,16 @@ final class AIAgentsModule: NotchModule, ObservableObject {
             }
             lastWorking[sid] = nil
         }
-        let project = working.first?.project
-        guard project != activityProject else { return }
-        activityProject = project
-        if let name = project {
+        let key = working.isEmpty ? nil : "\(working.count)|\(working.first?.project ?? "")"
+        guard key != activityProject else { return }
+        activityProject = key
+        if !working.isEmpty {
+            let count = working.count
             LiveActivityCenter.shared.set(LiveActivity(
                 id: activityID, priority: 20,
-                leading: AnyView(Image(systemName: "sparkles").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.accent)),
-                trailing: AnyView(Text(name).font(.system(size: 11, weight: .medium)).lineLimit(1).foregroundStyle(.white).help(name))))
+                leading: AnyView(AIPulseIcon()),
+                trailing: AnyView(Text("\(count)").font(.system(size: 12, weight: .bold, design: .rounded)).foregroundStyle(Theme.accent)),
+                title: "AI Coding", subtitle: working.first?.project, symbol: "sparkles"))
         } else {
             LiveActivityCenter.shared.remove(activityID)
         }
@@ -660,5 +662,18 @@ private struct AIWeekChart: View {
             }
         }
         .frame(height: 48, alignment: .bottom)
+    }
+}
+
+private struct AIPulseIcon: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var on = false
+    var body: some View {
+        Image(systemName: "sparkle").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.accent)
+            .opacity(reduceMotion ? 1 : (on ? 1 : 0.45))
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { on = true }
+            }
     }
 }

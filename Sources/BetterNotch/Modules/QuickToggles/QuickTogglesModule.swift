@@ -506,18 +506,65 @@ private struct QuickTogglesNotchView: View {
 
 private struct QuickTogglesWidget: View {
     @ObservedObject var module: QuickTogglesModule
+    @Environment(\.dashboardTitlesWidget) private var titled
 
     var body: some View {
         // The widget shows the first four visible tiles, so reordering in Settings picks the favourites.
-        if module.shown.isEmpty {
-            Text("No tiles shown").font(.system(size: 11)).foregroundStyle(Theme.secondary)
-        } else {
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
-                ForEach(Array(module.shown.prefix(4))) { k in
-                    QuickToggleTile(module: module, kind: k, compact: true)
+        VStack(alignment: .leading, spacing: 8) {
+            if !titled { NotchLabel(text: "Quick toggles") }
+            if module.shown.isEmpty {
+                Text("No tiles shown").font(.system(size: 11)).foregroundStyle(Theme.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    ForEach(Array(module.shown.prefix(4))) { k in
+                        QuickToggleSquare(module: module, kind: k)
+                    }
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct QuickToggleSquare: View {
+    @ObservedObject var module: QuickTogglesModule
+    let kind: QuickToggleKind
+    @State private var hover = false
+
+    private var tint: Color {
+        switch kind {
+        case .darkMode: Theme.purple
+        case .hideDesktopIcons: Theme.blue
+        case .keepAwake: Theme.orange
+        case .sleepTimer: Theme.blue
+        case .lockScreen: Theme.yellow
+        case .screensaver: Theme.purple
+        case .emptyTrash: Theme.red
+        case .ejectAll: Theme.orange
+        case .showHiddenFiles: Theme.green
+        }
+    }
+
+    var body: some View {
+        let on = kind.isStateful && module.isOn(kind)
+        Button { module.run(kind) } label: {
+            VStack(spacing: 3) {
+                Image(systemName: kind.symbol)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 36, height: 36)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(on ? 0.18 : hover ? 0.12 : 0.07)))
+                Circle().fill(on ? tint : .clear).frame(width: 3.5, height: 3.5)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help(kind.title)
+        .accessibilityLabel(kind.title)
+        .accessibilityValue(kind.isStateful ? (on ? "On" : "Off") : "")
+        .disabled(module.commandRunning && kind != .keepAwake && kind != .sleepTimer)
     }
 }
 

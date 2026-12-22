@@ -57,6 +57,14 @@ enum TabOrdering {
         return order.map { isVisible($0) ? (it.next() ?? $0) : $0 }
     }
 
+    /// `head` ids (those present in `order`, deduplicated) first, then the rest of `order` unchanged.
+    static func preferring(_ head: [String], in order: [String]) -> [String] {
+        let known = Set(order)
+        var seen = Set<String>()
+        let h = head.filter { known.contains($0) && seen.insert($0).inserted }
+        return h + order.filter { !seen.contains($0) }
+    }
+
     /// Saved order first (unknown ids dropped, duplicates removed), then any new ids in default order.
     static func merge(saved: [String], all: [String]) -> [String] {
         let known = Set(all)
